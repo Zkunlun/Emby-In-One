@@ -134,10 +134,27 @@ func (a *App) reloadLifecycleStoresLocked(reloadMappings bool) error {
 	return a.HiddenLibraries.load()
 }
 
-func (a *App) applyServerCleanupSQL(db *sqliteDB, op watchCleanupOperation) error {
+type serverCleanupMemoryPlan struct {
+	removedVirtualIDs []string
+	updatedEntries    map[string]*idEntry
+	mergeChanges      []*mergeStoredGroup
+}
+
+func (a *App) applyServerCleanupMemoryLocked(plan *serverCleanupMemoryPlan) {
+	for _, virtualID := range plan.removedVirtualIDs {
+		delete(a.IDStore.virtualToOriginal, virtualID)
+	}
+	for virtualID, entry := range plan.updatedEntries {
+		a.IDStore.virtualToOriginal[virtualID] = entry
+	}
+	a.IDStore.publishMergeRemovalLocked(plan.mergeChanges)
+}
+
+func (a *App) applyServerCleanupSQL(db *sqliteDB, op watchCleanupOperation) (*serverCleanupMemoryPlan, error) {
 	allowed := configuredSourceIDs(a.ConfigStore.Snapshot())
 	affected := make(map[string]bool)
 	var removedVirtualIDs []string
+	updatedEntries := make(map[string]*idEntry)
 	// The in-memory mappings are the committed snapshot while these locks are held.
 	for virtualID, entry := range a.IDStore.virtualToOriginal {
 		instances := append([]AdditionalInstance{{OriginalID: entry.OriginalID, ServerID: entry.ServerID}}, entry.OtherInstances...)
@@ -161,17 +178,22 @@ func (a *App) applyServerCleanupSQL(db *sqliteDB, op watchCleanupOperation) erro
 			continue
 		}
 		primary := remaining[0]
+		nextEntry := *entry
+		nextEntry.OriginalID = primary.OriginalID
+		nextEntry.ServerID = primary.ServerID
+		nextEntry.OtherInstances = append([]AdditionalInstance(nil), remaining[1:]...)
+		updatedEntries[virtualID] = &nextEntry
 		if err := db.execParams(`UPDATE id_mappings SET original_id = ?, server_id = ? WHERE virtual_id = ?`,
 			primary.OriginalID, primary.ServerID, virtualID); err != nil {
-			return err
+			return nil, err
 		}
 		if err := db.execParams(`DELETE FROM id_additional_instances WHERE virtual_id = ?`, virtualID); err != nil {
-			return err
+			return nil, err
 		}
 		for _, instance := range remaining[1:] {
 			if err := db.execParams(`INSERT INTO id_additional_instances (virtual_id, original_id, server_id) VALUES (?, ?, ?)`,
 				virtualID, instance.OriginalID, instance.ServerID); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
@@ -184,20 +206,20 @@ func (a *App) applyServerCleanupSQL(db *sqliteDB, op watchCleanupOperation) erro
 		`DELETE FROM id_mappings WHERE virtual_id IN ({ids})`,
 	} {
 		if err := execLifecycleIDBatches(db, removedVirtualIDs, query, 1); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	// Include rows whose last playback used A even when A was a secondary instance.
 	if err := db.execParams(`DELETE FROM user_watch_progress WHERE server_id = ?
  AND NOT EXISTS (SELECT 1 FROM id_mappings m WHERE m.virtual_id = virtual_item_id)`, op.Target); err != nil {
-		return err
+		return nil, err
 	}
 	if err := db.execParams(`UPDATE user_watch_progress SET
  server_id = (SELECT m.server_id FROM id_mappings m WHERE m.virtual_id = virtual_item_id),
  original_item_id = (SELECT m.original_id FROM id_mappings m WHERE m.virtual_id = virtual_item_id),
  runtime_ticks = 0, series_original_id = ''
  WHERE server_id = ?`, op.Target); err != nil {
-		return err
+		return nil, err
 	}
 	// Both a migrated film and a removed/promoted series can change a locator.
 	// Group the same update across affected IDs: the SQL result is unchanged but
@@ -215,11 +237,11 @@ func (a *App) applyServerCleanupSQL(db *sqliteDB, op watchCleanupOperation) erro
    series_virtual_id = CASE WHEN EXISTS(SELECT 1 FROM id_mappings m WHERE m.virtual_id = user_watch_progress.series_virtual_id)
     THEN series_virtual_id ELSE '' END
    WHERE virtual_item_id IN ({ids}) OR series_virtual_id IN ({ids})`, 2); err != nil {
-		return err
+		return nil, err
 	}
 	if err := db.execParams(`UPDATE users SET auth_revision = auth_revision + 1
  WHERE id IN (SELECT user_id FROM user_servers WHERE server_id = ?)`, op.Target); err != nil {
-		return err
+		return nil, err
 	}
 	for _, query := range []string{
 		`DELETE FROM user_servers WHERE server_id = ?`,
@@ -227,10 +249,18 @@ func (a *App) applyServerCleanupSQL(db *sqliteDB, op watchCleanupOperation) erro
 		`DELETE FROM user_hidden_libraries WHERE server_id = ?`,
 	} {
 		if err := db.execParams(query, op.Target); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return a.IDStore.writeMergeRemovalSQL(a.IDStore.planMergeSourceRemovalLocked(op.Target, allowed))
+	mergeChanges := a.IDStore.planMergeSourceRemovalLocked(op.Target, allowed)
+	if err := a.IDStore.writeMergeRemovalSQL(mergeChanges); err != nil {
+		return nil, err
+	}
+	return &serverCleanupMemoryPlan{
+		removedVirtualIDs: removedVirtualIDs,
+		updatedEntries:    updatedEntries,
+		mergeChanges:      mergeChanges,
+	}, nil
 }
 
 // execLifecycleIDBatches reduces SQLite prepare/execute overhead for an
@@ -281,21 +311,32 @@ func (a *App) finishCleanupLocked(op watchCleanupOperation) error {
 		return nil
 	}
 	unlock := a.lockLifecycleStores()
+	var memoryPlan *serverCleanupMemoryPlan
 	if op.Phase == "prepared" {
 		if op.Kind != "server_delete" {
 			unlock()
 			return fmt.Errorf("invalid prepared user operation")
 		}
 		err = db.withWriteTx(func() error {
-			if err := a.applyServerCleanupSQL(db, op); err != nil {
-				return err
+			plan, planErr := a.applyServerCleanupSQL(db, op)
+			if planErr != nil {
+				return planErr
 			}
 			op.Phase = "committed"
-			return writeCleanupOperation(db, op)
+			if writeErr := writeCleanupOperation(db, op); writeErr != nil {
+				return writeErr
+			}
+			memoryPlan = plan
+			return nil
 		})
 	}
 	if err == nil {
-		err = a.reloadLifecycleStoresLocked(op.Kind == "server_delete")
+		if memoryPlan != nil {
+			a.applyServerCleanupMemoryLocked(memoryPlan)
+			err = a.reloadLifecycleStoresLocked(false)
+		} else {
+			err = a.reloadLifecycleStoresLocked(op.Kind == "server_delete")
+		}
 	}
 	unlock()
 	if err != nil {

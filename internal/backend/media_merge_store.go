@@ -755,11 +755,35 @@ func (s *IDStore) publishMergeGroupLocked(group *mergeStoredGroup, absorbed []st
 func (s *IDStore) planMergeSourceRemovalLocked(serverID string, allowed map[string]bool) []*mergeStoredGroup {
 	var changes []*mergeStoredGroup
 	for _, existing := range s.mergeState.Groups {
-		group := cloneMergeGroup(existing)
 		touched := false
+		for _, member := range existing.Members {
+			if member.Ref.ServerID == serverID {
+				touched = true
+				break
+			}
+		}
+		if !touched {
+			for _, capture := range existing.LegacyVersions {
+				if capture.ServerID == serverID {
+					touched = true
+					break
+				}
+			}
+		}
+		if !touched {
+			for _, item := range existing.LegacyItems {
+				if item.ServerID == serverID {
+					touched = true
+					break
+				}
+			}
+		}
+		if !touched {
+			continue
+		}
+		group := cloneMergeGroup(existing)
 		keep := func(server string) bool {
 			if server == serverID {
-				touched = true
 				return false
 			}
 			return allowed == nil || allowed[server]
@@ -782,14 +806,13 @@ func (s *IDStore) planMergeSourceRemovalLocked(serverID string, allowed map[stri
 				group.LegacyItems = append(group.LegacyItems, item)
 			}
 		}
-		if touched {
-			changes = append(changes, group)
-		}
+		changes = append(changes, group)
 	}
 	return changes
 }
 
 func (s *IDStore) writeMergeRemovalSQL(changes []*mergeStoredGroup) error {
+	var removedIDs []string
 	for _, group := range changes {
 		if len(mergeGroupInstances(group)) != 0 {
 			if err := s.writeMergeGroupSQL(group, nil); err != nil {
@@ -797,11 +820,18 @@ func (s *IDStore) writeMergeRemovalSQL(changes []*mergeStoredGroup) error {
 			}
 			continue
 		}
-		for _, query := range []string{`DELETE FROM media_merge_members WHERE virtual_id = ?`,
-			`DELETE FROM media_merge_aliases WHERE virtual_id = ?`, `DELETE FROM media_merge_groups WHERE virtual_id = ?`} {
-			if err := s.db.execParams(query, group.VirtualID); err != nil {
-				return err
-			}
+		removedIDs = append(removedIDs, group.VirtualID)
+	}
+	if len(removedIDs) == 0 {
+		return nil
+	}
+	for _, query := range []string{
+		`DELETE FROM media_merge_members WHERE virtual_id IN ({ids})`,
+		`DELETE FROM media_merge_aliases WHERE virtual_id IN ({ids})`,
+		`DELETE FROM media_merge_groups WHERE virtual_id IN ({ids})`,
+	} {
+		if err := execLifecycleIDBatches(s.db, removedIDs, query, 1); err != nil {
+			return err
 		}
 	}
 	return nil

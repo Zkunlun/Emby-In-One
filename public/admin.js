@@ -18,7 +18,7 @@ createApp({
       settings: { serverName: '', playbackMode: 'proxy', adminUsername: '', adminPassword: '', currentPassword: '', timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 } },
       adminUsernameOriginal: '',   // 服务端当前的管理员用户名，用于判断这次保存是否真的改了用户名
       logs: [], isLoadingLogs: false, downloadingLogs: false, saveSuccess: false,
-      mutationPending: false, refreshVersions: {}, readFailures: {}, readError: '', loginPending: false,
+      mutationPending: false, deletingServerId: null, refreshVersions: {}, readFailures: {}, readError: '', loginPending: false,
       logLevelFilter: 'ALL', logSearch: '',
       showModal: false, editIndex: null, serverForm: {},
       showProxyModal: false, proxyForm: { name: '', url: '' },
@@ -256,11 +256,13 @@ createApp({
       }
     }); },
     async deleteServer(id) { if(this.mutationPending || !confirm('删除服务器？')) return; return this.runMutation(async () => {
+      this.deletingServerId = id;
       try {
         await this.api('/admin/api/upstream/'+id, { method:'DELETE' });
         this.upstreamList = this.upstreamList.filter(s => (s.id || s.index) !== id);
         await Promise.all([this.refreshServers(),this.refreshDashboard()]);
       } catch(e) { alert('删除失败：' + (e.message || '未知错误')); }
+      finally { this.deletingServerId = null; }
     }); },
     async reconnectServer(id) { return this.runMutation(async () => {
       try { await this.api('/admin/api/upstream/'+id+'/reconnect', { method:'POST' }); await this.refreshServers(); }
