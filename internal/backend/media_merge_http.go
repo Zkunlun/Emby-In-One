@@ -584,6 +584,12 @@ func (a *App) projectMergeItem(raw map[string]any, server, id, user string) map[
 	original, _ := raw["Id"].(string)
 	var sources []any
 	_, hasSources := raw["MediaSources"]
+	serverName := ""
+	if hasSources && a.Upstream != nil {
+		if client := a.Upstream.ClientByID(server); client != nil {
+			serverName = client.Name
+		}
+	}
 	for _, source := range asItems(map[string]any{"Items": raw["MediaSources"]}) {
 		sourceID, _ := source["Id"].(string)
 		if sourceID == "" || !a.IDStore.MergeMemberAllowed(id, server, original, sourceID) {
@@ -597,6 +603,7 @@ func (a *App) projectMergeItem(raw map[string]any, server, id, user string) map[
 		copy := deepCloneMap(source)
 		copy["Id"] = virtual
 		copy["ItemId"] = id
+		copy["Name"] = formatMediaSourceDisplayName(copy, serverName)
 		sources = append(sources, copy)
 	}
 	delete(item, "MediaSources")

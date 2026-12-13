@@ -351,8 +351,13 @@ collectPlayback:
 			basePlaySessionID = instPlaySessionID
 			clientPlaySessionID = virtualPlaySessionID
 		}
+		serverName := ""
+		if inst.Client != nil {
+			serverName = inst.Client.Name
+		}
 		for _, raw := range asItems(map[string]any{"Items": data["MediaSources"]}) {
 			mediaSource := deepCloneMap(raw)
+			mediaSource["Name"] = formatMediaSourceDisplayName(mediaSource, serverName)
 			originalMSID, _ := mediaSource["Id"].(string)
 			virtualMSID := originalMSID
 			if originalMSID != "" {

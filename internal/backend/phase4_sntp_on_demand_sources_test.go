@@ -138,7 +138,7 @@ func TestPhase4SNTPDetailRecoversNewVersionOnlyOnDemand(t *testing.T) {
 					strings.Contains(rr.Body.String(), "upstream.example") {
 					t.Fatal("detail leaked playback URL, upstream token or session")
 				}
-				if sources[1]["Name"] != "Higher Quality Cut" {
+				if sources[1]["Name"] != "Higher Quality Cut [SNTP Test Fixture]" {
 					t.Fatalf("newly discovered version lacks display name: %v", sources[1]["Name"])
 				}
 				// Two immediate detail requests are one discovery, not two

@@ -149,6 +149,7 @@ func (a *App) rewriteItems(items []map[string]any, serverID string, clientUserID
 	cfg := a.ConfigStore.Snapshot()
 	for _, item := range items {
 		rewriteResponseIDs(item, serverID, a.IDStore, cfg.Server.ID, clientUserID)
+		a.formatMediaSourcesDisplayNames(item["MediaSources"], serverID)
 	}
 	return items
 }

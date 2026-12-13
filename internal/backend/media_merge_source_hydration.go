@@ -76,6 +76,14 @@ func mergeSourceDisplayMetadata(source map[string]any) map[string]any {
 					item[key] = v
 				}
 			}
+			for _, key := range []string{
+				"VideoRange", "VideoRangeType", "ExtendedVideoType", "ExtendedVideoSubType",
+				"ExtendedVideoSubTypeDescription", "ColorTransfer", "ColorPrimaries", "ColorSpace",
+			} {
+				if s, ok := stream[key].(string); ok && s != "" {
+					item[key] = s
+				}
+			}
 			if len(item) > 0 {
 				safe = append(safe, item)
 			}

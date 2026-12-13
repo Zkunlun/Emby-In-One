@@ -51,6 +51,9 @@ func (a *App) rewriteVersionAwarePayload(r *http.Request, value any, server stri
 					typed[key] = wrapper[key]
 				} else {
 					typed[key] = a.rewriteVersionAwarePayload(r, child, server)
+					if key == "MediaSources" {
+						a.formatMediaSourcesDisplayNames(typed[key], server)
+					}
 				}
 			default:
 				wrapper := map[string]any{key: child}

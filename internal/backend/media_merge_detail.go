@@ -149,7 +149,6 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 		for _, inst := range a.collectAllowedInstances(reqCtx, updated) {
 			if !seenInstances[AdditionalInstance{ServerID: inst.ServerID, OriginalID: inst.OriginalID}] {
 				pending = append(pending, inst)
-				instances = append(instances, inst)
 			}
 		}
 	}
@@ -181,15 +180,6 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 		for _, source := range asItems(map[string]any{"Items": projected["MediaSources"]}) {
 			if virtual, _ := source["Id"].(string); virtual != "" {
 				a.rememberMediaMembership(reqCtx, virtual, id, result.ServerID)
-			}
-			if len(instances) > 1 {
-				if client := a.Upstream.ClientByID(result.ServerID); client != nil {
-					name, _ := source["Name"].(string)
-					if name == "" {
-						name = "Version"
-					}
-					source["Name"] = name + " [" + client.Name + "]"
-				}
 			}
 			sources = append(sources, source)
 		}
