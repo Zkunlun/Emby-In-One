@@ -1,5 +1,34 @@
 # Emby-In-One 更新日志
 
+## V1.4.21
+
+发布日期：以 GitHub Release 页面为准（V1.4.21）
+
+> 基于 V1.4.19 之后的演进提交，统一所有响应路径的媒体版本显示名称（纯结构化元数据提取 + 统一 `[来源]` 标记），并汇总包含海报墙多上游回退、剧集分集 `MediaSources` 保护与删除上游批量清理优化。严格保持零业务缓存、零外部依赖与既有鉴权/合并身份边界。
+
+### 媒体版本显示名称统一化（纯结构化提取）
+
+- 新增纯结构化格式化器 `formatMediaSourceDisplayName`，将 `MediaSources[].Name` 统一规范为紧凑格式 `分辨率 动态范围 码率 [来源]`（如 `4K HDR 8.2M [UHD]`、`1080p SDR 1.7M [终点站]`、`4K DV 52.6M [SNTP]`），彻底解决不同上游命名风格割裂、名称过长截断来源服务器的问题；单上游与多上游条目一律显示 `[来源]`。
+- **零文件名猜词**：严格从上游 Emby API 返回的 `MediaStreams`（主视频流优先 `IsDefault: true`）与 `MediaSource` 结构化字段提取：
+  - 分辨率按 `Width`/`Height` 联合判定（准确识别 `3840×1608`、`1920×800` 等宽银幕裁边）；
+  - 动态范围按 `DV` > `HDR10+` > `HLG` > `HDR` > `SDR` 优先级判定，并结合 `ColorTransfer`（`smpte2084` / `arib-std-b67`）纠正部分上游 `VideoRange` 误标 `SDR` 的情况；
+  - 码率优先取 `MediaSource.Bitrate`，依次回退视频流 `BitRate` 与 `Size/RunTimeTicks` 推算，采用十进制紧凑单位（如 `8.2M`、`950K`）；无视频流条目（如原盘 ISO）平滑降级，三项全空时幂等回退原始名 + `[来源]`。
+- `mergeSourceDisplayMetadata` 补齐 `VideoRange`、`VideoRangeType`、`ExtendedVideoType`、`ExtendedVideoSubType`、`ExtendedVideoSubTypeDescription`、`ColorTransfer`、`ColorPrimaries`、`ColorSpace` 八项非空字符串只读展示字段，防止详情页按需水合出的多版本丢失动态范围。
+- 统一覆盖 **Item Detail、PlaybackInfo、Items/Episodes/NextUp/Resume（含带 `ParentId` 的管理员 Resume）、ThemeMedia 与 Fallback Proxy** 全响应路径；格式化仅作用于响应投影克隆层，零污染 `IDStore` 与 `media_merge_*` 合并身份。
+
+### 汇总包含自 V1.4.19 以来的既有修复与优化
+
+- 海报墙图片代理在主上游返回任意 `4xx`/`5xx` 或传输错误时，按权限过滤后的在线上游自动串行回退（`V1.4.20` 源码已合入）。
+- 剧集分集列表保留 `MediaSources` 并阻断上游 `LocationType: Virtual` 污染。
+- 管理端删除上游时改为批量清理合并组与增量更新 `IDStore`，显著降低删除阻塞耗时。
+
+### 回归测试与实机验收
+
+- 新增单元与 HTTP 端到端回归测试覆盖实机样本、零文件名解析、宽银幕/ISO 降级、三路径虚拟 ID 精确映射一致性、水合字段保留、带 `ParentId` Resume、ThemeMedia 与 Fallback Proxy 旁路；`go vet ./...`、`-race` 定向回归、变异检查与独立对抗审查全部通过。
+- DMIT 生产环境实机部署核验通过，并已完成真实客户端 A/B 验收。
+
+---
+
 ## V1.4.19
 
 发布日期：以 GitHub Release 页面为准（V1.4.19）
