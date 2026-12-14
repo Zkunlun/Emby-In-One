@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"net/http"
 	"strconv"
 	"testing"
 	"time"
@@ -71,18 +72,36 @@ func TestLoginRateLimiterRecordFailureResetsExpiredWindow(t *testing.T) {
 	}
 }
 
-func TestLoginRateLimiterRecordSuccessClears(t *testing.T) {
+func TestLoginRateLimiterRecordSuccessPreservesFailures(t *testing.T) {
 	limiter := &loginRateLimiter{}
 	for i := 0; i < loginMaxFailures; i++ {
 		limiter.recordFailure("203.0.113.5")
 	}
 	limiter.recordSuccess("203.0.113.5")
-	if !limiter.allowed("203.0.113.5") {
-		t.Fatal("a successful login must clear the failure history")
+	if limiter.allowed("203.0.113.5") {
+		t.Fatal("a successful login must preserve the failure history")
 	}
-	if _, ok := limiter.attempts["203.0.113.5"]; ok {
-		t.Fatal("recordSuccess must remove the entry")
-	}
+}
+
+func TestLoginRateLimiterInterleavedUserLoginPreservesAdminBudget(t *testing.T) {
+	withTempAppPrepared(t, parityConfigWithUpstreams(""), nil, func(app *App, handler http.Handler, _ string) {
+		if _, err := app.UserStore.Create("fixture-user", "fixture-password", nil); err != nil {
+			t.Fatal(err)
+		}
+		login := func(username, password string, want int) {
+			t.Helper()
+			rr := doJSONRequest(t, handler, http.MethodPost, "/Users/AuthenticateByName", map[string]any{"Username": username, "Pw": password}, "")
+			if rr.Code != want {
+				t.Fatalf("login status = %d, want %d", rr.Code, want)
+			}
+		}
+		for i := 0; i < loginMaxFailures-1; i++ {
+			login("admin", "fixture-wrong", http.StatusUnauthorized)
+		}
+		login("fixture-user", "fixture-password", http.StatusOK)
+		login("admin", "fixture-wrong", http.StatusUnauthorized)
+		login("admin", "fixture-wrong", http.StatusTooManyRequests)
+	})
 }
 
 func TestLoginRateLimiterMaxCapacity(t *testing.T) {

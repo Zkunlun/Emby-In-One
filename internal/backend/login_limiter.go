@@ -102,10 +102,9 @@ func (l *loginRateLimiter) evictOne() {
 	}
 }
 
-func (l *loginRateLimiter) recordSuccess(ip string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	delete(l.attempts, ip)
+func (l *loginRateLimiter) recordSuccess(string) {
+	// The budget belongs to the IP across accounts. A valid user login
+	// leaves failures against other accounts in the current window.
 }
 
 func (l *loginRateLimiter) cleanup() {

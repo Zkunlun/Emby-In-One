@@ -627,21 +627,7 @@ func (m *AuthManager) revokeUsersDurably(userIDs []string) error {
 	for _, id := range userIDs {
 		selected[id] = true
 	}
-	var removed []string
-	m.mu.Lock()
-	for token, info := range m.tokens {
-		if selected[info.UserID] {
-			removed = append(removed, token)
-			delete(m.tokens, token)
-		}
-	}
-	m.mu.Unlock()
-	for _, token := range removed {
-		if m.identity != nil {
-			m.identity.DeleteCaptured(token)
-		}
-	}
-	return m.save()
+	return m.revokeMatchingTokens(func(info tokenInfo) bool { return selected[info.UserID] })
 }
 
 func (s *IDStore) removeActiveSource(source string) {

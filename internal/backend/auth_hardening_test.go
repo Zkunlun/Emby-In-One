@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"bytes"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -98,4 +99,83 @@ func TestConfigSaveUsesAtomicReplace(t *testing.T) {
 	if !strings.Contains(string(raw), `name: 'Atomic Name'`) {
 		t.Fatalf("updated config missing server name: %s", string(raw))
 	}
+}
+
+func TestAuthPersistenceFailureRollsBack(t *testing.T) {
+	withTempAppPrepared(t, parityConfigWithUpstreams(""), nil, func(app *App, handler http.Handler, dir string) {
+		token := phase6LLoginToken(t, handler, "admin", "secret", "fixture-device")
+		user, err := app.UserStore.Create("fixture-user", "fixture-password", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		userToken := phase6LLoginToken(t, handler, user.Username, "fixture-password", "fixture-user-device")
+		persistedPath := app.Auth.tokenFile
+		before, err := os.ReadFile(persistedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A nonempty directory cannot be replaced by an atomic file write.
+		app.Auth.tokenFile = filepath.Join(dir, "data")
+		defer func() { app.Auth.tokenFile = persistedPath }()
+		oldPassword := app.ConfigStore.Snapshot().Admin.Password
+		tests := []struct {
+			name string
+			run  func(t *testing.T)
+		}{
+			{"logout", func(t *testing.T) {
+				rr := doJSONRequest(t, handler, http.MethodPost, "/admin/api/logout", nil, token)
+				if rr.Code != http.StatusInternalServerError {
+					t.Errorf("logout status = %d, want 500", rr.Code)
+				}
+			}},
+			{"password change", func(t *testing.T) {
+				rr := doJSONRequest(t, handler, http.MethodPut, "/admin/api/settings", map[string]any{"adminPassword": "fixture-new-password", "currentPassword": "secret"}, token)
+				if rr.Code != http.StatusInternalServerError {
+					t.Errorf("settings status = %d, want 500", rr.Code)
+				}
+				raw, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg, err := parseConfigYAML(string(raw))
+				if err != nil || cfg.Admin.Password != oldPassword || app.ConfigStore.Snapshot().Admin.Password != oldPassword {
+					t.Error("password change left config modified after token write failure")
+				}
+			}},
+			{"user revocation", func(t *testing.T) {
+				if err := app.Auth.revokeUsersDurably([]string{user.ID}); err == nil {
+					t.Error("user revocation did not report write failure")
+				}
+			}},
+			{"admin login", func(t *testing.T) {
+				if _, ok, err := app.Auth.Authenticate("admin", "secret"); ok || err == nil {
+					t.Error("admin login did not report write failure")
+				}
+			}},
+			{"regular user login", func(t *testing.T) {
+				if _, _, err := app.Auth.AuthenticateUser(user, true); err == nil {
+					t.Error("regular user login did not report write failure")
+				}
+			}},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				tc.run(t)
+				after, err := os.ReadFile(persistedPath)
+				if err != nil || !bytes.Equal(after, before) {
+					t.Error("persisted token file changed after failed write")
+				}
+				app.Auth.mu.RLock()
+				count := len(app.Auth.tokens)
+				app.Auth.mu.RUnlock()
+				if count != 2 || app.Auth.ValidateToken(token) == nil || app.Auth.ValidateToken(userToken) == nil {
+					t.Error("in-memory token set changed after failed write")
+				}
+				if app.Identity.GetCaptured(token).Get("X-Emby-Device-Id") != "fixture-device" ||
+					app.Identity.GetCaptured(userToken).Get("X-Emby-Device-Id") != "fixture-user-device" {
+					t.Error("captured identity lost after failed write")
+				}
+			})
+		}
+	})
 }

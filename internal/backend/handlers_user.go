@@ -206,8 +206,9 @@ func (a *App) handleUserPolicy(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 	token := extractToken(r)
-	if token != "" {
-		a.Auth.RevokeToken(token)
+	if _, err := a.Auth.RevokeTokenDurably(token); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to revoke login token"})
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }

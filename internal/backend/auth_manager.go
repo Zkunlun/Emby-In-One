@@ -98,7 +98,9 @@ func NewAuthManager(configStore *ConfigStore, identity *ClientIdentityService, l
 		tokens:      map[string]tokenInfo{},
 		proxyUserID: randomHex(16),
 	}
-	if len(userStores) > 0 { manager.users = userStores[0] }
+	if len(userStores) > 0 {
+		manager.users = userStores[0]
+	}
 	if err := manager.ensureAdminPasswordHashed(); err != nil {
 		return nil, err
 	}
@@ -180,17 +182,56 @@ func (m *AuthManager) save() error {
 	m.saveMu.Lock()
 	defer m.saveMu.Unlock()
 	m.mu.RLock()
-	payload := map[string]any{"_proxyUserId": m.proxyUserID}
-	for token, info := range m.tokens {
-		payload[token] = info
-	}
+	encoded, err := m.encodeTokensLocked()
 	m.mu.RUnlock()
-
-	encoded, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return err
 	}
 	return WriteFileAtomic(m.tokenFile, encoded, PrivateFileMode())
+}
+
+// encodeTokensLocked requires at least a read lock on mu.
+func (m *AuthManager) encodeTokensLocked() ([]byte, error) {
+	payload := map[string]any{"_proxyUserId": m.proxyUserID}
+	for token, info := range m.tokens {
+		payload[token] = info
+	}
+	return json.MarshalIndent(payload, "", "  ")
+}
+
+// persistTokenMutation serializes token writers and restores the in-memory
+// entries if their new state cannot be persisted.
+func (m *AuthManager) persistTokenMutation(change func() (rollback func())) error {
+	m.saveMu.Lock()
+	m.mu.Lock()
+	rollback := change()
+	if rollback == nil {
+		m.mu.Unlock()
+		m.saveMu.Unlock()
+		return nil
+	}
+	encoded, err := m.encodeTokensLocked()
+	m.mu.Unlock()
+	if err == nil {
+		err = WriteFileAtomic(m.tokenFile, encoded, PrivateFileMode())
+	}
+	if err != nil {
+		m.mu.Lock()
+		rollback()
+		m.mu.Unlock()
+	}
+	m.saveMu.Unlock()
+	if err != nil && m.logger != nil {
+		m.logger.Errorf("Could not persist proxy tokens: %v", err)
+	}
+	return err
+}
+
+func (m *AuthManager) storeToken(token string, info tokenInfo) error {
+	return m.persistTokenMutation(func() func() {
+		m.tokens[token] = info
+		return func() { delete(m.tokens, token) }
+	})
 }
 
 func optionalTokenDeviceID(deviceIDs []string) string {
@@ -212,10 +253,8 @@ func (m *AuthManager) Authenticate(username, password string, deviceID ...string
 		return nil, false, nil
 	}
 	token := randomHex(16)
-	m.mu.Lock()
-	m.tokens[token] = tokenInfo{UserID: m.proxyUserID, Username: username, Role: "admin", DeviceID: optionalTokenDeviceID(deviceID), CreatedAt: time.Now().UnixMilli()}
-	m.mu.Unlock()
-	if err := m.save(); err != nil {
+	info := tokenInfo{UserID: m.proxyUserID, Username: username, Role: "admin", DeviceID: optionalTokenDeviceID(deviceID), CreatedAt: time.Now().UnixMilli()}
+	if err := m.storeToken(token, info); err != nil {
 		return nil, false, err
 	}
 	response := map[string]any{
@@ -277,62 +316,95 @@ func (m *AuthManager) ValidateToken(token string) *tokenInfo {
 	m.mu.RUnlock()
 	if !ok {
 		if m.logger != nil {
-			short := token
-			if len(short) > 8 {
-				short = short[:8] + "..."
-			}
-			m.logger.Debugf("Token rejected (not found): %s, known tokens=%d", short, knownTokens)
+			m.logger.Debugf("Token rejected (not found), known tokens=%d", knownTokens)
 		}
 		return nil
 	}
 	if info.Role != "admin" && m.users != nil {
 		user := m.users.Get(info.UserID)
-		if user == nil || !user.Enabled || user.AuthRevision != info.AuthRevision { return nil }
+		if user == nil || !user.Enabled || user.AuthRevision != info.AuthRevision {
+			return nil
+		}
 	}
 	infoCopy := info
 	return &infoCopy
 }
 
 func (m *AuthManager) RevokeToken(token string) bool {
-	if token == "" {
-		return false
-	}
-	m.mu.Lock()
-	_, ok := m.tokens[token]
-	if ok {
-		delete(m.tokens, token)
-	}
-	m.mu.Unlock()
-	if ok {
-		m.identity.DeleteCaptured(token)
-		_ = m.save()
-	}
-	return ok
+	revoked, _ := m.RevokeTokenDurably(token)
+	return revoked
 }
 
-// RevokeAllTokens removes all proxy tokens and their associated captured identity data.
-// Used when admin password is changed or reset via CLI.
-func (m *AuthManager) RevokeAllTokens() {
-	m.mu.Lock()
-	old := m.tokens
-	m.tokens = make(map[string]tokenInfo)
-	m.mu.Unlock()
-	for token := range old {
+func (m *AuthManager) RevokeTokenDurably(token string) (bool, error) {
+	if token == "" {
+		return false, nil
+	}
+	var revoked bool
+	err := m.persistTokenMutation(func() func() {
+		info, ok := m.tokens[token]
+		if !ok {
+			return nil
+		}
+		revoked = true
+		delete(m.tokens, token)
+		return func() { m.tokens[token] = info }
+	})
+	if err != nil {
+		return false, err
+	}
+	if revoked && m.identity != nil {
 		m.identity.DeleteCaptured(token)
 	}
-	_ = m.save()
+	return revoked, nil
+}
+
+func (m *AuthManager) RevokeAllTokens() {
+	_ = m.RevokeAllTokensDurably()
+}
+
+func (m *AuthManager) RevokeAllTokensDurably() error {
+	return m.revokeMatchingTokens(func(tokenInfo) bool { return true })
+}
+
+func (m *AuthManager) revokeMatchingTokens(matches func(tokenInfo) bool) error {
+	removed := make(map[string]tokenInfo)
+	err := m.persistTokenMutation(func() func() {
+		for token, info := range m.tokens {
+			if matches(info) {
+				removed[token] = info
+				delete(m.tokens, token)
+			}
+		}
+		return func() {
+			for token, info := range removed {
+				m.tokens[token] = info
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	if m.identity != nil {
+		for token := range removed {
+			m.identity.DeleteCaptured(token)
+		}
+	}
+	return nil
 }
 
 // AuthenticateUser generates a token for an already-verified user from UserStore.
 func (m *AuthManager) AuthenticateUser(user *User, hasPassword bool, deviceID ...string) (map[string]any, string, error) {
-	if user == nil || !user.Enabled { return nil, "", fmt.Errorf("user authorization is unavailable") }
+	if user == nil || !user.Enabled {
+		return nil, "", fmt.Errorf("user authorization is unavailable")
+	}
 	if m.users != nil {
 		current := m.users.Get(user.ID)
-		if current == nil || !current.Enabled || current.AuthRevision != user.AuthRevision { return nil, "", fmt.Errorf("user authorization changed") }
+		if current == nil || !current.Enabled || current.AuthRevision != user.AuthRevision {
+			return nil, "", fmt.Errorf("user authorization changed")
+		}
 	}
 	token := randomHex(16)
-	m.mu.Lock()
-	m.tokens[token] = tokenInfo{
+	info := tokenInfo{
 		UserID:         user.ID,
 		Username:       user.Username,
 		Role:           "user",
@@ -341,8 +413,7 @@ func (m *AuthManager) AuthenticateUser(user *User, hasPassword bool, deviceID ..
 		DeviceID:       optionalTokenDeviceID(deviceID),
 		CreatedAt:      time.Now().UnixMilli(),
 	}
-	m.mu.Unlock()
-	if err := m.save(); err != nil {
+	if err := m.storeToken(token, info); err != nil {
 		return nil, "", err
 	}
 	cfg := m.configStore.Snapshot()
@@ -415,17 +486,11 @@ func (m *AuthManager) BuildUserObjectForUser(user *User, hasPassword bool) map[s
 
 // RevokeTokensByUserID removes all tokens belonging to a specific user.
 func (m *AuthManager) RevokeTokensByUserID(userID string) {
-	m.mu.Lock()
-	for token, info := range m.tokens {
-		if info.UserID == userID {
-			delete(m.tokens, token)
-			if m.identity != nil {
-				m.identity.DeleteCaptured(token)
-			}
-		}
-	}
-	m.mu.Unlock()
-	_ = m.save()
+	_ = m.RevokeTokensByUserIDDurably(userID)
+}
+
+func (m *AuthManager) RevokeTokensByUserIDDurably(userID string) error {
+	return m.revokeMatchingTokens(func(info tokenInfo) bool { return info.UserID == userID })
 }
 
 func (m *AuthManager) ProxyUserID() string {

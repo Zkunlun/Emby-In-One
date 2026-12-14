@@ -42,7 +42,7 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 	// renamed file root-owned: the service runs as an unprivileged user and
 	// would fail to read its config on the next start.
 	preserveOwner(tmpPath, path)
-	if err := replaceFile(tmpPath, path); err != nil {
+	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
@@ -50,14 +50,4 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 		_ = os.Chmod(path, mode)
 	}
 	return nil
-}
-
-func replaceFile(tmpPath, path string) error {
-	if err := os.Rename(tmpPath, path); err == nil {
-		return nil
-	} else if runtime.GOOS != "windows" {
-		return err
-	}
-	_ = os.Remove(path)
-	return os.Rename(tmpPath, path)
 }
