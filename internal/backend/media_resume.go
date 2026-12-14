@@ -158,9 +158,9 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 			}
 			q.Set("Ids", joinComma(g.originalIDs[start:end]))
 			attempted++
-			payload, err := client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Items", q, nil)
+			payload, _, err := a.requestBatchItems(r.Context(), reqCtx, client, q)
 			if err != nil || !a.isServerAllowed(reqCtx, serverID) {
-				continue
+				break
 			}
 			confirmed++
 			for _, item := range asItems(payload) {

@@ -108,8 +108,8 @@ func (a *App) hydrateMergeResults(r *http.Request, results []upstreamItemsResult
 					kind, _ := item["Type"].(string)
 					sources, _ := item["MediaSources"].([]any)
 					path, _ := item["Path"].(string)
-					needsFull := kind == "" || ((kind == "Movie" || kind == "Episode") && len(sources) == 0)
-					needsPath := requestedPath && (kind == "Movie" || kind == "Episode") && path == ""
+					needsFull := !result.FullSources && (kind == "" || ((kind == "Movie" || kind == "Episode") && len(sources) == 0))
+					needsPath := !result.FullSources && requestedPath && (kind == "Movie" || kind == "Episode") && path == ""
 					if id != "" && (needsFull || needsPath) && !seen[id] {
 						missing = append(missing, id)
 						seen[id] = true
@@ -271,9 +271,9 @@ func (a *App) fetchEncounteredMergeMetadata(ctx context.Context, reqCtx *Request
 			q.Set("Fields", "Path")
 		}
 		requestMergeFields(q)
-		payload, err := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Items", q, nil)
+		payload, _, err := a.requestBatchItems(ctx, reqCtx, client, q)
 		if err != nil || !a.isServerAllowed(reqCtx, client.ID) {
-			continue
+			break
 		}
 		for _, item := range asItems(payload) {
 			id := mergeWireItemID(item)

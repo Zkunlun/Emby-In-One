@@ -97,7 +97,13 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 					return upstreamItemsResult{Err: errBatchQueryNotTranslatable}
 				}
 				fullSources := requestMergeFields(serverQuery)
-				payload, err := c.RequestJSON(bgCtx, reqCtx, a.Identity, http.MethodGet, "/Items", serverQuery, nil)
+				var payload any
+				var err error
+				if hasBatchItemIDs(serverQuery) {
+					payload, fullSources, err = a.requestBatchItems(bgCtx, reqCtx, c, serverQuery)
+				} else {
+					payload, err = c.RequestJSON(bgCtx, reqCtx, a.Identity, http.MethodGet, "/Items", serverQuery, nil)
+				}
 				if err != nil {
 					return upstreamItemsResult{Err: err}
 				}
@@ -154,7 +160,19 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		filter, localFilter := a.prepareLocalUserFilter(w, r, query)
 		fullSources := requestMergeFields(query)
 		removePathScopedItemsUserQuery(query)
-		payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Users/"+resolved.Client.clientUserID()+"/Items", query, nil)
+		reqCtx := requestContextFrom(r.Context())
+		var payload any
+		var err error
+		if hasBatchItemIDs(query) {
+			translated, ok := translateBatchIDQueryForServer(query, resolved.ServerID, a.IDStore)
+			if !ok {
+				a.writePagedUserItems(w, r, nil)
+				return
+			}
+			payload, fullSources, err = a.requestBatchItems(r.Context(), reqCtx, resolved.Client, translated)
+		} else {
+			payload, err = resolved.Client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Users/"+resolved.Client.clientUserID()+"/Items", query, nil)
+		}
 		if err != nil {
 			// The upstream HTTP error may include its raw response body, which is
 			// internal diagnostic data rather than a client-safe API message.
@@ -440,14 +458,21 @@ func (a *App) fetchItemsAcrossUpstreams(ctx context.Context, reqCtx *RequestCont
 					serverQuery = translated
 				}
 				path := strings.Replace(pathTemplate, "%s", c.clientUserID(), 1)
-				payload, err := c.RequestJSON(bgCtx, reqCtx, a.Identity, http.MethodGet, path, serverQuery, body)
+				batchItems := hasBatchItemIDs(serverQuery) && (pathTemplate == "/Items" || pathTemplate == "/Users/%s/Items")
+				var payload any
+				var err error
+				if batchItems {
+					payload, fullSources, err = a.requestBatchItems(bgCtx, reqCtx, c, serverQuery)
+				} else {
+					payload, err = c.RequestJSON(bgCtx, reqCtx, a.Identity, http.MethodGet, path, serverQuery, body)
+				}
 				// Some Emby-compatible upstreams implement only one of the
 				// /Items and /Users/{id}/Items search surfaces. Only root-level
 				// nonblank SearchTerm queries may try the sibling endpoint.
 				// Never fall back after auth/server/transport errors or for
 				// ParentId-scoped browsing, which must stay within its library.
 				parent := firstQueryValue(serverQuery, "ParentId", "parentId", "parentid")
-				canTrySibling := (pathTemplate == "/Items" || pathTemplate == "/Users/%s/Items") &&
+				canTrySibling := !batchItems && (pathTemplate == "/Items" || pathTemplate == "/Users/%s/Items") &&
 					strings.TrimSpace(serverQuery.Get("SearchTerm")) != "" &&
 					(parent == "" || parent == "0" || parent == "root") &&
 					c.clientUserID() != ""

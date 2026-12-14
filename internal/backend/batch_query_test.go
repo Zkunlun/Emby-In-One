@@ -11,6 +11,65 @@ import (
 	"testing"
 )
 
+func TestBatchItemsFallbackOnlyAfterBadRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second int
+		want          int32
+	}{
+		{"details", 400, 400, 3},
+		{"user batch", 400, 200, 2},
+		{"unauthorized", 401, 400, 1},
+		{"forbidden", 403, 400, 1},
+		{"rate limited", 400, 429, 2},
+		{"server unavailable", 503, 400, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/Users/AuthenticateByName":
+					fmt.Fprint(w, `{"AccessToken":"upstream","User":{"Id":"upstream-user"}}`)
+				case "/Items":
+					calls.Add(1)
+					if r.URL.Query().Get("Ids") != "original" || r.URL.Query().Get("UserId") != "upstream-user" {
+						t.Error("root batch did not use the mapped item and user")
+					}
+					w.WriteHeader(tc.first)
+				case "/Users/upstream-user/Items":
+					calls.Add(1)
+					if r.URL.Query().Get("Ids") != "original" || r.URL.Query().Has("UserId") {
+						t.Error("user batch did not use the path user and mapped item")
+					}
+					w.WriteHeader(tc.second)
+					if tc.second == 200 {
+						fmt.Fprint(w, `{"Items":[{"Id":"original","Name":"Item","Type":"Folder"}]}`)
+					}
+				case "/Users/upstream-user/Items/original":
+					calls.Add(1)
+					fmt.Fprint(w, `{"Id":"original","Name":"Item","Type":"Folder"}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer upstream.Close()
+			withTempAppConfig(t, singleUpstreamConfig(upstream.URL), func(app *App, handler http.Handler) {
+				id := app.IDStore.GetOrCreateVirtualID("original", app.Upstream.Clients()[0].ID)
+				rr := doJSONRequest(t, handler, http.MethodGet, "/Items?Ids="+id, nil, loginToken(t, handler, "secret"))
+				if got := calls.Load(); got != tc.want {
+					t.Errorf("upstream requests = %d, want %d", got, tc.want)
+				}
+				if tc.want == 3 || tc.second == 200 {
+					items := asItems(decodeItemsResponse(t, rr.Body.Bytes()))
+					if len(items) != 1 || itemID(items[0]) != id {
+						t.Fatalf("missing projected item: %s", rr.Body.String())
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestItemsBatchQueryTranslatesDedupedMovieIDsAcrossServers(t *testing.T) {
 	var primaryIDs atomic.Value
 	var secondaryIDs atomic.Value
