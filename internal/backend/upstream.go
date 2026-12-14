@@ -1162,7 +1162,7 @@ func upstreamRedirectOrigin(target *url.URL) string {
 
 func redirectCredentialQueryKey(key string) bool {
 	switch strings.ToLower(key) {
-	case "api_key", "apikey", "x-emby-token", "access_token":
+	case "api_key", "apikey", "x-emby-token", "x-mediabrowser-token", "x-emby-authorization", "authorization", "access_token":
 		return true
 	}
 	return false

@@ -19,6 +19,68 @@ func hasLocalEmbyTokenQuery(query url.Values) bool {
 	return false
 }
 
+func TestNativeClientFormAndTokenAliases(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/Users/AuthenticateByName" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "upstream-token", "User": map[string]any{"Id": "user-a"}})
+			return
+		}
+		if r.URL.Path == "/CustomClientRoute" {
+			if hasLocalEmbyTokenQuery(r.URL.Query()) || r.Header.Get("X-MediaBrowser-Token") != "" || r.Header.Get("X-Emby-Token") != "upstream-token" {
+				t.Error("unexpected outbound credentials")
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+	withTempAppConfig(t, singleUpstreamConfig(upstream.URL), func(app *App, handler http.Handler) {
+		login := httptest.NewRequest(http.MethodPost, "/emby/Users/AuthenticateByName", strings.NewReader("uSeRnAmE=admin&pAsSwOrD=secret"))
+		login.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, login)
+		var response map[string]any
+		_ = json.Unmarshal(res.Body.Bytes(), &response)
+		token, _ := response["AccessToken"].(string)
+		if res.Code != 200 || token == "" {
+			t.Fatalf("form login status = %d", res.Code)
+		}
+		for _, tc := range []struct {
+			path, legacy, query, modern string
+			status                      int
+		}{
+			{"/emby/Users/Me", token, "", "", 200},
+			{"/Users/Me", "", token, "", 200},
+			{"/Users/Me", "conflict", token, token, 401},
+			{"/Users/Me", token, "conflict", "", 401},
+			{"/CustomClientRoute", token, token, "", 204},
+			{"/emby/Items/Prefixes", "", token, "", 200},
+			{"/emby/Items/Counts", "", token, "", 401},
+		} {
+			q := url.Values{}
+			if tc.query != "" {
+				q.Set("x-eMbY-tOkEn", tc.query)
+			}
+			r := httptest.NewRequest(http.MethodGet, tc.path+"?"+q.Encode(), nil)
+			r.Header["X-MediaBrowser-Token"] = []string{tc.legacy}
+			r.Header.Set("X-Emby-Token", tc.modern)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, r)
+			if rr.Code != tc.status {
+				t.Errorf("%s status = %d, want %d", tc.path, rr.Code, tc.status)
+			}
+			if tc.path == "/emby/Users/Me" && rr.Code == 200 {
+				user := map[string]any{}
+				_ = json.Unmarshal(rr.Body.Bytes(), &user)
+				if user["Id"] != app.Auth.ProxyUserID() {
+					t.Error("Users/Me did not return the current user")
+				}
+			}
+		}
+	})
+}
+
 func TestLocalTokenQueryCapyPlaybackInfo(t *testing.T) {
 	var sawLocalQueryToken, sawExpectedUserID, sawExpectedAuthHeader, sawIsPlayback atomic.Bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

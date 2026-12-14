@@ -9,15 +9,18 @@ import (
 // Sensitive query parameter names whose values must never reach a log line or an
 // error message. The comparison is case-insensitive.
 var outboundSensitiveQueryKeys = map[string]bool{
-	"api_key":       true,
-	"apikey":        true,
-	"token":         true,
-	"access_token":  true,
-	"accesstoken":   true,
-	"authorization": true,
-	"password":      true,
-	"pw":            true,
-	"pwd":           true,
+	"api_key":              true,
+	"apikey":               true,
+	"x-emby-token":         true,
+	"x-mediabrowser-token": true,
+	"x-emby-authorization": true,
+	"token":                true,
+	"access_token":         true,
+	"accesstoken":          true,
+	"authorization":        true,
+	"password":             true,
+	"pw":                   true,
+	"pwd":                  true,
 }
 
 // outboundVisibleQueryKeys are the query parameters worth keeping in a log line:

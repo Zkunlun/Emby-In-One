@@ -11,7 +11,7 @@ import (
 
 const (
 	allowMethods = "GET, POST, PUT, DELETE, OPTIONS"
-	allowHeaders = "Content-Type, Authorization, X-Emby-Token, X-Emby-Authorization, X-Emby-Client, X-Emby-Client-Version, X-Emby-Device-Name, X-Emby-Device-Id"
+	allowHeaders = "Content-Type, Authorization, X-Emby-Token, X-MediaBrowser-Token, X-Emby-Authorization, X-Emby-Client, X-Emby-Client-Version, X-Emby-Device-Name, X-Emby-Device-Id"
 )
 
 type statusCapture struct {
@@ -126,14 +126,23 @@ func (a *App) serveAdminAPIWithAudit(next http.Handler, w http.ResponseWriter, r
 }
 
 func identifyTokenSource(r *http.Request) string {
-	if r.Header.Get("X-Emby-Token") != "" {
-		return "X-Emby-Token"
+	for key, values := range r.Header {
+		if strings.EqualFold(key, "X-Emby-Token") || strings.EqualFold(key, "X-MediaBrowser-Token") {
+			for _, value := range values {
+				if strings.TrimSpace(value) != "" {
+					return http.CanonicalHeaderKey(key)
+				}
+			}
+		}
 	}
 	if r.URL.Query().Get("api_key") != "" {
 		return "api_key"
 	}
 	if r.URL.Query().Get("ApiKey") != "" {
 		return "ApiKey"
+	}
+	if !isCountsRoutePath(r.URL.Path) && queryKey(r.URL.Query(), "X-Emby-Token") != "" {
+		return "X-Emby-Token query"
 	}
 	if r.Header.Get("X-Emby-Authorization") != "" {
 		return "X-Emby-Authorization"
@@ -169,6 +178,19 @@ func canonicalStreamRoutePath(path string) string {
 	}
 }
 
+func canonicalNativeClientPath(path string) string {
+	parts := strings.Split(path, "/")
+	switch {
+	case len(parts) == 3 && strings.EqualFold(parts[1], "Users") && strings.EqualFold(parts[2], "Me"):
+		return "/Users/Me"
+	case len(parts) == 3 && strings.EqualFold(parts[1], "Items") && strings.EqualFold(parts[2], "Prefixes"):
+		return "/Items/Prefixes"
+	case len(parts) == 5 && strings.EqualFold(parts[1], "Users") && strings.EqualFold(parts[3], "Items") && strings.EqualFold(parts[4], "Prefixes"):
+		return "/Users/" + parts[2] + "/Items/Prefixes"
+	}
+	return path
+}
+
 func (a *App) prefixCompatMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
@@ -179,6 +201,13 @@ func (a *App) prefixCompatMiddleware(next http.Handler) http.Handler {
 			path = strings.TrimPrefix(path, "/emby")
 			if escaped != "" {
 				escaped = strings.TrimPrefix(escaped, "/emby")
+			}
+		}
+		native := canonicalNativeClientPath(path)
+		if native != path {
+			path = native
+			if escaped != "" {
+				escaped = canonicalNativeClientPath(escaped)
 			}
 		}
 		// GET media paths must reach their dedicated handlers even if a client
@@ -230,12 +259,6 @@ func (a *App) corsMiddleware(next http.Handler) http.Handler {
 		// The credential endpoints get no CORS grant at all, so a cross-origin page
 		// cannot read a login response. The limiter only counts real failures, so
 		// probes that never reach the credential check cannot lock a visitor out.
-		// The residual exposure: a form post needs no preflight, and the body parser
-		// accepts a JSON payload regardless of Content-Type, so a hostile page can
-		// still burn a visitor's failure budget with genuinely failing credentials.
-		// Enforcing an application/json Content-Type on these routes would close
-		// that if it ever becomes a problem. Emby's own clients talk to the server
-		// directly and are unaffected.
 		w.Header().Set("Access-Control-Allow-Methods", allowMethods)
 		w.Header().Set("Access-Control-Allow-Headers", allowHeaders)
 		if r.Method == http.MethodOptions && !isCountsRoutePath(r.URL.Path) {

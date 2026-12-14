@@ -53,8 +53,7 @@ func parseCountsQuery(raw string) (countsQuery, string) {
 	return countsQuery{userID: normalized["userid"]}, ""
 }
 
-// Retain extractToken's header/query/compound-header precedence while accepting
-// the Counts contract's case-insensitive query credential spelling. Restore the
+// Select the Counts contract's single API-key query credential. Restore the
 // exact original query before parameter validation; partial ParseQuery results
 // cannot turn an invalid query into a successful response.
 func (a *App) withCountsContext(next http.HandlerFunc) http.HandlerFunc {
@@ -72,14 +71,16 @@ func (a *App) withCountsContext(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 		prepared := r
-		if occurrences == 1 && token != "" {
+		if occurrences > 0 {
 			prepared = r.Clone(r.Context())
 			for name := range values {
 				if countsQueryName(name) == "api_key" {
 					delete(values, name)
 				}
 			}
-			values.Set("api_key", token)
+			if occurrences == 1 && token != "" {
+				values.Set("api_key", token)
+			}
 			prepared.URL.RawQuery = values.Encode()
 		}
 		a.withContext(func(w http.ResponseWriter, contextual *http.Request) {
@@ -120,7 +121,7 @@ func setCountsResponseHeaders(w http.ResponseWriter) {
 	headers.Set("Cache-Control", "private, no-store")
 	headers.Del("ETag")
 	headers.Del("Last-Modified")
-	headers.Add("Vary", "Authorization, X-Emby-Token, X-Emby-Authorization")
+	headers.Add("Vary", "Authorization, X-Emby-Token, X-MediaBrowser-Token, X-Emby-Authorization")
 }
 
 type countsHeadWriter struct{ http.ResponseWriter }

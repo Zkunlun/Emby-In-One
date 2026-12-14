@@ -13,6 +13,7 @@ func (a *App) Handler() http.Handler {
 
 	mux.HandleFunc("POST /Users/AuthenticateByName", a.withContext(a.handleAuthenticateByName))
 	mux.HandleFunc("GET /Users/Public", a.withContext(a.handleUsersPublic))
+	mux.HandleFunc("GET /Users/Me", a.withContext(a.requireAuth(a.handleUserObject)))
 	mux.HandleFunc("GET /Users/{userId}", a.withContext(a.requireAuth(a.handleUserObject)))
 	mux.HandleFunc("GET /Users/{userId}/Views", a.withContext(a.requireAuth(a.handleUserViews)))
 	mux.HandleFunc("GET /Users/{userId}/GroupingOptions", a.withContext(a.requireAuth(a.handleUserGroupingOptions)))

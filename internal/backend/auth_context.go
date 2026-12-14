@@ -28,7 +28,11 @@ type RequestContext struct {
 
 func (a *App) withContext(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token := extractToken(r)
+		token, conflict := requestToken(r)
+		if conflict {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Authentication required"})
+			return
+		}
 		var proxyUser *tokenInfo
 		if token != "" {
 			proxyUser = a.Auth.ValidateToken(token)
@@ -129,23 +133,52 @@ func (a *App) requireServerAccess(w http.ResponseWriter, r *http.Request, resolv
 }
 
 func extractToken(r *http.Request) string {
-	if token := r.Header.Get("X-Emby-Token"); token != "" {
-		return token
+	token, _ := requestToken(r)
+	return token
+}
+
+func requestToken(r *http.Request) (string, bool) {
+	token := ""
+	add := func(candidate string) bool {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" {
+			return true
+		}
+		if token != "" && token != candidate {
+			return false
+		}
+		token = candidate
+		return true
 	}
-	if token := r.URL.Query().Get("api_key"); token != "" {
-		return token
-	}
-	if token := r.URL.Query().Get("ApiKey"); token != "" {
-		return token
-	}
-	for _, headerName := range []string{"X-Emby-Authorization", "Authorization"} {
-		if auth := r.Header.Get(headerName); auth != "" {
-			if token := extractTokenFromAuthHeader(auth); token != "" {
-				return token
+	for name, values := range r.Header {
+		switch strings.ToLower(name) {
+		case "x-emby-token", "x-mediabrowser-token":
+			for _, value := range values {
+				if !add(value) {
+					return "", true
+				}
+			}
+		case "x-emby-authorization", "authorization":
+			for _, value := range values {
+				if !add(extractTokenFromAuthHeader(value)) {
+					return "", true
+				}
 			}
 		}
 	}
-	return ""
+	counts := isCountsRoutePath(r.URL.Path)
+	for name, values := range r.URL.Query() {
+		if !strings.EqualFold(name, "api_key") && !strings.EqualFold(name, "ApiKey") &&
+			(counts || !strings.EqualFold(name, "X-Emby-Token")) {
+			continue
+		}
+		for _, value := range values {
+			if !add(value) {
+				return "", true
+			}
+		}
+	}
+	return token, false
 }
 
 func extractTokenFromAuthHeader(header string) string {

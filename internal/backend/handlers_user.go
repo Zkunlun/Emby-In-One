@@ -1,9 +1,54 @@
 package backend
 
 import (
+	"errors"
+	"io"
+	"mime"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
+
+type authenticateCredentials struct {
+	Username string `json:"Username"`
+	Pw       string `json:"Pw"`
+	Password string `json:"Password"`
+}
+
+func decodeAuthenticateCredentials(r *http.Request, credentials *authenticateCredentials) error {
+	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if mediaType != "application/x-www-form-urlencoded" {
+		return decodeJSONBody(r, credentials)
+	}
+	defer r.Body.Close()
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return err
+	}
+	form, err := url.ParseQuery(string(raw))
+	if err != nil {
+		return err
+	}
+	fields := map[string]*string{"username": &credentials.Username, "pw": &credentials.Pw, "password": &credentials.Password}
+	seen := map[string]bool{}
+	for name, values := range form {
+		key := strings.ToLower(name)
+		field := fields[key]
+		if field == nil {
+			continue
+		}
+		if seen[key] || len(values) != 1 {
+			return errors.New("duplicate login form field")
+		}
+		seen[key] = true
+		*field = values[0]
+	}
+	if !seen["username"] {
+		return errors.New("missing login form username")
+	}
+	return nil
+}
 
 func (a *App) handleAuthenticateByName(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r, a.ConfigStore.Snapshot().Server.TrustProxy)
@@ -14,12 +59,8 @@ func (a *App) handleAuthenticateByName(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"message": "Too many failed login attempts, please try again later"})
 		return
 	}
-	var body struct {
-		Username string `json:"Username"`
-		Pw       string `json:"Pw"`
-		Password string `json:"Password"`
-	}
-	if err := decodeJSONBody(r, &body); err != nil {
+	var body authenticateCredentials
+	if err := decodeAuthenticateCredentials(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid request body"})
 		return
 	}
@@ -128,21 +169,23 @@ func (a *App) handleUsersPublic(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleUserObject(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
-	if reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role == "user" && a.UserStore != nil {
-		user := a.UserStore.Get(reqCtx.ProxyUser.UserID)
-		if user != nil && user.Enabled {
-			hasPassword, err := a.UserStore.hasPassword(user)
-			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "failed to read user password state"})
-				return
-			}
-			writeJSON(w, http.StatusOK, a.Auth.BuildUserObjectForUser(user, hasPassword))
-			return
-		}
-		if user == nil {
+	if reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
+		if a.UserStore == nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "User no longer exists"})
 			return
 		}
+		user := a.UserStore.Get(reqCtx.ProxyUser.UserID)
+		if user == nil || !user.Enabled {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "User no longer exists"})
+			return
+		}
+		hasPassword, err := a.UserStore.hasPassword(user)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "failed to read user password state"})
+			return
+		}
+		writeJSON(w, http.StatusOK, a.Auth.BuildUserObjectForUser(user, hasPassword))
+		return
 	}
 	writeJSON(w, http.StatusOK, a.Auth.BuildUserObject())
 }
