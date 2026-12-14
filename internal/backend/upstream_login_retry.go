@@ -36,6 +36,33 @@ func (c *UpstreamClient) beginAuthAttempt(now time.Time) bool {
 	return true
 }
 
+func (c *UpstreamClient) beginAuthRecovery(observation uint64, now time.Time) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.retired || c.apiObservation != observation {
+		return false
+	}
+	c.recoveryMu.Lock()
+	defer c.recoveryMu.Unlock()
+	if c.authAttemptInFlight || now.Before(c.nextAuthAttemptAt) || now.Before(c.retryAfterUntil) ||
+		(!c.lastRecovery.IsZero() && now.Sub(c.lastRecovery) < recoveryDebounce) {
+		return false
+	}
+	c.lastRecovery = now
+	c.authAttemptInFlight = true
+	return true
+}
+
+func (c *UpstreamClient) loginRetryAfter() time.Time {
+	now := c.loginRetryNow()
+	c.recoveryMu.Lock()
+	defer c.recoveryMu.Unlock()
+	if now.Before(c.retryAfterUntil) {
+		return c.retryAfterUntil
+	}
+	return time.Time{}
+}
+
 func (c *UpstreamClient) endAuthAttempt() {
 	c.recoveryMu.Lock()
 	c.authAttemptInFlight = false
@@ -62,21 +89,18 @@ func (c *UpstreamClient) recordAuthFailure(resp *http.Response) {
 		c.nextAuthAttemptAt = now.Add(authRetryDelay(c.authFailures))
 		c.recoveryMu.Unlock()
 	case http.StatusTooManyRequests:
-		c.recordRetryAfter(resp.Header, true)
+		c.recordLoginRetryAfter(resp.Header)
 	}
 }
 
-func (c *UpstreamClient) recordRetryAfter(header http.Header, authentication bool) {
+func (c *UpstreamClient) recordLoginRetryAfter(header http.Header) {
 	now := c.loginRetryNow()
 	delay := retryAfterDelay(header, now)
 	c.recoveryMu.Lock()
 	defer c.recoveryMu.Unlock()
 	if delay <= 0 {
-		failures := min(c.authFailures+1, maxAuthFailures)
-		if authentication {
-			c.authFailures = failures
-		}
-		delay = authRetryDelay(failures)
+		c.authFailures = min(c.authFailures+1, maxAuthFailures)
+		delay = authRetryDelay(c.authFailures)
 	}
 	if until := now.Add(delay); until.After(c.retryAfterUntil) {
 		c.retryAfterUntil = until
@@ -109,6 +133,7 @@ func (c *UpstreamClient) inheritAuthRetry(old *UpstreamClient) {
 	c.nowFn = old.nowFn
 	if c.configuredCountsLoginBinding() != old.configuredCountsLoginBinding() ||
 		c.Config.SpoofClient != old.Config.SpoofClient ||
+		c.Config.ProxyID != old.Config.ProxyID ||
 		customLoginHeaders(c.Config) != customLoginHeaders(old.Config) {
 		return
 	}
@@ -116,6 +141,7 @@ func (c *UpstreamClient) inheritAuthRetry(old *UpstreamClient) {
 	c.authFailures = old.authFailures
 	c.nextAuthAttemptAt = old.nextAuthAttemptAt
 	c.lastRecovery = old.lastRecovery
+	c.retryAfterUntil = old.retryAfterUntil
 	old.recoveryMu.Unlock()
 }
 

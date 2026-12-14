@@ -677,7 +677,7 @@ func TestOutboundIdentityRecovery(t *testing.T) {
 	// recovery callback must be scheduled from the preparation error path itself.
 	recovered := make(chan struct{}, 1)
 	client := newUpstreamClient(Config{}, UpstreamConfig{Name: "A", URL: "http://up.invalid"}, 0, nil)
-	client.onAuthError = func(*UpstreamClient) {
+	client.onAuthError = func(*UpstreamClient, uint64) {
 		select {
 		case recovered <- struct{}{}:
 		default:
@@ -698,7 +698,7 @@ func TestOutboundIdentityRecovery(t *testing.T) {
 	// A client-input error must not trigger a reconnect.
 	client2 := newUpstreamClient(Config{}, UpstreamConfig{Name: "B", URL: "http://up.invalid"}, 0, nil)
 	triggered := make(chan struct{}, 1)
-	client2.onAuthError = func(*UpstreamClient) {
+	client2.onAuthError = func(*UpstreamClient, uint64) {
 		select {
 		case triggered <- struct{}{}:
 		default:

@@ -557,7 +557,8 @@ func TestPassthroughAuthErrorRecoveryWithoutCapturedHeadersDoesNotCallUpstream(t
 		if client == nil {
 			t.Fatal("missing upstream client")
 		}
-		app.Upstream.handleUpstreamAuthError(client)
+		_, observation := client.observedAuthSnapshot()
+		app.Upstream.handleUpstreamAuthError(client, observation)
 		if authHits.Load() != 0 {
 			t.Fatalf("upstream AuthenticateByName hits = %d, want 0", authHits.Load())
 		}

@@ -112,7 +112,7 @@ func TestUpstreamRecoveryDebounce(t *testing.T) {
 	pool := &UpstreamPool{}
 
 	// Simulate the debounce check directly
-	client.onAuthError = func(c *UpstreamClient) {
+	client.onAuthError = func(c *UpstreamClient, _ uint64) {
 		c.recoveryMu.Lock()
 		if time.Since(c.lastRecovery) < recoveryDebounce {
 			c.recoveryMu.Unlock()
@@ -125,13 +125,13 @@ func TestUpstreamRecoveryDebounce(t *testing.T) {
 	_ = pool
 
 	// First call should go through
-	client.onAuthError(client)
+	client.onAuthError(client, 0)
 	if callCount.Load() != 1 {
 		t.Fatalf("first call should increment counter, got %d", callCount.Load())
 	}
 
 	// Immediate second call should be debounced
-	client.onAuthError(client)
+	client.onAuthError(client, 0)
 	if callCount.Load() != 1 {
 		t.Fatalf("second call should be debounced, got %d", callCount.Load())
 	}

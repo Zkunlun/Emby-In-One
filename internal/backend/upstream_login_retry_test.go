@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -37,7 +38,8 @@ func TestUpstreamLoginRetryDefersAutomaticCallers(t *testing.T) {
 	if *calls != 1 || client.IsOnline() || !strings.Contains(client.LastError, "Unauthorized") {
 		t.Fatal("initial API key validation did not record the auth failure")
 	}
-	pool.handleUpstreamAuthError(client)
+	_, observation := client.observedAuthSnapshot()
+	pool.handleUpstreamAuthError(client, observation)
 	pool.runHealthCheckCycle(ctx)
 	pool.retryOfflinePassthrough("", nil)
 	pool.LoginAll()
@@ -50,7 +52,7 @@ func TestUpstreamLoginRetryDefersAutomaticCallers(t *testing.T) {
 	}
 }
 
-func TestUpstreamLoginRetryAfterBlocksManualReconnect(t *testing.T) {
+func TestUpstreamLoginRetryAfterIgnoresOrdinaryTraffic(t *testing.T) {
 	status := http.StatusTooManyRequests
 	header := http.Header{"Retry-After": {"120"}}
 	pool, client, calls := newLoginRetryFixture(t, &status, header)
@@ -62,8 +64,46 @@ func TestUpstreamLoginRetryAfterBlocksManualReconnect(t *testing.T) {
 	}
 	resp.Body.Close()
 	status = http.StatusOK
-	if pool.Reconnect(0) != client || *calls != 1 || !client.IsOnline() {
-		t.Error("normal traffic Retry-After did not defer reconnect")
+	if pool.Reconnect(0) != client || *calls != 2 || !client.IsOnline() {
+		t.Error("normal traffic Retry-After deferred reconnect")
+	}
+}
+
+func TestUpstreamLoginRetryAfterReportedByAdminReconnect(t *testing.T) {
+	status := http.StatusTooManyRequests
+	pool, client, calls := newLoginRetryFixture(t, &status, http.Header{"Retry-After": {"120"}})
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	client.nowFn = func() time.Time { return now }
+	app := &App{ConfigStore: &ConfigStore{config: &Config{Upstream: []UpstreamConfig{client.Config}}}, Upstream: pool}
+	for attempt := 0; attempt < 2; attempt++ {
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/upstream/"+client.ID+"/reconnect", nil)
+		req.SetPathValue("id", client.ID)
+		res := httptest.NewRecorder()
+		app.handleAdminUpstreamReconnect(res, req)
+		want := now.Add(2 * time.Minute).Format(http.TimeFormat)
+		if res.Code != http.StatusTooManyRequests || res.Header().Get("Retry-After") != want || *calls != 1 {
+			t.Fatalf("attempt %d: status=%d, Retry-After=%q, auth requests=%d", attempt+1, res.Code, res.Header().Get("Retry-After"), *calls)
+		}
+	}
+}
+
+func TestUpstreamLoginRetryKeepsSessionDuringAndAfterRefresh(t *testing.T) {
+	status := http.StatusOK
+	pool, client, calls := newLoginRetryFixture(t, &status, nil)
+	client.setOnline("fixture-token", "fixture-user")
+	_, observation := client.observedAuthSnapshot()
+	if !client.beginAuthAttempt(client.loginRetryNow()) {
+		t.Fatal("failed to reserve login for refresh")
+	}
+	pool.handleUpstreamAuthError(client, observation)
+	if !client.IsOnline() || *calls != 0 {
+		t.Fatal("recovery disturbed a login already in progress")
+	}
+	client.runAuthAttempt(context.Background(), nil, pool.identity, nil)
+	client.endAuthAttempt()
+	pool.handleUpstreamAuthError(client, observation)
+	if !client.IsOnline() || *calls != 1 {
+		t.Fatal("an older observation disturbed the refreshed login")
 	}
 }
 
@@ -75,7 +115,8 @@ func TestUpstreamLoginRetryClockBackoff(t *testing.T) {
 	client.nowFn = func() time.Time { return now }
 	client.setOnline("fixture-token", "fixture-user")
 
-	pool.handleUpstreamAuthError(client)
+	_, observation := client.observedAuthSnapshot()
+	pool.handleUpstreamAuthError(client, observation)
 	if *calls != 1 || client.IsOnline() {
 		t.Fatal("an auth error did not take the client offline and attempt recovery")
 	}
@@ -83,7 +124,8 @@ func TestUpstreamLoginRetryClockBackoff(t *testing.T) {
 	for i, delay := range []time.Duration{30, 60, 120, 240, 480, 900, 900} {
 		want := i + 1
 		now = now.Add(delay*time.Second - time.Nanosecond)
-		pool.handleUpstreamAuthError(client)
+		_, observation := client.observedAuthSnapshot()
+		pool.handleUpstreamAuthError(client, observation)
 		pool.runHealthCheckCycle(ctx)
 		pool.retryOfflinePassthrough("", nil)
 		if *calls != want {
@@ -154,10 +196,11 @@ func TestUpstreamLoginRetryReloadCarriesMatchingState(t *testing.T) {
 		keepBackoff, keepRetryAfter bool
 	}{
 		{"unchanged", func(*UpstreamConfig) {}, true, true},
-		{"password changed", func(cfg *UpstreamConfig) { cfg.Password = "different-fixture-password" }, false, true},
-		{"spoof changed", func(cfg *UpstreamConfig) { cfg.SpoofClient = "custom" }, false, true},
-		{"custom headers changed", func(cfg *UpstreamConfig) { cfg.CustomUserAgent = "new-fixture-UA" }, false, true},
-		{"new upstream ID at same base", func(cfg *UpstreamConfig) { cfg.ID = "replacement" }, false, true},
+		{"password changed", func(cfg *UpstreamConfig) { cfg.Password = "different-fixture-password" }, false, false},
+		{"spoof changed", func(cfg *UpstreamConfig) { cfg.SpoofClient = "custom" }, false, false},
+		{"custom headers changed", func(cfg *UpstreamConfig) { cfg.CustomUserAgent = "new-fixture-UA" }, false, false},
+		{"proxy changed", func(cfg *UpstreamConfig) { cfg.ProxyID = "replacement" }, false, false},
+		{"new upstream ID at same base", func(cfg *UpstreamConfig) { cfg.ID = "replacement" }, false, false},
 		{"new base", func(cfg *UpstreamConfig) { cfg.URL = "http://127.0.0.2" }, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -165,19 +208,14 @@ func TestUpstreamLoginRetryReloadCarriesMatchingState(t *testing.T) {
 			headers := http.Header{}
 			pool, client, _ := newLoginRetryFixture(t, &status, headers)
 			client.nowFn = func() time.Time { return now }
-			pool.handleUpstreamAuthError(client)
-			status = http.StatusTooManyRequests
+			client.Login(context.Background(), nil, pool.identity)
 			headers.Set("Retry-After", "300")
-			resp, err := client.doRequest(context.Background(), nil, http.MethodGet, "/System/Info", nil, nil, nil, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			resp.Body.Close()
+			client.recordAuthFailure(&http.Response{StatusCode: http.StatusTooManyRequests, Header: headers})
 			cfg := client.Config
 			tc.edit(&cfg)
 			pool.Reload(Config{Upstream: []UpstreamConfig{cfg}})
 			reloaded := pool.GetClient(0)
-			hasBackoff := reloaded.authFailures == 1 && reloaded.nextAuthAttemptAt.Equal(now.Add(30*time.Second)) && reloaded.lastRecovery.Equal(now)
+			hasBackoff := reloaded.authFailures == 1 && reloaded.nextAuthAttemptAt.Equal(now.Add(30*time.Second))
 			hasRetryAfter := reloaded.retryAfterUntil.Equal(now.Add(5 * time.Minute))
 			if hasBackoff != tc.keepBackoff || hasRetryAfter != tc.keepRetryAfter {
 				t.Errorf("reload carried auth backoff=%v, Retry-After=%v", hasBackoff, hasRetryAfter)

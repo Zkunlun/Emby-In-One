@@ -11,9 +11,14 @@ type upstreamAuthSnapshot struct {
 
 // authSnapshot reads UserID and AccessToken under a single RLock.
 func (c *UpstreamClient) authSnapshot() upstreamAuthSnapshot {
+	auth, _ := c.observedAuthSnapshot()
+	return auth
+}
+
+func (c *UpstreamClient) observedAuthSnapshot() (upstreamAuthSnapshot, uint64) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return upstreamAuthSnapshot{UserID: c.UserID, AccessToken: c.AccessToken}
+	return upstreamAuthSnapshot{UserID: c.UserID, AccessToken: c.AccessToken}, c.apiObservation
 }
 
 // clientUserID returns the upstream's real user ID for single-field reads in

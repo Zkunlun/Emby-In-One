@@ -134,7 +134,7 @@ func TestMediaCountsAttemptUsesUnifiedTransportAndSuppressesRecovery(t *testing.
 				return &http.Response{StatusCode: status, Header: http.Header{}, Body: &countsTestClosingBody{Reader: strings.NewReader(body), closed: &closed}, Request: r}, nil
 			})
 			client.httpClient = &http.Client{Transport: transport}
-			client.onAuthError = func(*UpstreamClient) { recovery.Add(1); recoveryCalled <- struct{}{} }
+			client.onAuthError = func(*UpstreamClient, uint64) { recovery.Add(1); recoveryCalled <- struct{}{} }
 			source := prepareCountsSource(client, nil, "", [32]byte{})
 			got := requestCountsAttempt(context.Background(), source, false, time.Now)
 			if status == 401 || status == 403 {

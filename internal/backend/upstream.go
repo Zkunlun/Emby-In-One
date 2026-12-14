@@ -220,7 +220,7 @@ type UpstreamClient struct {
 	retryAfterUntil     time.Time
 	authAttemptInFlight bool
 	nowFn               func() time.Time // Immutable once published.
-	onAuthError         func(c *UpstreamClient)
+	onAuthError         func(c *UpstreamClient, observation uint64)
 	onCountsState       func() // Lock-free notification after client state locks release.
 	// streamHealth stores explicit per-stream-base liveness. Configured bases start
 	// unknown; only a real successful media request can revive a dead base.
@@ -298,7 +298,6 @@ func (p *UpstreamPool) Reload(cfg Config) {
 
 	oldByKey := make(map[string]*UpstreamClient, len(oldClients))
 	oldByStableKey := make(map[string]*UpstreamClient, len(oldClients))
-	retryAfterByBase := make(map[string]time.Time, len(oldClients))
 	for _, c := range oldClients {
 		if c == nil {
 			continue
@@ -306,11 +305,6 @@ func (p *UpstreamPool) Reload(cfg Config) {
 		stableKey := StableUpstreamKey(c.Config)
 		oldByKey[stableKey+"|"+legacyUpstreamKey(c.Config)] = c
 		oldByStableKey[stableKey] = c
-		c.recoveryMu.Lock()
-		if c.retryAfterUntil.After(retryAfterByBase[c.BaseURL]) {
-			retryAfterByBase[c.BaseURL] = c.retryAfterUntil
-		}
-		c.recoveryMu.Unlock()
 	}
 
 	clients := make([]*UpstreamClient, 0, len(cfg.Upstream))
@@ -319,7 +313,6 @@ func (p *UpstreamPool) Reload(cfg Config) {
 		newClient.onAuthError = p.handleUpstreamAuthError
 		newClient.onUserIDChanged = p.refreshUserIDSnapshot
 		newClient.onCountsState = countsListener
-		newClient.retryAfterUntil = retryAfterByBase[newClient.BaseURL]
 		newClient.inheritAuthRetry(oldByStableKey[StableUpstreamKey(newClient.Config)])
 		if old, ok := oldByKey[StableUpstreamKey(newClient.Config)+"|"+legacyUpstreamKey(newClient.Config)]; ok {
 			old.mu.RLock()
@@ -394,21 +387,12 @@ func (p *UpstreamPool) Reload(cfg Config) {
 	}
 }
 
-func (p *UpstreamPool) handleUpstreamAuthError(c *UpstreamClient) {
-	now := c.loginRetryNow()
-	if c.shouldDeferAutoLogin(now) {
-		if c.IsOnline() {
-			c.setOffline("upstream auth expired")
-		}
+func (p *UpstreamPool) handleUpstreamAuthError(c *UpstreamClient, observation uint64) {
+	if !c.beginAuthRecovery(observation, c.loginRetryNow()) {
 		return
 	}
-	c.recoveryMu.Lock()
-	if !c.lastRecovery.IsZero() && now.Sub(c.lastRecovery) < recoveryDebounce {
-		c.recoveryMu.Unlock()
-		return
-	}
-	c.lastRecovery = now
-	c.recoveryMu.Unlock()
+	defer c.endAuthAttempt()
+
 	if !p.canAttemptPassthroughLogin(c) {
 		if p.logger != nil {
 			p.logger.Warnf("[%s] Upstream auth error but passthrough recovery skipped — waiting for real client", c.Name)
@@ -419,8 +403,7 @@ func (p *UpstreamPool) handleUpstreamAuthError(c *UpstreamClient) {
 	if p.logger != nil {
 		p.logger.Warnf("[%s] Upstream auth error on normal request, triggering recovery re-login", c.Name)
 	}
-	c.setOffline("upstream auth expired")
-	c.Login(context.Background(), nil, p.identityService())
+	c.runAuthAttempt(context.Background(), nil, p.identityService(), nil)
 	if c.IsOnline() && p.logger != nil {
 		p.logger.Infof("[%s] Recovery re-login succeeded", c.Name)
 	}
@@ -891,6 +874,10 @@ func (c *UpstreamClient) loginWithHeaders(ctx context.Context, reqCtx *RequestCo
 		return
 	}
 	defer c.endAuthAttempt()
+	c.runAuthAttempt(ctx, reqCtx, identity, override)
+}
+
+func (c *UpstreamClient) runAuthAttempt(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, override http.Header) {
 	if !c.beginAPIStateObservation() {
 		return
 	}
@@ -1372,7 +1359,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	if c.isRetired() {
 		return nil, errNoUsableStreamBase
 	}
-	auth := c.authSnapshot()
+	auth, observation := c.observedAuthSnapshot()
 	if frozen, controlled, err := countsAuthForRequest(ctx, c); controlled {
 		if err != nil {
 			return nil, err
@@ -1397,7 +1384,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	preparedURL, err := prepareOutboundURLWithReport(fullURL, reqCtx, auth, policy)
 	if err != nil {
 		if !isCountsRequestContext(ctx) {
-			c.scheduleRecoveryForPreparationError(err)
+			c.scheduleRecoveryForPreparationError(err, observation)
 		}
 		return nil, err
 	}
@@ -1416,7 +1403,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	preparedBody, bodyOutcome, err := prepareOutboundBodyWithReport(body, reqCtx, auth, policy)
 	if err != nil {
 		if !isCountsRequestContext(ctx) {
-			c.scheduleRecoveryForPreparationError(err)
+			c.scheduleRecoveryForPreparationError(err, observation)
 		}
 		return nil, err
 	}
@@ -1558,12 +1545,9 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	if c.logger != nil {
 		c.logger.Debugf("[%s] <- %s %s %d", c.Name, method, logTarget, resp.StatusCode)
 	}
-	if resp.StatusCode == http.StatusTooManyRequests && mode == authModeNormal {
-		c.recordRetryAfter(resp.Header, false)
-	}
 	if (resp.StatusCode == 401 || resp.StatusCode == 403) &&
 		!isUpstreamLoginPath(path) && !isCountsRequestContext(ctx) && c.onAuthError != nil {
-		go c.onAuthError(c)
+		go c.onAuthError(c, observation)
 	}
 	return resp, nil
 }
@@ -1573,7 +1557,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 // to trigger the existing 401/403 recovery, so the debounced recovery callback is
 // scheduled here instead. Client-input errors and unclassified values never
 // trigger a reconnect.
-func (c *UpstreamClient) scheduleRecoveryForPreparationError(err error) {
+func (c *UpstreamClient) scheduleRecoveryForPreparationError(err error, observation uint64) {
 	prep, ok := asPreparationError(err)
 	if !ok || prep.Kind != "missing-upstream-auth-state" {
 		return
@@ -1581,7 +1565,7 @@ func (c *UpstreamClient) scheduleRecoveryForPreparationError(err error) {
 	if c.onAuthError == nil {
 		return
 	}
-	go c.onAuthError(c)
+	go c.onAuthError(c, observation)
 }
 
 func (c *UpstreamClient) identityHeaders(reqCtx *RequestContext, identity *ClientIdentityService) http.Header {

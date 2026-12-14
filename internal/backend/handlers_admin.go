@@ -339,6 +339,15 @@ func (a *App) handleAdminUpstreamReconnect(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Server not found"})
 		return
 	}
+	if until := client.loginRetryAfter(); !until.IsZero() {
+		until = until.UTC()
+		w.Header().Set("Retry-After", until.Format(http.TimeFormat))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":   "Upstream login deferred until " + until.Format(time.RFC3339),
+			"retryAt": until,
+		})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "online": client.IsOnline()})
 }
 
