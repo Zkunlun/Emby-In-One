@@ -33,6 +33,17 @@ var simpleIDFields = map[string]struct{}{
 	"StreamId":              {},
 }
 
+// Bind a view's preferences to the same source item used for visibility checks.
+// Some upstreams supply a separate preference ID that cannot identify the view.
+func bindLibraryDisplayPreferencesID(item map[string]any) {
+	if !isLibraryViewType(itemText(item, "Type")) || itemText(item, "DisplayPreferencesId") == "" {
+		return
+	}
+	if id := itemID(item); id != "" && id != "0" {
+		item["DisplayPreferencesId"] = id
+	}
+}
+
 func rewriteResponseIDs(value any, serverID string, idStore *IDStore, proxyServerID, proxyUserID string) any {
 	switch typed := value.(type) {
 	case []any:
@@ -41,13 +52,7 @@ func rewriteResponseIDs(value any, serverID string, idStore *IDStore, proxyServe
 		}
 		return typed
 	case map[string]any:
-		// Use the library's own virtual ID for its local preferences so visibility
-		// checks also work when the upstream uses a separate preference ID.
-		if isLibraryViewType(itemText(typed, "Type")) && itemText(typed, "DisplayPreferencesId") != "" {
-			if id := itemID(typed); id != "" && id != "0" {
-				typed["DisplayPreferencesId"] = id
-			}
-		}
+		bindLibraryDisplayPreferencesID(typed)
 		for key, raw := range typed {
 			switch key {
 			case "ServerId":

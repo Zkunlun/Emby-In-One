@@ -85,7 +85,7 @@ func (a *App) clientPreferencesResponse(reqCtx *RequestContext, key clientPrefer
 		ids: a.IDStore, scope: scope, hidden: a.hiddenLibrariesFor(reqCtx),
 		known: map[string]bool{}, blocked: map[string]bool{},
 	}
-	if visibility.excludes(key.target, false) {
+	if visibility.excludes(key.target, false) || visibility.hasBlockedReference(key.target) {
 		return http.StatusForbidden, map[string]any{"message": "Access denied"}
 	}
 	if a.clientPreferences == nil {

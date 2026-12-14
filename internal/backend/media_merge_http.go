@@ -605,6 +605,7 @@ func (a *App) logMergeHTTPError(err error) {
 // which must never remint a group or fall back from a multi-version raw item.
 func (a *App) projectMergeItem(raw map[string]any, server, id, user string) map[string]any {
 	item := deepCloneMap(raw)
+	bindLibraryDisplayPreferencesID(item)
 	original, _ := raw["Id"].(string)
 	var sources []any
 	_, hasSources := raw["MediaSources"]
