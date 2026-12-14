@@ -18,15 +18,18 @@ type clientPreferencesStore struct {
 }
 
 func newClientPreferencesStore(db *sqliteDB) (*clientPreferencesStore, error) {
-	err := db.writeParams(`
-		CREATE TABLE IF NOT EXISTS client_preferences (
-			user_id TEXT NOT NULL,
-			target_id TEXT NOT NULL,
-			client TEXT NOT NULL,
-			payload TEXT NOT NULL,
-			PRIMARY KEY (user_id, target_id, client)
-		)
-	`)
+	err := db.withWriteTx(func() error {
+		return db.exec(`
+			CREATE TABLE IF NOT EXISTS client_preferences (
+				user_id TEXT NOT NULL,
+				target_id TEXT NOT NULL,
+				client TEXT NOT NULL,
+				payload TEXT NOT NULL,
+				PRIMARY KEY (user_id, target_id, client)
+			);
+			CREATE INDEX IF NOT EXISTS idx_client_preferences_target ON client_preferences(target_id);
+		`)
+	})
 	return &clientPreferencesStore{db: db}, err
 }
 

@@ -200,6 +200,11 @@ func (a *App) applyServerCleanupSQL(db *sqliteDB, op watchCleanupOperation) (*se
 	// Simple source-owned mappings can be removed in bounded batches. Keep
 	// the original watch-progress -> additional -> primary deletion order,
 	// and run everything inside the same lifecycle transaction.
+	if a.clientPreferences != nil {
+		if err := execLifecycleIDBatches(db, removedVirtualIDs, `DELETE FROM client_preferences WHERE target_id IN ({ids})`, 1); err != nil {
+			return nil, err
+		}
+	}
 	for _, query := range []string{
 		`DELETE FROM user_watch_progress WHERE virtual_item_id IN ({ids})`,
 		`DELETE FROM id_additional_instances WHERE virtual_id IN ({ids})`,
