@@ -148,6 +148,9 @@ func (p *UpstreamPool) runHealthCheckCycle(ctx context.Context) {
 			}(client)
 			continue
 		}
+		if client.shouldDeferAutoLogin(client.loginRetryNow()) {
+			continue
+		}
 		// Skip passthrough upstreams without any captured client identity
 		if client.Config.SpoofClient == "passthrough" && client.Config.APIKey == "" {
 			if identity == nil || !identity.HasCapturedHeaders(client.serverKey) {

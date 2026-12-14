@@ -212,10 +212,16 @@ type UpstreamClient struct {
 	transport         http.RoundTripper // per-client transport (shared or proxy-specific)
 	logger            *Logger
 	timeouts          TimeoutsConfig
-	recoveryMu        sync.Mutex
-	lastRecovery      time.Time
-	onAuthError       func(c *UpstreamClient)
-	onCountsState     func() // Lock-free notification after client state locks release.
+	// recoveryMu is a leaf lock for login retry scheduling and admission.
+	recoveryMu          sync.Mutex
+	lastRecovery        time.Time
+	authFailures        int
+	nextAuthAttemptAt   time.Time
+	retryAfterUntil     time.Time
+	authAttemptInFlight bool
+	nowFn               func() time.Time // Immutable once published.
+	onAuthError         func(c *UpstreamClient)
+	onCountsState       func() // Lock-free notification after client state locks release.
 	// streamHealth stores explicit per-stream-base liveness. Configured bases start
 	// unknown; only a real successful media request can revive a dead base.
 	// lastFailure only throttles when a dead base may be probed again.
@@ -291,10 +297,20 @@ func (p *UpstreamPool) Reload(cfg Config) {
 	p.mu.RUnlock()
 
 	oldByKey := make(map[string]*UpstreamClient, len(oldClients))
+	oldByStableKey := make(map[string]*UpstreamClient, len(oldClients))
+	retryAfterByBase := make(map[string]time.Time, len(oldClients))
 	for _, c := range oldClients {
-		if c != nil {
-			oldByKey[StableUpstreamKey(c.Config)+"|"+legacyUpstreamKey(c.Config)] = c
+		if c == nil {
+			continue
 		}
+		stableKey := StableUpstreamKey(c.Config)
+		oldByKey[stableKey+"|"+legacyUpstreamKey(c.Config)] = c
+		oldByStableKey[stableKey] = c
+		c.recoveryMu.Lock()
+		if c.retryAfterUntil.After(retryAfterByBase[c.BaseURL]) {
+			retryAfterByBase[c.BaseURL] = c.retryAfterUntil
+		}
+		c.recoveryMu.Unlock()
 	}
 
 	clients := make([]*UpstreamClient, 0, len(cfg.Upstream))
@@ -303,6 +319,8 @@ func (p *UpstreamPool) Reload(cfg Config) {
 		newClient.onAuthError = p.handleUpstreamAuthError
 		newClient.onUserIDChanged = p.refreshUserIDSnapshot
 		newClient.onCountsState = countsListener
+		newClient.retryAfterUntil = retryAfterByBase[newClient.BaseURL]
+		newClient.inheritAuthRetry(oldByStableKey[StableUpstreamKey(newClient.Config)])
 		if old, ok := oldByKey[StableUpstreamKey(newClient.Config)+"|"+legacyUpstreamKey(newClient.Config)]; ok {
 			old.mu.RLock()
 			newClient.AccessToken = old.AccessToken
@@ -377,12 +395,19 @@ func (p *UpstreamPool) Reload(cfg Config) {
 }
 
 func (p *UpstreamPool) handleUpstreamAuthError(c *UpstreamClient) {
+	now := c.loginRetryNow()
+	if c.shouldDeferAutoLogin(now) {
+		if c.IsOnline() {
+			c.setOffline("upstream auth expired")
+		}
+		return
+	}
 	c.recoveryMu.Lock()
-	if time.Since(c.lastRecovery) < recoveryDebounce {
+	if !c.lastRecovery.IsZero() && now.Sub(c.lastRecovery) < recoveryDebounce {
 		c.recoveryMu.Unlock()
 		return
 	}
-	c.lastRecovery = time.Now()
+	c.lastRecovery = now
 	c.recoveryMu.Unlock()
 	if !p.canAttemptPassthroughLogin(c) {
 		if p.logger != nil {
@@ -714,6 +739,7 @@ func (p *UpstreamPool) ReconnectByID(id string) *UpstreamClient {
 	if client == nil {
 		return nil
 	}
+	client.resetAuthBackoff()
 	identity := p.identityService()
 	if !p.canAttemptPassthroughLogin(client) {
 		if p.logger != nil {
@@ -730,6 +756,7 @@ func (p *UpstreamPool) Reconnect(index int) *UpstreamClient {
 	if client == nil {
 		return nil
 	}
+	client.resetAuthBackoff()
 	identity := p.identityService()
 	if !p.canAttemptPassthroughLogin(client) {
 		if p.logger != nil {
@@ -816,6 +843,9 @@ func (p *UpstreamPool) retryOfflinePassthrough(token string, headers http.Header
 		if reqCtx != nil && reqCtx.ProxyUser.Role != "admin" && !containsString(reqCtx.ProxyUser.AllowedServers, client.ID) {
 			continue
 		}
+		if client.shouldDeferAutoLogin(client.loginRetryNow()) {
+			continue
+		}
 		client.loginWithHeaders(context.Background(), reqCtx, identity, cloneHeader(headers))
 	}
 }
@@ -857,6 +887,10 @@ func (c *UpstreamClient) Login(ctx context.Context, reqCtx *RequestContext, iden
 }
 
 func (c *UpstreamClient) loginWithHeaders(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, override http.Header) {
+	if !c.beginAuthAttempt(c.loginRetryNow()) {
+		return
+	}
+	defer c.endAuthAttempt()
 	if !c.beginAPIStateObservation() {
 		return
 	}
@@ -917,6 +951,7 @@ func (c *UpstreamClient) loginWithHeaders(ctx context.Context, reqCtx *RequestCo
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		c.recordAuthFailure(resp)
 		if c.logger != nil {
 			c.logger.Errorf("[%s] Login failed: %s", c.Name, resp.Status)
 			if c.Config.SpoofClient == "passthrough" && (resp.StatusCode == 401 || resp.StatusCode == 403) {
@@ -968,6 +1003,7 @@ func (c *UpstreamClient) validateAPIKey(ctx context.Context, reqCtx *RequestCont
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		c.recordAuthFailure(resp)
 		if c.logger != nil {
 			c.logger.Errorf("[%s] API key validation failed: %s", c.Name, resp.Status)
 		}
@@ -1000,8 +1036,8 @@ func (c *UpstreamClient) setOnline(token, userID string) {
 	defer c.notifyCountsState()
 	defer c.notifyUserIDChanged()
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.retired {
+		c.mu.Unlock()
 		return
 	}
 	c.apiObservation++
@@ -1010,6 +1046,8 @@ func (c *UpstreamClient) setOnline(token, userID string) {
 	c.Online = true
 	c.countsLoginConfig = c.configuredCountsLoginBinding()
 	c.LastError = ""
+	c.mu.Unlock()
+	c.resetAuthBackoff()
 }
 
 func (c *UpstreamClient) setOffline(message string) {
@@ -1513,6 +1551,9 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	}
 	if c.logger != nil {
 		c.logger.Debugf("[%s] <- %s %s %d", c.Name, method, logTarget, resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests && mode == authModeNormal {
+		c.recordRetryAfter(resp.Header, false)
 	}
 	if (resp.StatusCode == 401 || resp.StatusCode == 403) &&
 		!isUpstreamLoginPath(path) && !isCountsRequestContext(ctx) && c.onAuthError != nil {
