@@ -132,6 +132,10 @@ func (a *App) withAdminMutation(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		a.adminMutationMu.Lock()
 		defer a.adminMutationMu.Unlock()
+		if !a.currentRequestAuthorized(requestContextFrom(r.Context())) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Authentication required"})
+			return
+		}
 		next(w, r)
 	}
 }

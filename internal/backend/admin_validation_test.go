@@ -98,6 +98,29 @@ func TestAdminMutationSerializesRoutesAfterAuthorization(t *testing.T) {
 	})
 }
 
+func TestAdminMutationRequiresLiveAuthorizationAtEntry(t *testing.T) {
+	withTempAppPrepared(t, parityConfigWithUpstreams(""), nil, func(app *App, handler http.Handler, _ string) {
+		token := loginToken(t, handler, "secret")
+		mutation := app.withAdminMutation(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+		req := httptest.NewRequest(http.MethodPut, "/admin/api/settings", nil)
+		req.Header.Set("X-Emby-Token", token)
+		serve := app.withContext(app.requireAdmin(func(w http.ResponseWriter, r *http.Request) {
+			revoked, err := app.Auth.RevokeTokenDurably(token)
+			if err != nil || !revoked {
+				t.Fatalf("failed to revoke fixture token: %v", err)
+			}
+			mutation(w, r)
+		}))
+		rr := httptest.NewRecorder()
+		serve(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("mutation entry status = %d, want 401", rr.Code)
+		}
+	})
+}
+
 func TestValidateTimeoutsRanges(t *testing.T) {
 	valid := TimeoutsConfig{
 		API: 30000, Global: 15000, Login: 10000, HealthCheck: 10000, HealthInterval: 60000,
