@@ -48,6 +48,7 @@ func (a *App) handleUserItemsResume(w http.ResponseWriter, r *http.Request) {
 			filtered := filterSeriesItems(asItems(payload), originalIDs)
 			if len(filtered) > 0 {
 				a.rewriteItems(filtered, inst.ServerID, a.clientFacingUserIDFor(r))
+				sanitizeRegularMediaPayload(r, filtered)
 				writeJSON(w, http.StatusOK, map[string]any{"Items": filtered, "TotalRecordCount": len(filtered), "StartIndex": 0})
 				return
 			}
@@ -64,7 +65,9 @@ func (a *App) handleUserItemsResume(w http.ResponseWriter, r *http.Request) {
 	if a.failAllMediaListUpstreams(w, r, results) {
 		return
 	}
-	writeJSON(w, http.StatusOK, a.mergedItemsPayload(results, a.clientFacingUserIDFor(r), reqCtx))
+	payload := a.mergedItemsPayload(results, a.clientFacingUserIDFor(r), reqCtx)
+	sanitizeRegularMediaPayload(r, payload)
+	writeJSON(w, http.StatusOK, payload)
 }
 
 // handleLocalResume serves resume items from local WatchStore for non-admin users.

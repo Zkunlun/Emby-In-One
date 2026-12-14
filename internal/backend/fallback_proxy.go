@@ -18,6 +18,7 @@ func (a *App) handleFallbackProxy(w http.ResponseWriter, r *http.Request) {
 
 // Only the dedicated legacy lifecycle routes supply a watch event.
 func (a *App) handleFallbackProxyWithWatchEvent(w http.ResponseWriter, r *http.Request, watchKind *playbackWatchEventKind) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	reqCtx := requestContextFrom(r.Context())
 	targetClient, rewrittenPath, serverID, query, ambiguous := a.resolveFallbackTarget(r, reqCtx)
 	if watchKind != nil {
@@ -113,19 +114,23 @@ func (a *App) handleFallbackProxyWithWatchEvent(w http.ResponseWriter, r *http.R
 	// silently truncated and a shorter one leaves the client waiting for bytes that
 	// never arrive. Each path below is responsible for its own length: the byte-exact
 	// passthrough re-copies it, the buffered paths let net/http compute it.
-	copySelectedHeaders(w.Header(), resp.Header, []string{"Content-Type", "Content-Range", "Accept-Ranges", "Cache-Control", "ETag", "Last-Modified", "Content-Disposition"})
+	copySelectedHeaders(w.Header(), resp.Header, []string{"Content-Type", "Content-Range", "Accept-Ranges", "Content-Disposition"})
 	contentType := resp.Header.Get("Content-Type")
 
 	// For successful responses with binary (non-text, non-JSON) content types,
 	// stream directly to avoid buffering large image/audio/video bodies.
 	// Text types and error responses are always buffered for ID rewriting / HTML sanitisation.
 	mediaLower := strings.ToLower(contentType)
-	if resp.StatusCode < http.StatusBadRequest && contentType != "" &&
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusBadRequest && contentType != "" &&
 		!isJSONContentType(contentType) && !strings.HasPrefix(mediaLower, "text/") {
 		// io.Copy forwards the upstream bytes untouched, so the upstream length still
 		// applies and can be passed through for exact framing.
-		if contentLength := resp.Header.Get("Content-Length"); contentLength != "" {
-			w.Header().Set("Content-Length", contentLength)
+		copySelectedHeaders(w.Header(), resp.Header, []string{"Content-Length", "ETag", "Last-Modified"})
+		w.Header().Del("Cache-Control")
+		if isRegularProxyUser(r) {
+			w.Header().Set("Cache-Control", privateFallbackCacheControl(resp.Header.Values("Cache-Control")))
+		} else {
+			copySelectedHeaders(w.Header(), resp.Header, []string{"Cache-Control"})
 		}
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, resp.Body)
@@ -169,6 +174,25 @@ func (a *App) handleFallbackProxyWithWatchEvent(w http.ResponseWriter, r *http.R
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(bodyBytes)
+}
+
+func privateFallbackCacheControl(values []string) string {
+	raw := strings.Join(values, ",")
+	if raw == "" || strings.Contains(raw, "\"") {
+		return "private, no-store"
+	}
+	directives := []string{"private"}
+	for _, directive := range strings.Split(raw, ",") {
+		directive = strings.TrimSpace(directive)
+		name, _, _ := strings.Cut(directive, "=")
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "", "public", "private", "s-maxage":
+			continue
+		default:
+			directives = append(directives, directive)
+		}
+	}
+	return strings.Join(directives, ", ")
 }
 
 // Query keys are case-insensitive at the Emby API boundary, even though Go's

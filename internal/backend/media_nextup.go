@@ -52,6 +52,7 @@ func (a *App) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				filtered = a.rewriteMergeResponseItems(r, filtered, inst.ServerID, true)
+				sanitizeRegularMediaPayload(r, filtered)
 				writeJSON(w, http.StatusOK, map[string]any{"Items": filtered, "TotalRecordCount": len(filtered), "StartIndex": 0})
 				return
 			}
@@ -67,7 +68,9 @@ func (a *App) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 	if a.failAllMediaListUpstreams(w, r, results) {
 		return
 	}
-	writeJSON(w, http.StatusOK, a.mergedItemsPayload(results, a.clientFacingUserIDFor(r), reqCtx))
+	payload := a.mergedItemsPayload(results, a.clientFacingUserIDFor(r), reqCtx)
+	sanitizeRegularMediaPayload(r, payload)
+	writeJSON(w, http.StatusOK, payload)
 }
 
 // handleLocalNextUp computes NextUp from local WatchStore for non-admin users.

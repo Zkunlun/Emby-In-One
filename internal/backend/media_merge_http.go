@@ -61,7 +61,7 @@ func (a *App) hydrateMergeResults(r *http.Request, results []upstreamItemsResult
 		timeout = 15 * time.Second
 	}
 	requestedPath := false
-	if r.URL != nil {
+	if !isRegularProxyUser(r) && r.URL != nil {
 		for key, values := range r.URL.Query() {
 			if !strings.EqualFold(key, "Fields") {
 				continue

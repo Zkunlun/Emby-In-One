@@ -1049,6 +1049,7 @@ func (a *App) overlayLocalUserDataItems(r *http.Request, items []map[string]any)
 	for _, item := range items {
 		a.filterAuthorizedMediaSources(requestContextFrom(r.Context()), item)
 	}
+	sanitizeRegularMediaPayload(r, items)
 	if a.WatchStore == nil || !isRegularProxyUser(r) || len(items) == 0 {
 		return
 	}

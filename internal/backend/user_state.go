@@ -12,6 +12,7 @@ import (
 // BaseItem/UserData objects. Administrators intentionally keep upstream state.
 func (a *App) normalizeLocalUserDataPayload(r *http.Request, payload any) {
 	a.filterAuthorizedMediaSources(requestContextFrom(r.Context()), payload)
+	sanitizeRegularMediaPayload(r, payload)
 	if a.WatchStore == nil || !isRegularProxyUser(r) || payload == nil {
 		return
 	}
@@ -143,6 +144,7 @@ func isBaseItemStateCandidate(m map[string]any) bool {
 // their current response ordering and ID semantics.
 func (a *App) normalizeLocalUserDataForItem(r *http.Request, virtualItemID string, payload any) {
 	a.filterAuthorizedMediaSources(requestContextFrom(r.Context()), payload)
+	sanitizeRegularMediaPayload(r, payload)
 	if a.WatchStore == nil || !isRegularProxyUser(r) || virtualItemID == "" || payload == nil {
 		return
 	}

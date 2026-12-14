@@ -73,7 +73,9 @@ func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, up
 		}
 		return items
 	})
-	writeJSON(w, http.StatusOK, flattenItems(groups))
+	items := flattenItems(groups)
+	sanitizeRegularMediaPayload(r, items)
+	writeJSON(w, http.StatusOK, items)
 }
 
 func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) {
@@ -95,6 +97,7 @@ func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) 
 		return items
 	})
 	results := flattenItems(groups)
+	sanitizeRegularMediaPayload(r, results)
 	writeJSON(w, http.StatusOK, map[string]any{"Items": toAnySlice(results), "TotalRecordCount": len(results), "StartIndex": 0})
 }
 
@@ -124,6 +127,7 @@ func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endp
 		return items
 	})
 	results := flattenItems(groups)
+	sanitizeRegularMediaPayload(r, results)
 	writeJSON(w, http.StatusOK, map[string]any{"Items": toAnySlice(results), "TotalRecordCount": len(results), "StartIndex": 0})
 }
 func (a *App) handleShowsSeasons(w http.ResponseWriter, r *http.Request) {
@@ -469,11 +473,11 @@ func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 }
 
 const (
-	imageCopyBufferSize     = 32 * 1024
-	imageFlightMaxBytes     = 2 << 20
-	imageFlightTimeout      = 30 * time.Second
-	imageTagCacheControl    = "public, max-age=2592000, immutable"
-	imageNoTagCacheControl  = "public, max-age=86400"
+	imageCopyBufferSize    = 32 * 1024
+	imageFlightMaxBytes    = 2 << 20
+	imageFlightTimeout     = 30 * time.Second
+	imageTagCacheControl   = "public, max-age=2592000, immutable"
+	imageNoTagCacheControl = "public, max-age=86400"
 )
 
 var imageCopyBufferPool = sync.Pool{

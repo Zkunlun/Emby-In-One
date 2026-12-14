@@ -134,6 +134,7 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := cloneValues(r.URL.Query())
+	regularUser := isRegularProxyUser(r)
 	body := map[string]any{}
 	if r.Method == http.MethodPost && r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -374,7 +375,11 @@ collectPlayback:
 			// ItemId here makes clients that construct external-subtitle URLs from this field
 			// address an ID EIO cannot resolve.
 			mediaSource["ItemId"] = r.PathValue("itemId")
-			if directURL, ok := mediaSource["DirectStreamUrl"].(string); ok && directURL != "" {
+			directURL, _ := mediaSource["DirectStreamUrl"].(string)
+			addProxyStream := regularUser && directURL == "" &&
+				strings.EqualFold(itemText(mediaSource, "Protocol"), "Http") &&
+				!playbackRequiresTranscoding(query, body, mediaSource)
+			if directURL != "" || addProxyStream {
 				// Keep the client-facing URL on EIO's canonical route, but remember the exact
 				// upstream business path. Some upstreams authorize that path verbatim and reject
 				// the generic /Videos/{id}/stream.ext shape.
@@ -405,9 +410,16 @@ collectPlayback:
 					proxyURL.Set("api_key", reqCtx.ProxyToken)
 				}
 				mediaSource["DirectStreamUrl"] = "/Videos/" + r.PathValue("itemId") + "/" + clientRest + "?" + proxyURL.Encode()
+				if addProxyStream {
+					mediaSource["SupportsDirectPlay"] = false
+					mediaSource["SupportsDirectStream"] = true
+				}
 			}
 			if transcodingURL, ok := mediaSource["TranscodingUrl"].(string); ok && transcodingURL != "" {
 				parsed, err := url.Parse(transcodingURL)
+				if err != nil && regularUser {
+					delete(mediaSource, "TranscodingUrl")
+				}
 				if err == nil {
 					if parsed.Scheme == "" {
 						parsed, _ = url.Parse(inst.Client.StreamBaseURL + transcodingURL)
@@ -418,6 +430,13 @@ collectPlayback:
 					queryValues := parsed.Query()
 					queryValues.Del("api_key")
 					queryValues.Del("ApiKey")
+					if regularUser {
+						for key := range queryValues {
+							if redirectCredentialQueryKey(key) {
+								queryValues.Del(key)
+							}
+						}
+					}
 					if originalMSID != "" {
 						queryValues.Set("MediaSourceId", virtualMSID)
 					}
@@ -433,7 +452,7 @@ collectPlayback:
 			// Rewrite HTTP paths by exact path segment. MediaSource IDs can contain the
 			// item ID (for example mediasource_15511), so whole-string replacement can
 			// corrupt the MediaSource segment before it is virtualised.
-			if protocol, _ := mediaSource["Protocol"].(string); protocol == "Http" {
+			if protocol, _ := mediaSource["Protocol"].(string); !regularUser && protocol == "Http" {
 				if msPath, ok := mediaSource["Path"].(string); ok && msPath != "" {
 					mediaSource["Path"] = rewriteMediaPathIDs(msPath, inst.OriginalID, r.PathValue("itemId"), originalMSID, virtualMSID)
 				}
@@ -447,6 +466,13 @@ collectPlayback:
 								queryValues := parsed.Query()
 								queryValues.Del("api_key")
 								queryValues.Del("ApiKey")
+								if regularUser {
+									for key := range queryValues {
+										if redirectCredentialQueryKey(key) {
+											queryValues.Del(key)
+										}
+									}
+								}
 								if virtualPlaySessionID != "" {
 									queryValues.Set("PlaySessionId", virtualPlaySessionID)
 								}
@@ -462,11 +488,17 @@ collectPlayback:
 								parsed.User = nil
 								parsed.Opaque = ""
 								deliveryURL = parsed.String()
+							} else if regularUser {
+								delete(stream, "DeliveryUrl")
+								continue
 							}
 							stream["DeliveryUrl"] = deliveryURL
 						}
 					}
 				}
+			}
+			if regularUser {
+				sanitizeMediaSourcePrivacy(mediaSource)
 			}
 			allMediaSources = append(allMediaSources, mediaSource)
 		}
@@ -517,6 +549,20 @@ collectPlayback:
 	}
 	a.filterAuthorizedMediaSources(reqCtx, base)
 	writeJSON(w, http.StatusOK, base)
+}
+
+func playbackRequiresTranscoding(query url.Values, body, source map[string]any) bool {
+	if strings.EqualFold(firstQueryValue(query, "EnableDirectStream", "enableDirectStream"), "false") {
+		return true
+	}
+	for key, value := range body {
+		if allowed, ok := value.(bool); ok && !allowed && strings.EqualFold(key, "EnableDirectStream") {
+			return true
+		}
+	}
+	directPlay, playPresent := source["SupportsDirectPlay"].(bool)
+	directStream, streamPresent := source["SupportsDirectStream"].(bool)
+	return playPresent && streamPresent && !directPlay && !directStream && itemText(source, "TranscodingUrl") != ""
 }
 
 func deepCloneMap(source map[string]any) map[string]any {
