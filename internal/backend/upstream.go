@@ -1157,7 +1157,7 @@ func withoutRedirectLocation(resp *http.Response, err error) error {
 
 func upstreamRedirectOrigin(target *url.URL) string {
 	scheme := strings.ToLower(target.Scheme)
-	host := strings.TrimSuffix(strings.ToLower(target.Hostname()), ".")
+	host := strings.ToLower(target.Hostname())
 	if addr, err := netip.ParseAddr(host); err == nil {
 		host = addr.String()
 	}
@@ -1487,7 +1487,13 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 		// These requests carry configured credentials, including replayable
 		// login bodies for 307 and 308 responses.
 		authClient := *client
-		authClient.CheckRedirect = redirectPolicy(false)
+		checkRedirect := redirectPolicy(c.Config.FollowRedirects)
+		authClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) == 0 || upstreamRedirectOrigin(req.URL) != upstreamRedirectOrigin(via[0].URL) {
+				return errUpstreamRedirectNotFollowed
+			}
+			return checkRedirect(req, via)
+		}
 		client = &authClient
 	}
 	// Lifecycle diagnostics retain only the fixed route, never the upstream

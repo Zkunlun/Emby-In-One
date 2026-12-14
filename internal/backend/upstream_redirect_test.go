@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -235,6 +236,7 @@ func TestUpstreamRedirectCredentialsByOrigin(t *testing.T) {
 		keep           bool
 	}{
 		{"same origin default port", "http://LOCALHOST:80", "http://localhost", true},
+		{"distinct hostname spelling", "http://localhost.", "http://localhost", false},
 		{"different host", "http://127.0.0.1", "http://127.0.0.2", false},
 		{"different port", "http://127.0.0.1:8080", "http://127.0.0.1:8081", false},
 		{"downgrade", "https://127.0.0.1", "http://127.0.0.1", false},
@@ -304,6 +306,32 @@ func TestUpstreamRedirectAuthRequestsRefuseReplay(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestUpstreamRedirectAuthFollowsConfiguredSameOrigin(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Users/AuthenticateByName":
+			http.Redirect(w, r, "/emby/Users/AuthenticateByName", http.StatusPermanentRedirect)
+		case "/emby/Users/AuthenticateByName":
+			if r.Method != http.MethodPost {
+				http.Error(w, "method changed", http.StatusMethodNotAllowed)
+				return
+			}
+			_, _ = io.WriteString(w, `{"AccessToken":"fixture-token","User":{"Id":"fixture-user"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	client := &UpstreamClient{
+		BaseURL: srv.URL, httpClient: srv.Client(), Config: UpstreamConfig{FollowRedirects: true},
+		timeouts: TimeoutsConfig{Login: 1000},
+	}
+	client.Login(context.Background(), nil, NewClientIdentityService())
+	if !client.IsOnline() {
+		t.Fatalf("same-origin login failed: %s", client.LastError)
 	}
 }
 
