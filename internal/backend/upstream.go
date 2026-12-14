@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1077,19 +1080,118 @@ func (c *UpstreamClient) StreamWithMethod(ctx context.Context, reqCtx *RequestCo
 	return c.doRequest(ctx, reqCtx, method, path, params, nil, headers, true)
 }
 
-// redirectPolicy returns the redirect handling for an upstream. Following is the
-// default and is delegated to net/http, which caps the chain at 10 hops; passing
-// nil keeps exactly that. When the administrator turns following off, the request
-// stops at the upstream's redirect and is reported as an upstream failure: the
-// proxy never hands an upstream redirect target to the client as a successful
-// response, because that target can carry the upstream's own credentials.
 func redirectPolicy(follow bool) func(*http.Request, []*http.Request) error {
-	if follow {
+	return func(req *http.Request, via []*http.Request) error {
+		if !follow {
+			return errUpstreamRedirectNotFollowed
+		}
+		if err := checkHTTPRedirect(req, via); err != nil {
+			return err
+		}
+		// With an outbound proxy the dialer validates the proxy's address,
+		// so the redirect must also validate the destination hostname.
+		if _, err := upstreamSSRFPolicy.resolveTarget(req.Context(), net.JoinHostPort(req.URL.Hostname(), req.URL.Port())); err != nil {
+			return err
+		}
+
+		origin := upstreamRedirectOrigin(req.URL)
+		for _, previous := range via {
+			if upstreamRedirectOrigin(previous.URL) != origin {
+				stripRedirectCredentials(req, via)
+				break
+			}
+		}
 		return nil
 	}
-	return func(*http.Request, []*http.Request) error {
-		return errUpstreamRedirectNotFollowed
+}
+
+// A response with a Client.Do error means CheckRedirect rejected the
+// request. net/http puts the raw Location in the error, including relative
+// query strings that are outside normal outbound URL redaction.
+func withoutRedirectLocation(resp *http.Response, err error) error {
+	if resp != nil {
+		if redirectErr, ok := err.(*url.Error); ok {
+			return redirectErr.Err
+		}
 	}
+	return err
+}
+
+func upstreamRedirectOrigin(target *url.URL) string {
+	scheme := strings.ToLower(target.Scheme)
+	host := strings.TrimSuffix(strings.ToLower(target.Hostname()), ".")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.String()
+	}
+	port := target.Port()
+	if port == "" {
+		port = "80"
+		if scheme == "https" {
+			port = "443"
+		}
+	} else if numeric, err := strconv.ParseUint(port, 10, 16); err == nil {
+		port = strconv.FormatUint(numeric, 10)
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
+}
+
+func redirectCredentialQueryKey(key string) bool {
+	switch strings.ToLower(key) {
+	case "api_key", "apikey", "x-emby-token", "access_token":
+		return true
+	}
+	return false
+}
+
+func stripRedirectCredentials(req *http.Request, via []*http.Request) {
+	credentials := make(map[string]bool)
+	for _, previous := range via {
+		for key, values := range previous.URL.Query() {
+			if redirectCredentialQueryKey(key) {
+				for _, value := range values {
+					credentials[value] = value != ""
+				}
+			}
+		}
+		for key, values := range previous.Header {
+			switch strings.ToLower(key) {
+			case "x-emby-token", "x-mediabrowser-token", "x-emby-authorization", "authorization":
+				for _, value := range values {
+					if token := strings.TrimSpace(value); token != "" {
+						credentials[token] = true
+					}
+					if token := extractTokenFromAuthHeader(value); token != "" {
+						credentials[token] = true
+					}
+					if scheme, token, ok := strings.Cut(value, " "); ok && strings.EqualFold(scheme, "Bearer") {
+						credentials[strings.TrimSpace(token)] = true
+					}
+				}
+			}
+		}
+	}
+	for key := range req.Header {
+		switch strings.ToLower(key) {
+		case "x-emby-token", "x-mediabrowser-token", "x-emby-authorization", "authorization", "cookie", "proxy-authorization", "referer":
+			delete(req.Header, key)
+		}
+	}
+	req.URL.User = nil
+
+	// Keep the original spelling, encoding and order of the other query
+	// parameters so that CDN signatures remain valid.
+	parts := strings.Split(req.URL.RawQuery, "&")
+	kept := parts[:0]
+	for _, part := range parts {
+		key, value, _ := strings.Cut(part, "=")
+		decodedKey, keyErr := url.QueryUnescape(key)
+		decodedValue, valueErr := url.QueryUnescape(value)
+		if keyErr == nil && valueErr == nil && redirectCredentialQueryKey(decodedKey) && credentials[decodedValue] {
+			continue
+		}
+		kept = append(kept, part)
+	}
+	req.URL.RawQuery = strings.Join(kept, "&")
 }
 
 // getAccessToken returns the upstream's access token in a thread-safe manner.
@@ -1343,6 +1445,13 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 			client = newStreamHTTPClient(c.transport, c.Config.FollowRedirects)
 		}
 	}
+	if mode == authModePasswordLogin || mode == authModeAPIKeyValidation {
+		// These requests carry configured credentials, including replayable
+		// login bodies for 307 and 308 responses.
+		authClient := *client
+		authClient.CheckRedirect = redirectPolicy(false)
+		client = &authClient
+	}
 	// Lifecycle diagnostics retain only the fixed route, never the upstream
 	// host, URL, query, or raw transport cause. Handler-level redaction alone
 	// cannot protect messages emitted here before the error is classified.
@@ -1374,6 +1483,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	recordCountsTransportAttempt(ctx)
 	resp, doErr := client.Do(request) // CodeQL: intentional proxy forwarding to admin-configured upstream
 	if doErr != nil {
+		doErr = withoutRedirectLocation(resp, doErr)
 		if stream && !errors.Is(doErr, context.Canceled) && !errors.Is(doErr, context.DeadlineExceeded) {
 			c.markStreamBaseFailedObservation(base, streamObservation)
 		}

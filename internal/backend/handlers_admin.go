@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"os"
@@ -297,27 +298,27 @@ func (a *App) handleAdminUpstreamReorder(w http.ResponseWriter, r *http.Request)
 }
 
 func (a *App) handleAdminUpstreamDelete(w http.ResponseWriter, r *http.Request) {
- a.grantCapacityMu.Lock()
- defer a.grantCapacityMu.Unlock()
- a.watchLifecycleMu.Lock()
- defer a.watchLifecycleMu.Unlock()
- if err := a.recoverWatchLifecycleLocked(); err != nil {
-  writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "cleanupPending": a.lifecyclePending})
-  return
- }
- cfg := a.ConfigStore.Snapshot()
- index, existing, ok := parsePathUpstream(r, &cfg)
- if !ok {
-  writeJSON(w, http.StatusNotFound, map[string]any{"error": "Server not found"})
-  return
- }
- next := cfg
- next.Upstream = append(append([]UpstreamConfig{}, cfg.Upstream[:index]...), cfg.Upstream[index+1:]...)
- if err := a.deleteUpstreamLifecycleLocked(next, *existing); err != nil {
-  writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "cleanupPending": a.lifecyclePending})
-  return
- }
- writeJSON(w, http.StatusOK, map[string]any{"success": true})
+	a.grantCapacityMu.Lock()
+	defer a.grantCapacityMu.Unlock()
+	a.watchLifecycleMu.Lock()
+	defer a.watchLifecycleMu.Unlock()
+	if err := a.recoverWatchLifecycleLocked(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "cleanupPending": a.lifecyclePending})
+		return
+	}
+	cfg := a.ConfigStore.Snapshot()
+	index, existing, ok := parsePathUpstream(r, &cfg)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Server not found"})
+		return
+	}
+	next := cfg
+	next.Upstream = append(append([]UpstreamConfig{}, cfg.Upstream[:index]...), cfg.Upstream[index+1:]...)
+	if err := a.deleteUpstreamLifecycleLocked(next, *existing); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "cleanupPending": a.lifecyclePending})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
 func (a *App) handleAdminUpstreamReconnect(w http.ResponseWriter, r *http.Request) {
@@ -448,7 +449,19 @@ func (a *App) handleAdminProxyTest(w http.ResponseWriter, r *http.Request) {
 	// preventing DNS rebinding attacks where a hostname resolves to a public IP during
 	// validation but to a private IP during the actual connection.
 	safeTransport := wrapTransportWithSSRFCheck(transport)
-	client := &http.Client{Transport: safeTransport, Timeout: 10 * time.Second}
+	client := &http.Client{
+		Transport: safeTransport,
+		Timeout:   10 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if err := checkHTTPRedirect(req, via); err != nil {
+				return err
+			}
+			if reason, blocked := blockedTargetReason(req.URL.Hostname()); blocked {
+				return errors.New(probeTargetBlockedMessage(req.URL.Hostname(), reason))
+			}
+			return nil
+		},
+	}
 	start := time.Now()
 	// This is a probe-only exit: it talks to an administrator-supplied URL and
 	// carries no client request identity, so it deliberately does not go through
@@ -458,7 +471,7 @@ func (a *App) handleAdminProxyTest(w http.ResponseWriter, r *http.Request) {
 	resp, err := client.Get(body.TargetURL)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"success": false, "latency": latency, "error": err.Error()})
+		writeJSON(w, http.StatusOK, map[string]any{"success": false, "latency": latency, "error": redactURLInError(withoutRedirectLocation(resp, err))})
 		return
 	}
 	resp.Body.Close()
@@ -757,14 +770,14 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
- a.watchLifecycleMu.Lock()
- defer a.watchLifecycleMu.Unlock()
- if a.lifecyclePending {
-  if err := a.recoverWatchLifecycleLocked(); err != nil {
-   writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "cleanupPending": true})
-   return
-  }
- }
+	a.watchLifecycleMu.Lock()
+	defer a.watchLifecycleMu.Unlock()
+	if a.lifecyclePending {
+		if err := a.recoverWatchLifecycleLocked(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "cleanupPending": true})
+			return
+		}
+	}
 	user, err := a.UserStore.CreateWithServerLimits(input.Username, input.Password, normalizedAllowed, limits)
 	if err != nil {
 		if writeAdminUpstreamCapacityError(w, cfg, err) {
@@ -777,7 +790,9 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	if user.Enabled { a.requestBoundCountsLocked(user.AllowedServers) }
+	if user.Enabled {
+		a.requestBoundCountsLocked(user.AllowedServers)
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"id": user.ID, "username": user.Username})
 }
 
@@ -833,7 +848,9 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 	defer a.watchLifecycleMu.Unlock()
 	if err := a.updateUserLifecycleLocked(id, input.Username, input.Password, input.Enabled,
 		normalizedAllowed, limits, input.HiddenLibraries); err != nil {
-		if writeAdminUpstreamCapacityError(w, cfg, err) { return }
+		if writeAdminUpstreamCapacityError(w, cfg, err) {
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "cleanupPending": a.lifecyclePending})
 		return
 	}
@@ -841,15 +858,15 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleAdminUsersDelete(w http.ResponseWriter, r *http.Request) {
- a.grantCapacityMu.Lock()
- defer a.grantCapacityMu.Unlock()
- a.watchLifecycleMu.Lock()
- defer a.watchLifecycleMu.Unlock()
- if err := a.deleteUserLifecycleLocked(r.PathValue("id")); err != nil {
-  writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "cleanupPending": a.lifecyclePending})
-  return
- }
- writeJSON(w, http.StatusOK, map[string]any{"success": true})
+	a.grantCapacityMu.Lock()
+	defer a.grantCapacityMu.Unlock()
+	a.watchLifecycleMu.Lock()
+	defer a.watchLifecycleMu.Unlock()
+	if err := a.deleteUserLifecycleLocked(r.PathValue("id")); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "cleanupPending": a.lifecyclePending})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
 func (a *App) commitConfig(nextCfg Config) error {
@@ -874,7 +891,9 @@ func (a *App) commitConfigFull(nextCfg Config, reLogin bool) error {
 	a.watchLifecycleMu.Lock()
 	defer a.watchLifecycleMu.Unlock()
 	if a.lifecyclePending {
-		if err := a.recoverWatchLifecycleLocked(); err != nil { return err }
+		if err := a.recoverWatchLifecycleLocked(); err != nil {
+			return err
+		}
 	}
 	previous := a.ConfigStore.Snapshot()
 	a.ConfigStore.Replace(nextCfg)

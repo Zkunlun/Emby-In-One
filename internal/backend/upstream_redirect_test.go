@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -193,8 +195,12 @@ func TestUpstreamConnectFailureDoesNotLeakToken(t *testing.T) {
 // The refused redirect stays identifiable through the redaction wrapper, and the
 // wrapper keeps errors.Is working for the cancellation checks handlers rely on.
 func TestUpstreamRedirectPolicyShape(t *testing.T) {
-	if redirectPolicy(true) != nil {
-		t.Fatalf("following must be delegated to net/http by leaving CheckRedirect nil")
+	follow := redirectPolicy(true)
+	if follow == nil {
+		t.Fatal("following must install a redirect policy")
+	}
+	if err := follow(httptest.NewRequest(http.MethodGet, "http://127.0.0.1/next", nil), make([]*http.Request, 10)); err == nil {
+		t.Fatal("redirect policy allowed a tenth hop")
 	}
 	check := redirectPolicy(false)
 	if check == nil {
@@ -220,5 +226,106 @@ func TestUpstreamRedirectPolicyShape(t *testing.T) {
 	cancelErr := &redactedError{err: fmt.Errorf("stream: %w", context.Canceled)}
 	if !errors.Is(cancelErr, context.Canceled) {
 		t.Fatalf("the redaction wrapper hid a cancellation")
+	}
+}
+
+func TestUpstreamRedirectCredentialsByOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		name, from, to string
+		keep           bool
+	}{
+		{"same origin default port", "http://LOCALHOST:80", "http://localhost", true},
+		{"different host", "http://127.0.0.1", "http://127.0.0.2", false},
+		{"different port", "http://127.0.0.1:8080", "http://127.0.0.1:8081", false},
+		{"downgrade", "https://127.0.0.1", "http://127.0.0.1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := httptest.NewRequest(http.MethodGet, tc.from+"/first?api_key="+redirectUpstreamToken, nil)
+			req := httptest.NewRequest(http.MethodGet, tc.to+"/next?API_KEY="+redirectUpstreamToken+"&api_key=cdn-value&sig=a%20b&expires=123", nil)
+			headers := []string{"X-Emby-Token", "X-MediaBrowser-Token", "X-Emby-Authorization", "Authorization", "Cookie", "Proxy-Authorization"}
+			for _, name := range headers {
+				prior.Header.Set(name, redirectUpstreamToken)
+				req.Header[strings.ToLower(name)] = []string{redirectUpstreamToken}
+			}
+			req.Header.Set("Referer", prior.URL.String())
+			check := redirectPolicy(true)
+			if check == nil {
+				t.Fatal("missing redirect policy")
+			}
+			if err := check(req, []*http.Request{prior}); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range headers {
+				_, present := req.Header[strings.ToLower(name)]
+				if present != tc.keep {
+					t.Errorf("header %s present=%v, want %v", name, present, tc.keep)
+				}
+			}
+			if (req.URL.Query().Get("API_KEY") != "") != tc.keep || (req.Header.Get("Referer") != "") != tc.keep {
+				t.Error("redirect query or referrer did not respect the origin boundary")
+			}
+			if !strings.Contains(req.URL.RawQuery, "api_key=cdn-value&sig=a%20b&expires=123") {
+				t.Error("unrelated CDN query changed")
+			}
+		})
+	}
+}
+
+func TestUpstreamRedirectAuthRequestsRefuseReplay(t *testing.T) {
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		for _, mode := range []outboundAuthMode{authModePasswordLogin, authModeAPIKeyValidation} {
+			t.Run(fmt.Sprintf("%s/%d", mode, status), func(t *testing.T) {
+				var targetCalls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/destination" {
+						targetCalls.Add(1)
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					http.Redirect(w, r, "/destination?api_key="+redirectUpstreamToken, status)
+				}))
+				defer srv.Close()
+				client := &UpstreamClient{BaseURL: srv.URL, httpClient: srv.Client()}
+				method, path := http.MethodPost, "/Users/AuthenticateByName"
+				var body any = map[string]any{"Username": "fixture", "Pw": "fixture"}
+				if mode == authModeAPIKeyValidation {
+					method, path, body = http.MethodGet, "/Users/Me", nil
+					client.AccessToken = redirectUpstreamToken
+				}
+				resp, err := client.doRequestOnce(context.Background(), nil, method, path, nil, body, http.Header{}, false, mode, srv.URL)
+				if resp != nil {
+					resp.Body.Close()
+				}
+				if !errors.Is(err, errUpstreamRedirectNotFollowed) || targetCalls.Load() != 0 {
+					t.Error("authentication redirect was not refused before contacting its target")
+				}
+				if err != nil && strings.Contains(err.Error(), redirectUpstreamToken) {
+					t.Error("authentication redirect error exposed the relative Location credential")
+				}
+			})
+		}
+	}
+}
+
+func TestUpstreamRedirectRejectsBlockedTargetThroughProxy(t *testing.T) {
+	var calls atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Redirect(w, r, "http://0.0.0.0/blocked", http.StatusFound)
+	}))
+	defer proxy.Close()
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), DialContext: upstreamTransportDialer()}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, CheckRedirect: redirectPolicy(true)}
+	resp, err := client.Get("http://127.0.0.2/initial")
+	if resp != nil && err == nil {
+		resp.Body.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "ssrf check:") || calls.Load() != 1 {
+		t.Fatalf("redirect guard did not reject the blocked target before proxying it (calls=%d)", calls.Load())
 	}
 }

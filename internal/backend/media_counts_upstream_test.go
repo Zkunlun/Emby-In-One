@@ -182,6 +182,8 @@ func TestMediaCountsAttemptProbeAndRedirectPolicy(t *testing.T) {
 	for _, follow := range []bool{false, true} {
 		t.Run(map[bool]string{false: "stop-redirect", true: "follow-redirect"}[follow], func(t *testing.T) {
 			client := countsTestClient("a")
+			client.BaseURL = "https://127.0.0.1/a"
+			client.countsLoginConfig = client.configuredCountsLoginBinding()
 			client.Config.FollowRedirects = follow
 			var calls, closed atomic.Int32
 			transport := countsTestTransportFunc(func(r *http.Request) (*http.Response, error) {
@@ -193,7 +195,9 @@ func TestMediaCountsAttemptProbeAndRedirectPolicy(t *testing.T) {
 						t.Error("probe used client filter or lost unified auth")
 					}
 					status = 302
-					headers.Set("Location", "https://counts.invalid/a/probe-target")
+					headers.Set("Location", "/a/probe-target")
+				} else if r.Header.Get("X-Emby-Token") != "fixture-upstream-token" {
+					t.Error("same-origin redirect lost upstream auth")
 				}
 				return &http.Response{StatusCode: status, Header: headers, Request: r, Body: &countsTestClosingBody{Reader: strings.NewReader(body), closed: &closed}}, nil
 			})

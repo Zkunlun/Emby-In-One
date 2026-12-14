@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -138,6 +139,16 @@ func upstreamTransportDialer() func(ctx context.Context, network, addr string) (
 // and connection time.
 func ssrfSafeDialer() func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return pinnedDialer(strictSSRFPolicy)
+}
+
+func checkHTTPRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req.URL.Hostname() == "" || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+		return errors.New("redirect target must be an HTTP or HTTPS URL")
+	}
+	return nil
 }
 
 // blockedTargetReason reports why host cannot be used as a probe target and which
