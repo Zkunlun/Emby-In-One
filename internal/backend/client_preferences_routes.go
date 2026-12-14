@@ -183,10 +183,10 @@ func (v preferenceMediaVisibility) excludes(id string, requireMapping bool) bool
 	if known, checked := v.known[id]; checked {
 		return v.blocked[id] || (requireMapping && !known)
 	}
-	var resolution *ResolvedID
-	if v.ids != nil {
-		resolution = v.ids.ResolveVirtualID(id)
+	if v.ids == nil {
+		return requireMapping
 	}
+	resolution := v.ids.ResolveVirtualID(id)
 	v.known[id] = resolution != nil
 	if resolution == nil {
 		return requireMapping
@@ -222,7 +222,7 @@ func (v preferenceMediaVisibility) filterObject(object map[string]any) {
 	for key, value := range object {
 		if v.hasBlockedReference(key) {
 			delete(object, key)
-		} else if filtered, keep := v.filterValue(value, isPreferenceLibraryList(key)); keep {
+		} else if filtered, keep := v.filterValue(value, v.ids != nil && isPreferenceLibraryList(key)); keep {
 			object[key] = filtered
 		} else {
 			delete(object, key)

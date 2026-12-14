@@ -3,6 +3,7 @@ package backend
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 )
 
 const userSettingsPreferenceID = "usersettings"
@@ -105,4 +106,64 @@ func preferencesCustomFields(prefs map[string]any) map[string]any {
 		return custom
 	}
 	return map[string]any{}
+}
+
+// The source cleanup already holds the lifecycle gate and an SQLite write
+// transaction. Only IDs which no longer resolve belong to this filter.
+func (s *clientPreferencesStore) removeMediaReferencesLocked(removedIDs []string) error {
+	if len(removedIDs) == 0 {
+		return nil
+	}
+	visibility := preferenceMediaVisibility{known: map[string]bool{}, blocked: map[string]bool{}}
+	for _, id := range removedIDs {
+		id = strings.ToLower(id)
+		visibility.known[id], visibility.blocked[id] = true, true
+	}
+	type preferenceChange struct {
+		key   clientPreferencesKey
+		prefs map[string]any // nil deletes the target row
+	}
+	var changes []preferenceChange
+	err := func() error {
+		stmt, err := s.db.prepare(`SELECT user_id, target_id, client, payload FROM client_preferences`)
+		if err != nil {
+			return err
+		}
+		defer stmt.finalize()
+		for {
+			found, err := stmt.step()
+			if err != nil || !found {
+				return err
+			}
+			key := clientPreferencesKey{user: stmt.columnText(0), target: stmt.columnText(1), client: stmt.columnText(2)}
+			if visibility.excludes(key.target, false) || visibility.hasBlockedReference(key.target) {
+				changes = append(changes, preferenceChange{key: key})
+				continue
+			}
+			payload := stmt.columnText(3)
+			if !visibility.hasBlockedReference(payload) {
+				continue
+			}
+			prefs := map[string]any{}
+			if err := unmarshalJSONWithNumbers([]byte(payload), &prefs); err != nil {
+				return err
+			}
+			visibility.filterObject(prefs)
+			changes = append(changes, preferenceChange{key: key, prefs: prefs})
+		}
+	}()
+	if err != nil {
+		return err
+	}
+	for _, change := range changes {
+		if change.prefs == nil {
+			key := change.key
+			if err := s.db.execParams(`DELETE FROM client_preferences WHERE user_id = ? AND target_id = ? AND client = ?`, key.user, key.target, key.client); err != nil {
+				return err
+			}
+		} else if err := s.saveLocked(change.key, change.prefs); err != nil {
+			return err
+		}
+	}
+	return nil
 }
