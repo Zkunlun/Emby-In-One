@@ -173,12 +173,13 @@ func resolvePlaybackPosition(kind playbackWatchEventKind, reported playbackTickV
 }
 
 type playbackWatchEvent struct {
-	Kind     playbackWatchEventKind
-	Source   playbackWatchSource
-	Position playbackTickValue
-	Runtime  playbackTickValue
-	Failed   bool
-	Live     bool
+	Kind                     playbackWatchEventKind
+	Source                   playbackWatchSource
+	Position                 playbackTickValue
+	Runtime                  playbackTickValue
+	Failed                   bool
+	Live                     bool
+	preserveResumeVisibility bool
 }
 
 func playbackWatchEventFromBody(kind playbackWatchEventKind, body map[string]any) playbackWatchEvent {

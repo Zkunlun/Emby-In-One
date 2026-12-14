@@ -128,11 +128,11 @@ func (a *App) recordPlaybackWatchEvent(r *http.Request, virtualItemID, playSessi
 			if err := a.WatchStore.SeedMergeState(metadata.ProxyUserID, virtualItemID); err != nil {
 				return err
 			}
-			return a.WatchStore.RecordPlaybackProgress(&metadata, event)
+			return a.WatchStore.RecordPlaybackProgress(&metadata, admission.eventForStorage(event))
 		})
 	} else if inherited, ok := a.inheritedWatchTargetLocked(reqCtx, admission, metadata, event); ok {
 		err = a.watchPlayback.commitInherited(admission, event, session, func() error {
-			return a.WatchStore.recordPlaybackProgress(&inherited, event, true)
+			return a.WatchStore.recordPlaybackProgress(&inherited, admission.eventForStorage(event), true)
 		})
 	}
 	a.watchLifecycleMu.RUnlock()

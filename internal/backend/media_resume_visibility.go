@@ -53,7 +53,7 @@ func (a *App) handleHideFromResume(w http.ResponseWriter, r *http.Request) {
 	var writeErr error
 	err = a.authenticatedWatchMutation(reqCtx, itemID, func() error {
 		itemID = a.IDStore.CanonicalMergeID(itemID)
-		writeErr = a.watchPlayback.mutate(reqCtx.ProxyUser.UserID, itemID, false, func() error {
+		writeErr = a.watchPlayback.setResumeVisibility(reqCtx.ProxyUser.UserID, itemID, hide, func() error {
 			return a.WatchStore.SetHiddenFromResume(reqCtx.ProxyUser.UserID, itemID, hide)
 		})
 		return writeErr

@@ -40,7 +40,7 @@ type playbackWatchSnapshot struct {
 type playbackWatchCache struct {
 	mu      sync.Mutex
 	entries map[playbackWatchCacheKey]*playbackWatchCacheEntry
-	shared map[playbackWatchSharedKey]*playbackWatchSharedState
+	shared  map[playbackWatchSharedKey]*playbackWatchSharedState
 }
 
 func (cache *playbackWatchCache) prune(now time.Time) {
@@ -247,6 +247,18 @@ func (cache *playbackWatchCache) mutate(userID, virtualItemID string, reset bool
 		}
 	}
 	return write()
+}
+
+func (cache *playbackWatchCache) setResumeVisibility(userID, itemID string, hide bool, write func() error) error {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if err := write(); err != nil {
+		return err
+	}
+	if state := cache.shared[playbackWatchSharedKey{UserID: userID, ItemID: itemID}]; hide && state != nil {
+		state.ResumeHiddenThrough = state.NextSequence
+	}
+	return nil
 }
 
 func (cache *playbackWatchCache) remember(key playbackWatchCacheKey, metadata WatchProgress, runtime playbackRuntimeCandidate, live bool) {

@@ -17,6 +17,7 @@ type playbackWatchSharedState struct {
 	Generation          uint64
 	ResetRevision       uint64
 	NextSequence        uint64
+	ResumeHiddenThrough uint64
 	StartedSequence     uint64
 	LastCommitted       uint64
 	TerminalSequence    uint64
@@ -45,6 +46,12 @@ type playbackWatchAdmission struct {
 	UserRevision         int64
 	Token                string
 	RestartedSameContext bool
+}
+
+// Call from an admitted commit callback, with the playback cache locked.
+func (a *playbackWatchAdmission) eventForStorage(event playbackWatchEvent) playbackWatchEvent {
+	event.preserveResumeVisibility = a.Sequence <= a.State.ResumeHiddenThrough
+	return event
 }
 
 type playbackWatchAdmissionContextKey struct{}

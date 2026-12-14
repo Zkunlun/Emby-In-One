@@ -43,7 +43,7 @@ func (ws *WatchStore) recordPlaybackProgress(metadata *WatchProgress, event play
 		runtime = event.Runtime.Ticks
 	}
 	candidate := event.completionCandidate() && autoPlayedItemType(metadata.ItemType)
-	restoreResume := !event.Failed && !event.Live && (event.Kind == playbackWatchStarted ||
+	restoreResume := !event.preserveResumeVisibility && !event.Failed && !event.Live && (event.Kind == playbackWatchStarted ||
 		(event.Kind == playbackWatchProgress && hasPosition && position > 0))
 	insertPlayed := candidate
 	insertPosition := position

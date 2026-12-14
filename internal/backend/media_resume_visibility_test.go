@@ -75,3 +75,39 @@ func TestNativeResumeVisibilityMigratesPriorWatchRows(t *testing.T) {
 		}
 	})
 }
+
+func TestNativeResumeVisibilitySurvivesPreviouslyAdmittedProgress(t *testing.T) {
+	store := newTestWatchStore(t)
+	cache := &playbackWatchCache{}
+	source := playbackWatchSource{ServerID: "source", OriginalItemID: "upstream-item", MediaSourceID: "version"}
+	session := playbackWatchSession{ProxyUserID: "viewer", PlaybackDeviceID: "device", PlaySessionID: "session", Source: source}
+	key := playbackWatchCacheKey{Session: session, VirtualItemID: "item"}
+	metadata := WatchProgress{ProxyUserID: session.ProxyUserID, VirtualItemID: key.VirtualItemID, ServerID: source.ServerID, OriginalItemID: source.OriginalItemID, ItemType: "Movie"}
+	commit := func(admission *playbackWatchAdmission, position int64) {
+		t.Helper()
+		if admission == nil {
+			t.Fatal("playback event was not admitted")
+		}
+		event := playbackWatchEvent{Kind: admission.Kind, Source: source, Position: validPlaybackTicks(position)}
+		if err := cache.commitAdmitted(admission, metadata, event, session, func() error {
+			return store.RecordPlaybackProgress(&metadata, admission.eventForStorage(event))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit(cache.admit(key, playbackWatchStarted), 1)
+	older := cache.admit(key, playbackWatchProgress)
+	if err := cache.setResumeVisibility(session.ProxyUserID, key.VirtualItemID, true, func() error {
+		return store.SetHiddenFromResume(session.ProxyUserID, key.VirtualItemID, true)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	commit(older, 2)
+	if row := store.GetProgress(session.ProxyUserID, key.VirtualItemID); row == nil || !row.HiddenFromResume || row.PositionTicks != 2 {
+		t.Fatalf("older event must advance position while preserving the hide: %+v", row)
+	}
+	commit(cache.admit(key, playbackWatchProgress), 3)
+	if row := store.GetProgress(session.ProxyUserID, key.VirtualItemID); row == nil || row.HiddenFromResume || row.PositionTicks != 3 {
+		t.Fatalf("newer event must restore visibility and keep its position: %+v", row)
+	}
+}
