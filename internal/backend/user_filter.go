@@ -1,7 +1,9 @@
 package backend
 
 import (
+	"cmp"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -158,6 +160,7 @@ func (a *App) prepareLocalUserFilter(w http.ResponseWriter, r *http.Request, val
 	values.Set("StartIndex", "0")
 	values.Set("Limit", strconv.Itoa(localFilterScanLimit))
 	ensureSortFields(values)
+	prepareNativeItemSort(values)
 	return f, true
 }
 
@@ -174,6 +177,7 @@ func (a *App) localUserStateIntersect(w http.ResponseWriter, r *http.Request, va
 	values.Set("StartIndex", "0")
 	values.Set("Limit", strconv.Itoa(maxBatchIDCount))
 	ensureSortFields(values)
+	prepareNativeItemSort(values)
 	return f, true
 }
 
@@ -334,23 +338,48 @@ func satisfiesCandidateUserState(p WatchProgress, exists bool, f userStateFilter
 // Only a few keys exist in the local records; any other key degrades to the user's
 // own last-played order, which is also the tiebreaker for the keys that are known.
 func localItemSort(items []map[string]any, query url.Values, recency map[string]int64) {
-	order := strings.TrimSpace(query.Get("SortOrder"))
+	order := strings.TrimSpace(query.Get(queryKey(query, "SortOrder")))
 	// Absent SortOrder means most-recently-touched first, the only sensible default
 	// for a list the user asked to see by their own state.
 	ascending := strings.EqualFold(order, "Ascending")
 	sortItemsByRecency(items, recency, ascending)
 
-	primary := ""
-	if keys := splitQueryList(query.Get("SortBy")); len(keys) > 0 {
-		primary = keys[0]
+	sortItemMetadata(items, query, hasNativeItemSort(query))
+}
+
+func sortItemMetadata(items []map[string]any, query url.Values, multiple bool) {
+	keys := splitQueryList(query.Get(queryKey(query, "SortBy")))
+	orders := splitQueryList(query.Get(queryKey(query, "SortOrder")))
+	if !multiple && len(keys) > 1 {
+		keys = keys[:1]
 	}
-	less, supported := localItemLess(primary, strings.EqualFold(order, "Descending"))
-	if !supported {
+	var comparators []func(map[string]any, map[string]any) bool
+	for i, key := range keys {
+		order := ""
+		if len(orders) > 0 {
+			order = orders[0]
+		}
+		if i < len(orders) {
+			order = orders[i]
+		}
+		if less, supported := localItemLess(key, strings.EqualFold(order, "Descending")); supported {
+			comparators = append(comparators, less)
+		}
+	}
+	if len(comparators) == 0 {
 		return
 	}
-	// A stable second pass over the recency order gives the primary key with recency
-	// as its tiebreaker.
-	sort.SliceStable(items, func(x, y int) bool { return less(items[x], items[y]) })
+	sort.SliceStable(items, func(i, j int) bool {
+		for _, less := range comparators {
+			if less(items[i], items[j]) {
+				return true
+			}
+			if less(items[j], items[i]) {
+				return false
+			}
+		}
+		return false
+	})
 }
 
 func sortItemsByRecency(items []map[string]any, recency map[string]int64, ascending bool) {
@@ -381,9 +410,105 @@ func localItemLess(key string, descending bool) (func(a, b map[string]any) bool,
 		return numberLess(func(m map[string]any) float64 { return itemNumber(m, "ProductionYear") }, descending), true
 	case "communityrating":
 		return numberLess(func(m map[string]any) float64 { return itemNumber(m, "CommunityRating") }, descending), true
+	case "datelastcontentadded", "datelastmediaadded", "premieredate":
+		field := nativeItemSortField(key)
+		return optionalItemLess(func(item map[string]any) (time.Time, bool) {
+			return itemSortDate(item, field)
+		}, time.Time.Compare, descending), true
+	case "runtimeticks", "runtime":
+		return optionalItemLess(func(item map[string]any) (int64, bool) {
+			n, valid := numericInt64(item["RunTimeTicks"])
+			return n, valid && n > 0
+		}, cmp.Compare[int64], descending), true
+	case "criticrating":
+		return optionalItemLess(func(item map[string]any) (float64, bool) {
+			return itemOptionalNumber(item["CriticRating"])
+		}, cmp.Compare[float64], descending), true
 	default:
 		return nil, false
 	}
+}
+
+func optionalItemLess[T any](value func(map[string]any) (T, bool), compare func(T, T) int, descending bool) func(map[string]any, map[string]any) bool {
+	return func(a, b map[string]any) bool {
+		left, leftOK := value(a)
+		right, rightOK := value(b)
+		if !leftOK || !rightOK {
+			return leftOK && !rightOK
+		}
+		diff := compare(left, right)
+		if descending {
+			return diff > 0
+		}
+		return diff < 0
+	}
+}
+
+func itemSortDate(item map[string]any, field string) (time.Time, bool) {
+	stamp, ok := parseItemSortDate(itemText(item, field))
+	if !ok && (field == "DateLastContentAdded" || field == "DateLastMediaAdded") {
+		return parseItemSortDate(itemText(item, "DateCreated"))
+	}
+	return stamp, ok
+}
+
+func parseItemSortDate(raw string) (time.Time, bool) {
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05", time.DateOnly} {
+		if stamp, err := time.Parse(layout, raw); err == nil && !stamp.IsZero() {
+			return stamp, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func nativeItemSortField(key string) string {
+	switch strings.ToLower(key) {
+	case "datelastcontentadded":
+		return "DateLastContentAdded"
+	case "datelastmediaadded":
+		return "DateLastMediaAdded"
+	case "premieredate":
+		return "PremiereDate"
+	case "runtimeticks", "runtime":
+		return "RunTimeTicks"
+	case "criticrating":
+		return "CriticRating"
+	}
+	return ""
+}
+
+func hasNativeItemSort(query url.Values) bool {
+	for _, key := range splitQueryList(query.Get(queryKey(query, "SortBy"))) {
+		if nativeItemSortField(key) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// Use portable upstream selectors for the bounded candidate query. The final
+// order still uses the client's original keys and the returned item metadata.
+func prepareNativeItemSort(query url.Values) {
+	if !hasNativeItemSort(query) {
+		return
+	}
+	key := queryKey(query, "SortBy")
+	keys := splitQueryList(query.Get(key))
+	var fields []string
+	for i, sortKey := range keys {
+		switch nativeItemSortField(sortKey) {
+		case "DateLastContentAdded", "DateLastMediaAdded":
+			fields = append(fields, "DateCreated")
+			keys[i] = "DateCreated"
+		case "RunTimeTicks":
+			keys[i] = "Runtime"
+		}
+		if strings.EqualFold(sortKey, "SortName") {
+			fields = append(fields, "SortName")
+		}
+	}
+	query.Set(key, strings.Join(keys, ","))
+	ensureItemFields(query, fields)
 }
 
 // textLess compares by byte order, which for the ASCII sort names Emby stores is the
@@ -418,6 +543,13 @@ func numberLess(value func(map[string]any) float64, descending bool) func(a, b m
 // ensureSortFields asks the upstream for the fields the local sort reads, on top of
 // whatever the client already requested.
 func ensureSortFields(values url.Values) {
+	ensureItemFields(values, localSortFields)
+}
+
+func ensureItemFields(values url.Values, fields []string) {
+	if len(fields) == 0 {
+		return
+	}
 	key := queryKey(values, "Fields")
 	if key == "" {
 		key = "Fields"
@@ -427,9 +559,10 @@ func ensureSortFields(values url.Values) {
 	for _, field := range existing {
 		seen[strings.ToLower(field)] = true
 	}
-	for _, field := range localSortFields {
+	for _, field := range fields {
 		if !seen[strings.ToLower(field)] {
 			existing = append(existing, field)
+			seen[strings.ToLower(field)] = true
 		}
 	}
 	values.Set(key, strings.Join(existing, ","))
@@ -476,22 +609,31 @@ func itemSortName(m map[string]any) string {
 }
 
 func itemNumber(m map[string]any, key string) float64 {
-	switch typed := m[key].(type) {
+	n, _ := itemOptionalNumber(m[key])
+	return n
+}
+
+func itemOptionalNumber(value any) (float64, bool) {
+	var n float64
+	var err error
+	switch typed := value.(type) {
 	case float64:
-		return typed
+		n = typed
 	case float32:
-		return float64(typed)
+		n = float64(typed)
 	case int:
-		return float64(typed)
+		n = float64(typed)
 	case int64:
-		return float64(typed)
+		n = float64(typed)
 	case json.Number:
-		value, err := typed.Float64()
-		if err == nil {
-			return value
-		}
-		return 0
+		n, err = typed.Float64()
+	case string:
+		n, err = strconv.ParseFloat(typed, 64)
 	default:
-		return 0
+		return 0, false
 	}
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0, false
+	}
+	return n, true
 }

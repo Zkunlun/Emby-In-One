@@ -11,33 +11,54 @@ import (
 
 func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	query := cloneValues(r.URL.Query())
+	nativeSort := hasNativeItemSort(query)
 	if !hasBatchIDQuery(query) {
+		parent := firstQueryValue(query, "ParentId", "parentId", "parentid")
 		filter, localFilter := a.prepareLocalUserFilter(w, r, query)
 		if !localFilter {
-			parent := firstQueryValue(query, "ParentId", "parentId", "parentid")
-			if strings.TrimSpace(query.Get("SearchTerm")) != "" &&
-				(parent == "" || parent == "0" || parent == "root") {
+			search := strings.TrimSpace(query.Get("SearchTerm")) != ""
+			if (search || nativeSort) && (parent == "" || isRootMediaParent(parent)) {
 				// Some clients search via /Items rather than /Search/Hints.
 				// Keep all results inside the same authorized merge/ID rewrite
 				// pipeline instead of forwarding raw upstream item IDs.
-				requestBoundedSearchCandidateSet(query, r.URL.Query())
+				clearRootMediaParent(query)
+				if nativeSort {
+					requestMergedCandidateSet(query)
+					prepareNativeItemSort(query)
+				} else {
+					requestBoundedSearchCandidateSet(query, r.URL.Query())
+				}
 				reqCtx := requestContextFrom(r.Context())
 				results := a.fetchItemsAcrossUpstreams(r.Context(), reqCtx, "/Items", query, nil)
+				if nativeSort && a.failAllMediaListUpstreams(w, r, results) {
+					return
+				}
 				if hidden := a.hiddenLibrariesFor(reqCtx); len(hidden) > 0 {
 					dropHiddenLibraryViews(results, hidden)
 				}
 				merged := a.mergedItemsPayload(results, a.clientFacingUserIDFor(r), reqCtx)
 				items := asItems(merged)
+				if nativeSort {
+					sortItemMetadata(items, r.URL.Query(), true)
+				}
 				a.writePagedUserItems(w, r, items)
 				return
 			}
 			a.handleFallbackProxy(w, r)
 			return
 		}
+		if parent != "" && !isRootMediaParent(parent) {
+			a.handleUserItems(w, r)
+			return
+		}
+		clearRootMediaParent(query)
 		// A regular user's state filter cannot be forwarded to the shared upstream
 		// account. Fetch the candidate set across allowed servers, then filter/page it
 		// locally using virtual IDs.
 		results := a.fetchItemsAcrossUpstreams(r.Context(), requestContextFrom(r.Context()), "/Items", query, nil)
+		if hidden := a.hiddenLibrariesFor(requestContextFrom(r.Context())); len(hidden) > 0 {
+			dropHiddenLibraryViews(results, hidden)
+		}
 		merged := a.mergedItemsPayload(results, a.clientFacingUserIDFor(r), requestContextFrom(r.Context()))
 		items := asItems(merged)
 		kept, recency := a.filterItemsByLocalUserState(r, items, filter)
@@ -48,6 +69,10 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	// The candidate set is the ID list the client sent, so a user-state filter can be
 	// answered exactly here: no scan limit and no upstream paging to undo.
 	filter, localFilter := a.localUserStateIntersect(w, r, query)
+	if nativeSort && !localFilter {
+		requestMergedCandidateSet(query)
+		prepareNativeItemSort(query)
+	}
 	reqCtx := requestContextFrom(r.Context())
 	clients := a.allowedClients(reqCtx)
 	if len(clients) == 0 {
@@ -88,14 +113,19 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	collected = a.hydrateMergeResults(r, collected)
 	merged := a.mergedItemsPayload(collected, a.clientFacingUserIDFor(r), reqCtx)
 	items := a.filterRequestedMergeItems(query, asItems(merged))
-	merged["Items"] = items
-	merged["TotalRecordCount"] = len(items)
 	if localFilter {
 		kept, recency := a.filterItemsByLocalUserState(r, items, filter)
 		localItemSort(kept, r.URL.Query(), recency)
 		a.writePagedUserItems(w, r, kept)
 		return
 	}
+	if nativeSort {
+		sortItemMetadata(items, r.URL.Query(), true)
+		a.writePagedUserItems(w, r, items)
+		return
+	}
+	merged["Items"] = items
+	merged["TotalRecordCount"] = len(items)
 	a.overlayLocalUserDataItems(r, items)
 	writeJSON(w, http.StatusOK, merged)
 }
@@ -150,12 +180,14 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	}
 	clearRootMediaParent(query)
 	filter, localFilter := a.prepareLocalUserFilter(w, r, query)
+	nativeSort := hasNativeItemSort(r.URL.Query())
 	if !localFilter {
-		if strings.TrimSpace(query.Get("SearchTerm")) != "" {
+		if strings.TrimSpace(query.Get("SearchTerm")) != "" && !nativeSort {
 			requestBoundedSearchCandidateSet(query, r.URL.Query())
 		} else {
 			requestMergedCandidateSet(query)
 		}
+		prepareNativeItemSort(query)
 	}
 	results := a.fetchItemsAcrossUpstreams(r.Context(), requestContextFrom(r.Context()), "/Users/%s/Items", query, nil)
 	if a.failAllMediaListUpstreams(w, r, results) {
@@ -184,6 +216,9 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(asMaps) >= mergedItemsScanLimit {
 			a.warnTruncatedMerge(len(asMaps))
+		}
+		if nativeSort {
+			sortItemMetadata(asMaps, r.URL.Query(), true)
 		}
 		a.writePagedUserItems(w, r, asMaps)
 		return

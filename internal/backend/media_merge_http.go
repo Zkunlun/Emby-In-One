@@ -525,10 +525,12 @@ func (a *App) mergeHTTPItems(results []upstreamItemsResult, clientUserID string,
 			combined := mergeProjectedSources(merged[pos]["MediaSources"], item["MediaSources"])
 			if isBetterMetadata(merged[pos], servers[id], item, unit.ServerID, cfg) {
 				retainKnownProductionYear(item, merged[pos])
+				retainNativeSortMetadata(item, merged[pos])
 				merged[pos] = item
 				servers[id] = unit.ServerID
 			} else {
 				retainKnownProductionYear(merged[pos], item)
+				retainNativeSortMetadata(merged[pos], item)
 			}
 			if len(combined) > 0 {
 				merged[pos]["MediaSources"] = combined
@@ -541,6 +543,28 @@ func (a *App) mergeHTTPItems(results []upstreamItemsResult, clientUserID string,
 		merged = append(merged, item)
 	}
 	return merged
+}
+
+// These fields belong to the merged work and can be absent from the source
+// selected for its Overview. Media-source-specific data stays on its version.
+func retainNativeSortMetadata(selected, alternative map[string]any) {
+	for _, field := range []string{"DateLastContentAdded", "DateLastMediaAdded", "PremiereDate"} {
+		current, currentOK := parseItemSortDate(itemText(selected, field))
+		other, otherOK := parseItemSortDate(itemText(alternative, field))
+		if otherOK && (!currentOK || (field != "PremiereDate" && other.After(current))) {
+			selected[field] = alternative[field]
+		}
+	}
+	if _, ok := itemOptionalNumber(selected["CriticRating"]); !ok {
+		if _, otherOK := itemOptionalNumber(alternative["CriticRating"]); otherOK {
+			selected["CriticRating"] = alternative["CriticRating"]
+		}
+	}
+	if ticks, ok := numericInt64(selected["RunTimeTicks"]); !ok || ticks <= 0 {
+		if other, otherOK := numericInt64(alternative["RunTimeTicks"]); otherOK && other > 0 {
+			selected["RunTimeTicks"] = alternative["RunTimeTicks"]
+		}
+	}
 }
 
 // Preserve a real, positive production year from another confirmed member of

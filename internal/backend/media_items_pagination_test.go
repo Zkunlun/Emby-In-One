@@ -1,10 +1,54 @@
 package backend
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"testing"
 )
+
+func TestNativeItemSortBeforePaging(t *testing.T) {
+	items := paginationStubLibrary(3)
+	items[0]["DateCreated"] = "2024-01-01T00:00:00Z"
+	items[1]["DateLastMediaAdded"] = "2024-01-01T00:00:01Z"
+	items[2]["DateLastMediaAdded"] = "2024-01-01T07:00:00+08:00"
+	first := newFilterStub(t, []map[string]any{items[0], items[2]})
+	second := newFilterStub(t, []map[string]any{items[1]})
+	withTempAppConfig(t, dualUpstreamConfig(first.server.URL, second.server.URL), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		for _, path := range []string{"/Items", "/Users/" + app.Auth.ProxyUserID() + "/Items"} {
+			rr := doJSONRequest(t, handler, http.MethodGet, path+"?SortBy=DateLastMediaAdded&SortOrder=Descending&StartIndex=1&Limit=1", nil, token)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("%s status = %d", path, rr.Code)
+			}
+			names := itemNames(t, rr.Body.Bytes())
+			if len(names) != 1 || names[0] != "Movie001" || itemTotal(t, rr.Body.Bytes()) != 3 {
+				t.Errorf("%s page = %v, body=%s", path, names, rr.Body.String())
+			}
+		}
+	})
+}
+
+func TestNativeItemSortForLocalFilters(t *testing.T) {
+	for _, tc := range []struct {
+		field     string
+		low, high any
+	}{
+		{"DateLastContentAdded", "2024-01-01", "2025-01-01"},
+		{"PremiereDate", "1800-01-01", "2500-01-01"},
+		{"RunTimeTicks", json.Number("9007199254740992"), json.Number("9007199254740993")},
+		{"CriticRating", json.Number("0"), json.Number("98.5")},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			items := []map[string]any{{"Id": "missing"}, {"Id": "low", tc.field: tc.low}, {"Id": "high", tc.field: tc.high}}
+			localItemSort(items, url.Values{"sortby": {tc.field}, "sortorder": {"Descending"}}, nil)
+			if itemID(items[0]) != "high" || itemID(items[1]) != "low" || itemID(items[2]) != "missing" {
+				t.Fatalf("descending %s = %v", tc.field, items)
+			}
+		})
+	}
+}
 
 // The stub upstream these tests use (newFilterStub, in user_filter_test.go) records
 // every query it receives and pages its library the way a real server would, which is
