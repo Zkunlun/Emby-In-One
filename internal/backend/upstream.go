@@ -36,7 +36,7 @@ const (
 )
 
 var sharedTransport = &http.Transport{
-	Proxy:                 validateUpstreamProxyTarget(http.ProxyFromEnvironment),
+	Proxy:                 upstreamSSRFPolicy.validateProxyTarget(http.ProxyFromEnvironment),
 	MaxIdleConns:          upstreamMaxIdleConns,
 	MaxIdleConnsPerHost:   upstreamMaxIdleConnsPerHost,
 	IdleConnTimeout:       90 * time.Second,
@@ -439,7 +439,7 @@ func buildProxyTransport(proxyURL string, logger *Logger, serverName string) (ht
 		return sharedTransport, false
 	}
 	return &http.Transport{
-		Proxy:                 validateUpstreamProxyTarget(http.ProxyURL(parsed)),
+		Proxy:                 upstreamSSRFPolicy.validateProxyTarget(http.ProxyURL(parsed)),
 		MaxIdleConns:          upstreamMaxIdleConns,
 		MaxIdleConnsPerHost:   upstreamMaxIdleConnsPerHost,
 		IdleConnTimeout:       90 * time.Second,

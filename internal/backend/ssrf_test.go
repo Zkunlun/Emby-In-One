@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -31,9 +32,9 @@ func TestStrictPolicyBlocksEveryReservedRange(t *testing.T) {
 	}
 }
 
-// TestBlockedTargetReasonIsReportedPerRange covers the reason string that the
+// TestProbeTargetPolicyReportsBlockedRanges covers the reason string that the
 // admin API turns into user-facing guidance.
-func TestBlockedTargetReasonIsReportedPerRange(t *testing.T) {
+func TestProbeTargetPolicyReportsBlockedRanges(t *testing.T) {
 	cases := []struct{ host, reason string }{
 		{"127.0.0.1", "loopback"},
 		{"::1", "loopback"},
@@ -42,20 +43,32 @@ func TestBlockedTargetReasonIsReportedPerRange(t *testing.T) {
 		{"172.16.0.1", "private"},
 		{"169.254.169.254", "link-local"},
 		{"fe80::1", "link-local"},
+		{"fe80::1%test", "link-local"},
 		{"0.0.0.0", "reserved"},
 	}
 	for _, tc := range cases {
-		reason, blocked := blockedTargetReason(tc.host)
-		if !blocked {
-			t.Errorf("%s: want blocked", tc.host)
-			continue
-		}
-		if reason != tc.reason {
-			t.Errorf("%s: reason = %q, want %q", tc.host, reason, tc.reason)
+		_, err := strictSSRFPolicy.resolveTarget(context.Background(), net.JoinHostPort(tc.host, "80"))
+		var blocked *blockedTargetError
+		if !errors.As(err, &blocked) || blocked.reason != tc.reason {
+			t.Errorf("%s: got %v, want %q", tc.host, err, tc.reason)
 		}
 	}
-	if reason, blocked := blockedTargetReason("8.8.8.8"); blocked {
-		t.Errorf("public address must stay allowed, got reason %q", reason)
+	if _, err := strictSSRFPolicy.resolveTarget(context.Background(), "8.8.8.8:80"); err != nil {
+		t.Errorf("public address must stay allowed, got %v", err)
+	}
+}
+
+func TestProxyProbeTransportAppliesStrictTargetPolicy(t *testing.T) {
+	transport, ok := buildProxyTransport("http://127.0.0.1:8080", nil, "test")
+	if !ok {
+		t.Fatal("failed to construct proxy transport")
+	}
+	probe := wrapTransportWithSSRFCheck(transport).(*http.Transport)
+	req := httptest.NewRequest(http.MethodGet, "http://10.0.0.1/", nil)
+	proxy, err := probe.Proxy(req)
+	var blocked *blockedTargetError
+	if proxy != nil || !errors.As(err, &blocked) || blocked.reason != "private" {
+		t.Fatalf("probe target should be rejected by the strict policy, got %v", err)
 	}
 }
 

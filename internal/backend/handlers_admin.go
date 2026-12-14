@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -441,34 +442,30 @@ func (a *App) handleAdminProxyTest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid target URL: " + err.Error()})
 		return
 	}
-	// SSRF protection: this endpoint probes egress, so it only accepts public targets.
-	parsedTarget, _ := url.Parse(body.TargetURL)
-	if parsedTarget != nil {
-		if reason, blocked := blockedTargetReason(parsedTarget.Hostname()); blocked {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": probeTargetBlockedMessage(parsedTarget.Hostname(), reason)})
-			return
-		}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(body.TargetURL), nil)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid target URL"})
+		return
+	}
+	if err := validateProxyProbeTarget(ctx, req.URL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
 	}
 	transport, ok := buildProxyTransport(proxyURL, a.Logger, "proxy-test")
 	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{"success": false, "latency": int64(0), "error": "Failed to create proxy transport (invalid URL or scheme)"})
 		return
 	}
-	// Wrap transport with SSRF-safe dialer that re-checks resolved IPs at connect time,
-	// preventing DNS rebinding attacks where a hostname resolves to a public IP during
-	// validation but to a private IP during the actual connection.
 	safeTransport := wrapTransportWithSSRFCheck(transport)
 	client := &http.Client{
 		Transport: safeTransport,
-		Timeout:   10 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if err := checkHTTPRedirect(req, via); err != nil {
 				return err
 			}
-			if reason, blocked := blockedTargetReason(req.URL.Hostname()); blocked {
-				return errors.New(probeTargetBlockedMessage(req.URL.Hostname(), reason))
-			}
-			return nil
+			return validateProxyProbeTarget(req.Context(), req.URL)
 		},
 	}
 	start := time.Now()
@@ -477,7 +474,7 @@ func (a *App) handleAdminProxyTest(w http.ResponseWriter, r *http.Request) {
 	// the shared outbound preparation layer. If it is ever changed to forward a
 	// real business request, it must be wired into that layer instead of relying
 	// on this comment.
-	resp, err := client.Get(body.TargetURL)
+	resp, err := client.Do(req)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"success": false, "latency": latency, "error": redactURLInError(withoutRedirectLocation(resp, err))})
@@ -487,6 +484,15 @@ func (a *App) handleAdminProxyTest(w http.ResponseWriter, r *http.Request) {
 	// TCP connection succeeded if we got any HTTP response (even 403/5xx)
 	result := map[string]any{"success": true, "latency": latency, "statusCode": resp.StatusCode}
 	writeJSON(w, http.StatusOK, result)
+}
+
+func validateProxyProbeTarget(ctx context.Context, target *url.URL) error {
+	err := strictSSRFPolicy.checkURLTarget(ctx, target)
+	var blocked *blockedTargetError
+	if errors.As(err, &blocked) {
+		return errors.New(probeTargetBlockedMessage(target.Hostname(), blocked.reason))
+	}
+	return err
 }
 
 func (a *App) handleAdminSettings(w http.ResponseWriter, r *http.Request) {

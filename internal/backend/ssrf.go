@@ -19,6 +19,16 @@ type ssrfPolicy struct {
 	blockUnspecified bool
 }
 
+type blockedTargetError struct {
+	host   string
+	ip     net.IP
+	reason string
+}
+
+func (e *blockedTargetError) Error() string {
+	return fmt.Sprintf("ssrf check: resolved IP %s for %q is %s", e.ip, e.host, e.reason)
+}
+
 var (
 	// strictSSRFPolicy refuses every address that is not reachable from the
 	// public internet. Used for admin-supplied probe targets.
@@ -74,10 +84,15 @@ func (p ssrfPolicy) resolveTarget(ctx context.Context, addr string) ([]net.IPAdd
 	}
 	for _, ipAddr := range ips {
 		if p.blocks(ipAddr.IP) {
-			return nil, fmt.Errorf("ssrf check: resolved IP %s for %q is %s", ipAddr.IP, host, p.reason(ipAddr.IP))
+			return nil, &blockedTargetError{host: host, ip: ipAddr.IP, reason: p.reason(ipAddr.IP)}
 		}
 	}
 	return ips, nil
+}
+
+func (p ssrfPolicy) checkURLTarget(ctx context.Context, target *url.URL) error {
+	_, err := p.resolveTarget(ctx, net.JoinHostPort(target.Hostname(), target.Port()))
+	return err
 }
 
 // validatingDialer checks every resolved address against the policy and then
@@ -136,14 +151,13 @@ func upstreamTransportDialer() func(ctx context.Context, network, addr string) (
 
 // The dialer validates the socket peer. With a proxy, the request target
 // also needs validation before the transport hands it to that proxy.
-func validateUpstreamProxyTarget(selectProxy func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
+func (p ssrfPolicy) validateProxyTarget(selectProxy func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
 	return func(req *http.Request) (*url.URL, error) {
 		proxy, err := selectProxy(req)
 		if err != nil || proxy == nil {
 			return proxy, err
 		}
-		target := net.JoinHostPort(req.URL.Hostname(), req.URL.Port())
-		if _, err := upstreamSSRFPolicy.resolveTarget(req.Context(), target); err != nil {
+		if err := p.checkURLTarget(req.Context(), req.URL); err != nil {
 			return nil, err
 		}
 		return proxy, nil
@@ -168,37 +182,16 @@ func checkHTTPRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// blockedTargetReason reports why host cannot be used as a probe target and which
-// address range it falls into ("loopback", "private", "link-local", "reserved"),
-// or ("", false) when the strict policy allows it.
-func blockedTargetReason(host string) (string, bool) {
-	h := host
-	if hp, _, err := net.SplitHostPort(host); err == nil {
-		h = hp
-	}
-	ips, err := net.LookupIP(h)
-	if err != nil {
-		ip := net.ParseIP(h)
-		if ip == nil {
-			return "", false
-		}
-		ips = []net.IP{ip}
-	}
-	for _, ip := range ips {
-		if strictSSRFPolicy.blocks(ip) {
-			return strictSSRFPolicy.reason(ip), true
-		}
-	}
-	return "", false
-}
-
-// wrapTransportWithSSRFCheck wraps an existing RoundTripper (typically a proxy transport)
-// with a SSRF-safe dialer that validates resolved IPs at connection time.
+// wrapTransportWithSSRFCheck applies the stricter probe policy to the proxy
+// socket and to the destination the proxy will be asked to reach.
 func wrapTransportWithSSRFCheck(rt http.RoundTripper) http.RoundTripper {
 	dial := ssrfSafeDialer()
 	if t, ok := rt.(*http.Transport); ok {
 		clone := t.Clone()
 		clone.DialContext = dial
+		if clone.Proxy != nil {
+			clone.Proxy = strictSSRFPolicy.validateProxyTarget(clone.Proxy)
+		}
 		return clone
 	}
 	// Fallback: create a fresh transport with the safe dialer
