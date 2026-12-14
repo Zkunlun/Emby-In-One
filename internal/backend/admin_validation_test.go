@@ -6,7 +6,97 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
+
+type adminMutationBlockingBody struct {
+	*strings.Reader
+	started chan struct{}
+	release <-chan struct{}
+}
+
+func (b *adminMutationBlockingBody) Read(p []byte) (int, error) {
+	if b.started != nil {
+		close(b.started)
+		b.started = nil
+		<-b.release
+	}
+	return b.Reader.Read(p)
+}
+
+func TestAdminMutationSerializesRoutesAfterAuthorization(t *testing.T) {
+	withTempAppPrepared(t, parityConfigWithUpstreams(""), nil, func(app *App, handler http.Handler, _ string) {
+		admin := loginToken(t, handler, "secret")
+		user, err := app.UserStore.Create("mutation-user", "fixture-password", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		regular := phase6LLoginToken(t, handler, user.Username, "fixture-password", "fixture-device")
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+		settings := httptest.NewRequest(http.MethodPut, "/admin/api/settings", &adminMutationBlockingBody{
+			Reader: strings.NewReader(`{"serverName":"Serialized fixture"}`), started: started, release: release,
+		})
+		settings.Header.Set("X-Emby-Token", admin)
+		first := make(chan int, 1)
+		go func() {
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, settings)
+			first <- rr.Code
+		}()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("settings request did not reach its handler")
+		}
+
+		request := func(token string) <-chan int {
+			done := make(chan int, 1)
+			go func() {
+				req := httptest.NewRequest(http.MethodPut, "/admin/api/home-libraries", strings.NewReader(`{"hidden":{}}`))
+				req.Header.Set("X-Emby-Token", token)
+				rr := httptest.NewRecorder()
+				handler.ServeHTTP(rr, req)
+				done <- rr.Code
+			}()
+			return done
+		}
+		second := request(admin)
+		for _, tc := range []struct {
+			token string
+			want  int
+		}{
+			{"", http.StatusUnauthorized}, {regular, http.StatusForbidden},
+		} {
+			select {
+			case got := <-request(tc.token):
+				if got != tc.want {
+					t.Errorf("authorization status = %d, want %d", got, tc.want)
+				}
+			case <-time.After(time.Second):
+				t.Error("authorization waited for a running admin mutation")
+			}
+		}
+		early := false
+		select {
+		case <-second:
+			early = true
+			t.Error("home-library mutation ran while settings mutation was in progress")
+		case <-time.After(100 * time.Millisecond):
+		}
+		// Release settings and join both handlers before closing the test app.
+		release <- struct{}{}
+		if got := <-first; got != http.StatusOK {
+			t.Errorf("settings status = %d, want 200", got)
+		}
+		if !early {
+			if got := <-second; got != http.StatusOK {
+				t.Errorf("home-library status = %d, want 200", got)
+			}
+		}
+	})
+}
 
 func TestValidateTimeoutsRanges(t *testing.T) {
 	valid := TimeoutsConfig{

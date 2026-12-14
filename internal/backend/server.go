@@ -13,25 +13,27 @@ import (
 
 // App is the main application struct holding all shared dependencies.
 type App struct {
-	Version         string
-	ConfigStore     *ConfigStore
-	Logger          *Logger
-	IDStore         *IDStore
-	Identity        *ClientIdentityService
-	Auth            *AuthManager
-	Upstream        *UpstreamPool
-	UserStore       *UserStore
-	WatchStore      *WatchStore
-	HiddenLibraries *HiddenLibraryStore
-	libraryCache    *upstreamLibraryCache
+	Version          string
+	ConfigStore      *ConfigStore
+	Logger           *Logger
+	IDStore          *IDStore
+	Identity         *ClientIdentityService
+	Auth             *AuthManager
+	Upstream         *UpstreamPool
+	UserStore        *UserStore
+	WatchStore       *WatchStore
+	HiddenLibraries  *HiddenLibraryStore
+	libraryCache     *upstreamLibraryCache
 	sourceProbeCache detailProbeCache
-	mediaCounts     *mediaCountsService
-	PlaybackLimiter *PlaybackLimiter
-	playbackRoutes  *playbackRouteStore
-	watchPlayback   playbackWatchCache
-	loginLimiter    loginRateLimiter
-	noticeThrottle  noticeThrottle
-	imageFlight     imageFlightGroup
+	mediaCounts      *mediaCountsService
+	PlaybackLimiter  *PlaybackLimiter
+	playbackRoutes   *playbackRouteStore
+	watchPlayback    playbackWatchCache
+	loginLimiter     loginRateLimiter
+	noticeThrottle   noticeThrottle
+	imageFlight      imageFlightGroup
+	// adminMutationMu precedes grantCapacityMu and all other admin write locks.
+	adminMutationMu sync.Mutex
 	// grantCapacityMu serializes full-config admin writes with authorization-grant
 	// mutations so a stale Config snapshot cannot restore an old maxConcurrent or
 	// recreate a grant for an upstream that was just deleted.
@@ -43,52 +45,89 @@ type App struct {
 }
 
 func NewApp() (*App, error) {
- configStore, err := LoadConfigStore()
- if err != nil { return nil, err }
- cfg := configStore.Snapshot()
- logger := NewLogger(LogConfig{DataDir: cfg.DataDir})
- logTimeoutNotice(logger, cfg.Timeouts)
- upstreamIDs := make([]string, len(cfg.Upstream))
- for i, source := range cfg.Upstream { upstreamIDs[i] = source.ID }
- idStore, err := NewIDStore(cfg.DataDir, logger, upstreamIDs...)
- if err != nil { _ = logger.Close(); return nil, err }
- success := false
- defer func() { if !success { _ = idStore.Close(); _ = logger.Close() } }()
- var users *UserStore
- var watch *WatchStore
- var hidden *HiddenLibraryStore
- if db := idStore.DB(); db != nil {
-  users, err = NewUserStore(db, logger)
-  if err != nil { return nil, err }
-  watch, err = NewWatchStore(db, logger)
-  if err != nil { return nil, err }
-  hidden, err = NewHiddenLibraryStore(db, logger)
-  if err != nil { return nil, err }
- }
- identity := NewClientIdentityServiceFromDetectedConfig()
- auth, err := NewAuthManager(configStore, identity, logger, users)
- if err != nil { return nil, err }
- app := &App{ConfigStore: configStore, Logger: logger, IDStore: idStore,
-  Identity: identity, Auth: auth, UserStore: users, WatchStore: watch,
-  HiddenLibraries: hidden, libraryCache: newUpstreamLibraryCache(),
-  PlaybackLimiter: NewPlaybackLimiter(), playbackRoutes: newPlaybackRouteStore()}
- app.watchLifecycleMu.Lock()
- app.publishConfiguredSourcesLocked(configStore.Snapshot())
- if idStore.DB() != nil { err = app.recoverWatchLifecycleLocked() }
- app.watchLifecycleMu.Unlock()
- if err != nil { return nil, err }
- // Recovery precedes identity migration, upstream login and HTTP authentication.
- if err := identity.migrateSourceOwnership(configStore.Snapshot().Upstream); err != nil { return nil, err }
- app.installIdentityLifecycle()
- app.Upstream = NewUpstreamPool(configStore.Snapshot(), logger)
- app.Upstream.LoginAll()
- counts, err := newMediaCountsService(app, realCountsScheduleClock(), nil)
- if err != nil { app.Upstream.stopHealthChecks(); return nil, err }
- app.mediaCounts = counts
- app.installCountsNotifications()
- counts.start()
- success = true
- return app, nil
+	configStore, err := LoadConfigStore()
+	if err != nil {
+		return nil, err
+	}
+	cfg := configStore.Snapshot()
+	logger := NewLogger(LogConfig{DataDir: cfg.DataDir})
+	logTimeoutNotice(logger, cfg.Timeouts)
+	upstreamIDs := make([]string, len(cfg.Upstream))
+	for i, source := range cfg.Upstream {
+		upstreamIDs[i] = source.ID
+	}
+	idStore, err := NewIDStore(cfg.DataDir, logger, upstreamIDs...)
+	if err != nil {
+		_ = logger.Close()
+		return nil, err
+	}
+	success := false
+	defer func() {
+		if !success {
+			_ = idStore.Close()
+			_ = logger.Close()
+		}
+	}()
+	var users *UserStore
+	var watch *WatchStore
+	var hidden *HiddenLibraryStore
+	if db := idStore.DB(); db != nil {
+		users, err = NewUserStore(db, logger)
+		if err != nil {
+			return nil, err
+		}
+		watch, err = NewWatchStore(db, logger)
+		if err != nil {
+			return nil, err
+		}
+		hidden, err = NewHiddenLibraryStore(db, logger)
+		if err != nil {
+			return nil, err
+		}
+	}
+	identity := NewClientIdentityServiceFromDetectedConfig()
+	auth, err := NewAuthManager(configStore, identity, logger, users)
+	if err != nil {
+		return nil, err
+	}
+	app := &App{ConfigStore: configStore, Logger: logger, IDStore: idStore,
+		Identity: identity, Auth: auth, UserStore: users, WatchStore: watch,
+		HiddenLibraries: hidden, libraryCache: newUpstreamLibraryCache(),
+		PlaybackLimiter: NewPlaybackLimiter(), playbackRoutes: newPlaybackRouteStore()}
+	app.watchLifecycleMu.Lock()
+	app.publishConfiguredSourcesLocked(configStore.Snapshot())
+	if idStore.DB() != nil {
+		err = app.recoverWatchLifecycleLocked()
+	}
+	app.watchLifecycleMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	// Recovery precedes identity migration, upstream login and HTTP authentication.
+	if err := identity.migrateSourceOwnership(configStore.Snapshot().Upstream); err != nil {
+		return nil, err
+	}
+	app.installIdentityLifecycle()
+	app.Upstream = NewUpstreamPool(configStore.Snapshot(), logger)
+	app.Upstream.LoginAll()
+	counts, err := newMediaCountsService(app, realCountsScheduleClock(), nil)
+	if err != nil {
+		app.Upstream.stopHealthChecks()
+		return nil, err
+	}
+	app.mediaCounts = counts
+	app.installCountsNotifications()
+	counts.start()
+	success = true
+	return app, nil
+}
+
+func (a *App) withAdminMutation(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		a.adminMutationMu.Lock()
+		defer a.adminMutationMu.Unlock()
+		next(w, r)
+	}
 }
 
 // logTimeoutNotice warns when the per-operation timeouts are tighter than the API
@@ -104,7 +143,9 @@ func logTimeoutNotice(logger *Logger, timeouts TimeoutsConfig) {
 }
 
 func (a *App) Close() error {
-	if a.mediaCounts != nil { a.mediaCounts.close() }
+	if a.mediaCounts != nil {
+		a.mediaCounts.close()
+	}
 	if a.Upstream != nil {
 		a.Upstream.stopHealthChecks()
 	}
@@ -159,7 +200,9 @@ func (a *App) Run() error {
 		<-shutdownCh
 		a.Logger.Infof("Shutdown signal received, draining connections...")
 		evictCancel()
-		if a.mediaCounts != nil { a.mediaCounts.close() }
+		if a.mediaCounts != nil {
+			a.mediaCounts.close()
+		}
 		a.Upstream.stopHealthChecks()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
