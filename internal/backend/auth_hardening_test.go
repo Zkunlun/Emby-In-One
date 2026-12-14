@@ -179,3 +179,28 @@ func TestAuthPersistenceFailureRollsBack(t *testing.T) {
 		}
 	})
 }
+
+func TestAdminPasswordConfigFailureKeepsTokensRevoked(t *testing.T) {
+	withTempAppPrepared(t, parityConfigWithUpstreams(""), nil, func(app *App, handler http.Handler, dir string) {
+		token := phase6LLoginToken(t, handler, "admin", "secret", "fixture-device")
+		cfg := app.ConfigStore.Snapshot()
+		broken := cfg
+		broken.Path = filepath.Join(dir, "data")
+		app.ConfigStore.Replace(broken)
+		defer app.ConfigStore.Replace(cfg)
+
+		rr := doJSONRequest(t, handler, http.MethodPut, "/admin/api/settings", map[string]any{
+			"adminPassword": "fixture-new-password", "currentPassword": "secret",
+		}, token)
+		if rr.Code != http.StatusInternalServerError || app.ConfigStore.Snapshot().Admin != cfg.Admin {
+			t.Fatalf("failed config write returned %d or changed admin credentials", rr.Code)
+		}
+		if app.Auth.ValidateToken(token) != nil {
+			t.Fatal("config write failure restored a durably revoked token")
+		}
+		reloaded, err := NewAuthManager(app.ConfigStore, nil, nil)
+		if err != nil || reloaded.ValidateToken(token) != nil {
+			t.Fatal("revoked token survived on disk")
+		}
+	})
+}

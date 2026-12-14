@@ -69,15 +69,16 @@ func (t *tokenInfo) UnmarshalJSON(data []byte) error {
 }
 
 type AuthManager struct {
-	mu          sync.RWMutex
-	saveMu      sync.Mutex
-	users       *UserStore
-	configStore *ConfigStore
-	identity    *ClientIdentityService
-	logger      *Logger
-	tokenFile   string
-	proxyUserID string
-	tokens      map[string]tokenInfo
+	adminCredentialsMu sync.RWMutex // Orders admin token issuance against password changes.
+	mu                 sync.RWMutex
+	saveMu             sync.Mutex
+	users              *UserStore
+	configStore        *ConfigStore
+	identity           *ClientIdentityService
+	logger             *Logger
+	tokenFile          string
+	proxyUserID        string
+	tokens             map[string]tokenInfo
 }
 
 func NewAuthManager(configStore *ConfigStore, identity *ClientIdentityService, logger *Logger, userStores ...*UserStore) (*AuthManager, error) {
@@ -250,6 +251,11 @@ func (m *AuthManager) Authenticate(username, password string, deviceID ...string
 		return nil, false, nil
 	}
 	if !VerifyPassword(password, cfg.Admin.Password) {
+		return nil, false, nil
+	}
+	m.adminCredentialsMu.RLock()
+	defer m.adminCredentialsMu.RUnlock()
+	if m.configStore.Snapshot().Admin != cfg.Admin {
 		return nil, false, nil
 	}
 	token := randomHex(16)

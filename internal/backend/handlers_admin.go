@@ -587,21 +587,20 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 
 	passwordChanged := nextCfg.Admin.Password != cfg.Admin.Password
 
+	if passwordChanged {
+		a.Auth.adminCredentialsMu.Lock()
+		defer a.Auth.adminCredentialsMu.Unlock()
+		if err := a.Auth.RevokeAllTokensDurably(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to revoke login tokens before password change"})
+			return
+		}
+	}
 	if err := a.commitConfigSettingsOnly(nextCfg); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	if passwordChanged {
-		if err := a.Auth.RevokeAllTokensDurably(); err != nil {
-			if rollbackErr := a.commitConfigSettingsOnly(cfg); rollbackErr != nil && a.Logger != nil {
-				a.Logger.Errorf("Could not restore settings after token revocation failed: %v", rollbackErr)
-			}
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to revoke login tokens after password change"})
-			return
-		}
-		if a.Logger != nil {
-			a.Logger.Infof("Admin password changed — all proxy tokens revoked")
-		}
+	if passwordChanged && a.Logger != nil {
+		a.Logger.Infof("Admin password changed — all proxy tokens revoked")
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
