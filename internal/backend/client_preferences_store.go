@@ -110,11 +110,27 @@ func preferencesCustomFields(prefs map[string]any) map[string]any {
 
 // The source cleanup already holds the lifecycle gate and an SQLite write
 // transaction. Only IDs which no longer resolve belong to this filter.
+func (s *clientPreferencesStore) hasRowsLocked() (bool, error) {
+	stmt, err := s.db.prepare(`SELECT 1 FROM client_preferences LIMIT 1`)
+	if err != nil {
+		return false, err
+	}
+	defer stmt.finalize()
+	return stmt.step()
+}
+
 func (s *clientPreferencesStore) removeMediaReferencesLocked(removedIDs []string) error {
 	if len(removedIDs) == 0 {
 		return nil
 	}
-	visibility := preferenceMediaVisibility{known: map[string]bool{}, blocked: map[string]bool{}}
+	hasRows, err := s.hasRowsLocked()
+	if err != nil || !hasRows {
+		return err
+	}
+	visibility := preferenceMediaVisibility{
+		known:   make(map[string]bool, len(removedIDs)),
+		blocked: make(map[string]bool, len(removedIDs)),
+	}
 	for _, id := range removedIDs {
 		id = strings.ToLower(id)
 		visibility.known[id], visibility.blocked[id] = true, true
@@ -124,7 +140,7 @@ func (s *clientPreferencesStore) removeMediaReferencesLocked(removedIDs []string
 		prefs map[string]any // nil deletes the target row
 	}
 	var changes []preferenceChange
-	err := func() error {
+	err = func() error {
 		stmt, err := s.db.prepare(`SELECT user_id, target_id, client, payload FROM client_preferences`)
 		if err != nil {
 			return err

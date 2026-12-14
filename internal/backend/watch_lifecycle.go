@@ -257,19 +257,25 @@ func (a *App) applyServerCleanupSQL(db *sqliteDB, op watchCleanupOperation) (*se
 		return nil, err
 	}
 	if a.clientPreferences != nil {
-		removedTargets := append([]string(nil), removedVirtualIDs...)
-		for _, group := range mergeChanges {
-			if len(mergeGroupInstances(group)) != 0 {
-				continue
-			}
-			for _, id := range append([]string{group.VirtualID}, group.Aliases...) {
-				if a.IDStore.virtualToOriginal[id] == nil {
-					removedTargets = append(removedTargets, id)
+		hasPrefs, err := a.clientPreferences.hasRowsLocked()
+		if err != nil {
+			return nil, err
+		}
+		if hasPrefs {
+			removedTargets := append([]string(nil), removedVirtualIDs...)
+			for _, group := range mergeChanges {
+				if len(mergeGroupInstances(group)) != 0 {
+					continue
+				}
+				for _, id := range append([]string{group.VirtualID}, group.Aliases...) {
+					if a.IDStore.virtualToOriginal[id] == nil {
+						removedTargets = append(removedTargets, id)
+					}
 				}
 			}
-		}
-		if err := a.clientPreferences.removeMediaReferencesLocked(removedTargets); err != nil {
-			return nil, err
+			if err := a.clientPreferences.removeMediaReferencesLocked(removedTargets); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return &serverCleanupMemoryPlan{
