@@ -1,0 +1,105 @@
+package backend
+
+import (
+	"encoding/json"
+	"errors"
+)
+
+const userSettingsPreferenceID = "usersettings"
+
+var errClientPreferencesTooLarge = errors.New("client preferences exceed the request size limit")
+
+type clientPreferencesKey struct {
+	user, target, client string
+}
+
+type clientPreferencesStore struct {
+	db *sqliteDB
+}
+
+func newClientPreferencesStore(db *sqliteDB) (*clientPreferencesStore, error) {
+	err := db.writeParams(`
+		CREATE TABLE IF NOT EXISTS client_preferences (
+			user_id TEXT NOT NULL,
+			target_id TEXT NOT NULL,
+			client TEXT NOT NULL,
+			payload TEXT NOT NULL,
+			PRIMARY KEY (user_id, target_id, client)
+		)
+	`)
+	return &clientPreferencesStore{db: db}, err
+}
+
+func (s *clientPreferencesStore) load(key clientPreferencesKey) (map[string]any, error) {
+	var prefs map[string]any
+	err := s.db.withWriteLock(func() error {
+		var err error
+		prefs, err = s.loadLocked(key)
+		return err
+	})
+	return prefs, err
+}
+
+func (s *clientPreferencesStore) loadLocked(key clientPreferencesKey) (map[string]any, error) {
+	stmt, err := s.db.prepare(`SELECT payload FROM client_preferences WHERE user_id = ? AND target_id = ? AND client = ?`)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.finalize()
+	if err := stmt.bindAll(key.user, key.target, key.client); err != nil {
+		return nil, err
+	}
+	prefs := map[string]any{}
+	if found, err := stmt.step(); err != nil {
+		return nil, err
+	} else if found {
+		if err := unmarshalJSONWithNumbers([]byte(stmt.columnText(0)), &prefs); err != nil {
+			return nil, err
+		}
+	}
+	return prefs, nil
+}
+
+func (s *clientPreferencesStore) save(key clientPreferencesKey, prefs map[string]any) error {
+	return s.db.withWriteLock(func() error { return s.saveLocked(key, prefs) })
+}
+
+func (s *clientPreferencesStore) saveLocked(key clientPreferencesKey, prefs map[string]any) error {
+	payload, err := json.Marshal(prefs)
+	if err != nil {
+		return err
+	}
+	if len(payload) > maxRequestBodySize {
+		return errClientPreferencesTooLarge
+	}
+	return s.db.execParams(`
+		INSERT INTO client_preferences (user_id, target_id, client, payload) VALUES (?, ?, ?, ?)
+		ON CONFLICT(user_id, target_id, client) DO UPDATE SET payload = excluded.payload
+	`, key.user, key.target, key.client, string(payload))
+}
+
+func (s *clientPreferencesStore) patch(key clientPreferencesKey, values map[string]any) error {
+	return s.db.withWriteTx(func() error {
+		prefs, err := s.loadLocked(key)
+		if err != nil {
+			return err
+		}
+		custom := preferencesCustomFields(prefs)
+		for key, value := range values {
+			if value == nil {
+				delete(custom, key)
+			} else {
+				custom[key] = value
+			}
+		}
+		prefs["CustomPrefs"] = custom
+		return s.saveLocked(key, prefs)
+	})
+}
+
+func preferencesCustomFields(prefs map[string]any) map[string]any {
+	if custom, ok := prefs["CustomPrefs"].(map[string]any); ok && custom != nil {
+		return custom
+	}
+	return map[string]any{}
+}

@@ -13,25 +13,26 @@ import (
 
 // App is the main application struct holding all shared dependencies.
 type App struct {
-	Version          string
-	ConfigStore      *ConfigStore
-	Logger           *Logger
-	IDStore          *IDStore
-	Identity         *ClientIdentityService
-	Auth             *AuthManager
-	Upstream         *UpstreamPool
-	UserStore        *UserStore
-	WatchStore       *WatchStore
-	HiddenLibraries  *HiddenLibraryStore
-	libraryCache     *upstreamLibraryCache
-	sourceProbeCache detailProbeCache
-	mediaCounts      *mediaCountsService
-	PlaybackLimiter  *PlaybackLimiter
-	playbackRoutes   *playbackRouteStore
-	watchPlayback    playbackWatchCache
-	loginLimiter     loginRateLimiter
-	noticeThrottle   noticeThrottle
-	imageFlight      imageFlightGroup
+	Version           string
+	ConfigStore       *ConfigStore
+	Logger            *Logger
+	IDStore           *IDStore
+	Identity          *ClientIdentityService
+	Auth              *AuthManager
+	Upstream          *UpstreamPool
+	UserStore         *UserStore
+	WatchStore        *WatchStore
+	HiddenLibraries   *HiddenLibraryStore
+	clientPreferences *clientPreferencesStore
+	libraryCache      *upstreamLibraryCache
+	sourceProbeCache  detailProbeCache
+	mediaCounts       *mediaCountsService
+	PlaybackLimiter   *PlaybackLimiter
+	playbackRoutes    *playbackRouteStore
+	watchPlayback     playbackWatchCache
+	loginLimiter      loginRateLimiter
+	noticeThrottle    noticeThrottle
+	imageFlight       imageFlightGroup
 	// adminMutationMu precedes grantCapacityMu and all other admin write locks.
 	adminMutationMu sync.Mutex
 	// grantCapacityMu serializes full-config admin writes with authorization-grant
@@ -71,6 +72,7 @@ func NewApp() (*App, error) {
 	var users *UserStore
 	var watch *WatchStore
 	var hidden *HiddenLibraryStore
+	var prefs *clientPreferencesStore
 	if db := idStore.DB(); db != nil {
 		users, err = NewUserStore(db, logger)
 		if err != nil {
@@ -84,6 +86,10 @@ func NewApp() (*App, error) {
 		if err != nil {
 			return nil, err
 		}
+		prefs, err = newClientPreferencesStore(db)
+		if err != nil {
+			return nil, err
+		}
 	}
 	identity := NewClientIdentityServiceFromDetectedConfig()
 	auth, err := NewAuthManager(configStore, identity, logger, users)
@@ -92,7 +98,7 @@ func NewApp() (*App, error) {
 	}
 	app := &App{ConfigStore: configStore, Logger: logger, IDStore: idStore,
 		Identity: identity, Auth: auth, UserStore: users, WatchStore: watch,
-		HiddenLibraries: hidden, libraryCache: newUpstreamLibraryCache(),
+		HiddenLibraries: hidden, clientPreferences: prefs, libraryCache: newUpstreamLibraryCache(),
 		PlaybackLimiter: NewPlaybackLimiter(), playbackRoutes: newPlaybackRouteStore()}
 	app.watchLifecycleMu.Lock()
 	app.publishConfiguredSourcesLocked(configStore.Snapshot())

@@ -462,6 +462,11 @@ func (a *App) deleteUserLifecycleLocked(id string) error {
 	}
 	op := watchCleanupOperation{ID: randomHex(16), Kind: "user_delete", Target: id, Phase: "committed", Users: []string{id}, ClearUser: true}
 	err := db.withWriteTx(func() error {
+		if a.clientPreferences != nil {
+			if err := db.execParams(`DELETE FROM client_preferences WHERE user_id = ?`, id); err != nil {
+				return err
+			}
+		}
 		for _, query := range []string{
 			`DELETE FROM user_watch_progress WHERE proxy_user_id = ?`,
 			`DELETE FROM user_hidden_libraries WHERE user_id = ?`,

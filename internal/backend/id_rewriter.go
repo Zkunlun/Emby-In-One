@@ -41,6 +41,13 @@ func rewriteResponseIDs(value any, serverID string, idStore *IDStore, proxyServe
 		}
 		return typed
 	case map[string]any:
+		// Use the library's own virtual ID for its local preferences so visibility
+		// checks also work when the upstream uses a separate preference ID.
+		if isLibraryViewType(itemText(typed, "Type")) && itemText(typed, "DisplayPreferencesId") != "" {
+			if id := itemID(typed); id != "" && id != "0" {
+				typed["DisplayPreferencesId"] = id
+			}
+		}
 		for key, raw := range typed {
 			switch key {
 			case "ServerId":

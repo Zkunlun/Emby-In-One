@@ -188,7 +188,27 @@ func canonicalNativeClientPath(path string) string {
 	case len(parts) == 5 && strings.EqualFold(parts[1], "Users") && strings.EqualFold(parts[3], "Items") && strings.EqualFold(parts[4], "Prefixes"):
 		return "/Users/" + parts[2] + "/Items/Prefixes"
 	}
-	return path
+	var target int
+	switch {
+	case len(parts) >= 3 && strings.EqualFold(parts[1], "UserSettings"):
+		parts[1] = "UserSettings"
+		target = 2
+	case len(parts) >= 3 && strings.EqualFold(parts[1], "DisplayPreferences"):
+		parts[1] = "DisplayPreferences"
+		target = 2
+	case len(parts) >= 5 && strings.EqualFold(parts[1], "Users") && strings.EqualFold(parts[3], "DisplayPreferences"):
+		parts[1], parts[3] = "Users", "DisplayPreferences"
+		target = 4
+	default:
+		return path
+	}
+	if len(parts) == target+2 && strings.EqualFold(parts[target+1], "Partial") {
+		parts[target+1] = "Partial"
+		if parts[target-1] == "DisplayPreferences" && strings.EqualFold(parts[target], "usersettings") {
+			parts[target] = "usersettings"
+		}
+	}
+	return strings.Join(parts, "/")
 }
 
 func (a *App) prefixCompatMiddleware(next http.Handler) http.Handler {
