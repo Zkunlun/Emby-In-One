@@ -66,19 +66,19 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 		a.writePagedUserItems(w, r, kept)
 		return
 	}
-	// The candidate set is the ID list the client sent, so a user-state filter can be
-	// answered exactly here: no scan limit and no upstream paging to undo.
+	if parent := firstQueryValue(query, "ParentId", "parentId", "parentid"); parent != "" && !isRootMediaParent(parent) {
+		a.handleUserItems(w, r)
+		return
+	}
+	clearRootMediaParent(query)
+	// Fetch bounded candidates from each source and paginate the combined result.
 	filter, localFilter := a.localUserStateIntersect(w, r, query)
+	requestMergedCandidateSet(query)
 	if nativeSort && !localFilter {
-		requestMergedCandidateSet(query)
 		prepareNativeItemSort(query)
 	}
 	reqCtx := requestContextFrom(r.Context())
 	clients := a.allowedClients(reqCtx)
-	if len(clients) == 0 {
-		writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
-		return
-	}
 
 	cfg := a.ConfigStore.Snapshot()
 	globalTimeout := time.Duration(cfg.Timeouts.Global) * time.Millisecond
@@ -86,36 +86,46 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 		globalTimeout = 15 * time.Second
 	}
 
-	tasks := make([]upstreamTask, len(clients))
+	tasks := make([]upstreamTask, 0, len(clients))
 	for i, client := range clients {
 		c := client
-		tasks[i] = upstreamTask{
+		serverQuery, ok := translateBatchIDQueryForServer(query, c.ID, a.IDStore)
+		if !ok {
+			continue
+		}
+		tasks = append(tasks, upstreamTask{
 			index: i,
 			fn: func(bgCtx context.Context) upstreamItemsResult {
-				serverQuery, ok := translateBatchIDQueryForServer(query, c.ID, a.IDStore)
-				if !ok {
-					return upstreamItemsResult{Err: errBatchQueryNotTranslatable}
-				}
 				fullSources := requestMergeFields(serverQuery)
+				budget := &batchItemBudget{}
 				var payload any
 				var err error
 				if hasBatchItemIDs(serverQuery) {
-					payload, fullSources, err = a.requestBatchItems(bgCtx, reqCtx, c, serverQuery)
+					payload, fullSources, err = a.requestBatchItems(bgCtx, reqCtx, c, serverQuery, budget)
 				} else {
 					payload, err = c.RequestJSON(bgCtx, reqCtx, a.Identity, http.MethodGet, "/Items", serverQuery, nil)
 				}
 				if err != nil {
 					return upstreamItemsResult{Err: err}
 				}
-				return upstreamItemsResult{ServerID: c.ID, Items: asItems(payload), FullSources: fullSources, RequestScope: reqCtx}
+				return upstreamItemsResult{ServerID: c.ID, Items: asItems(payload), FullSources: fullSources, RequestScope: reqCtx, BatchBudget: budget}
 			},
-		}
+		})
+	}
+	if len(tasks) == 0 {
+		a.writePagedUserItems(w, r, nil)
+		return
 	}
 
 	collected := a.aggregateUpstreams(r.Context(), aggregationConfig{
-		gracePeriod:   time.Duration(cfg.Timeouts.SearchGracePeriod) * time.Millisecond,
 		globalTimeout: globalTimeout,
 	}, tasks)
+	if len(collected) == 0 {
+		if r.Context().Err() == nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"message": "All available upstream media requests failed"})
+		}
+		return
+	}
 	collected = a.hydrateMergeResults(r, collected)
 	merged := a.mergedItemsPayload(collected, a.clientFacingUserIDFor(r), reqCtx)
 	items := a.filterRequestedMergeItems(query, asItems(merged))
@@ -127,13 +137,8 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	}
 	if nativeSort {
 		sortItemMetadata(items, r.URL.Query(), true)
-		a.writePagedUserItems(w, r, items)
-		return
 	}
-	merged["Items"] = items
-	merged["TotalRecordCount"] = len(items)
-	a.overlayLocalUserDataItems(r, items)
-	writeJSON(w, http.StatusOK, merged)
+	a.writePagedUserItems(w, r, items)
 }
 
 func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
@@ -163,13 +168,15 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		reqCtx := requestContextFrom(r.Context())
 		var payload any
 		var err error
+		var budget *batchItemBudget
 		if hasBatchItemIDs(query) {
 			translated, ok := translateBatchIDQueryForServer(query, resolved.ServerID, a.IDStore)
 			if !ok {
 				a.writePagedUserItems(w, r, nil)
 				return
 			}
-			payload, fullSources, err = a.requestBatchItems(r.Context(), reqCtx, resolved.Client, translated)
+			budget = &batchItemBudget{}
+			payload, fullSources, err = a.requestBatchItems(r.Context(), reqCtx, resolved.Client, translated, budget)
 		} else {
 			payload, err = resolved.Client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Users/"+resolved.Client.clientUserID()+"/Items", query, nil)
 		}
@@ -182,7 +189,7 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		if !a.requireServerAccess(w, r, resolved) {
 			return
 		}
-		items := a.rewriteMergeResponseItems(r, asItems(payload), resolved.ServerID, fullSources)
+		items := a.rewriteMergeResponseItems(r, asItems(payload), resolved.ServerID, fullSources, budget)
 		if block, ok := payload.(map[string]any); ok {
 			block["Items"] = toAnySlice(items)
 		}
@@ -197,6 +204,10 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clearRootMediaParent(query)
+	if hasBatchItemIDs(query) {
+		a.handleItemsCollection(w, r)
+		return
+	}
 	filter, localFilter := a.prepareLocalUserFilter(w, r, query)
 	nativeSort := hasNativeItemSort(r.URL.Query())
 	if !localFilter {
@@ -459,10 +470,12 @@ func (a *App) fetchItemsAcrossUpstreams(ctx context.Context, reqCtx *RequestCont
 				}
 				path := strings.Replace(pathTemplate, "%s", c.clientUserID(), 1)
 				batchItems := hasBatchItemIDs(serverQuery) && (pathTemplate == "/Items" || pathTemplate == "/Users/%s/Items")
+				var budget *batchItemBudget
 				var payload any
 				var err error
 				if batchItems {
-					payload, fullSources, err = a.requestBatchItems(bgCtx, reqCtx, c, serverQuery)
+					budget = &batchItemBudget{}
+					payload, fullSources, err = a.requestBatchItems(bgCtx, reqCtx, c, serverQuery, budget)
 				} else {
 					payload, err = c.RequestJSON(bgCtx, reqCtx, a.Identity, http.MethodGet, path, serverQuery, body)
 				}
@@ -509,7 +522,7 @@ func (a *App) fetchItemsAcrossUpstreams(ctx context.Context, reqCtx *RequestCont
 						}
 					}
 				}
-				return upstreamItemsResult{ServerID: c.ID, Items: items, FullSources: fullSources, RequestScope: reqCtx}
+				return upstreamItemsResult{ServerID: c.ID, Items: items, FullSources: fullSources, RequestScope: reqCtx, BatchBudget: budget}
 			},
 		}
 	}
@@ -642,6 +655,11 @@ const mergedItemsScanLimit = 5000
 // twice — once there, once by paginateItems — and the merged total would be the page
 // size rather than the library size, telling the client there is no page 2.
 func requestMergedCandidateSet(query url.Values) {
+	for key := range query {
+		if strings.EqualFold(key, "StartIndex") || strings.EqualFold(key, "Limit") {
+			query.Del(key)
+		}
+	}
 	query.Set("StartIndex", "0")
 	query.Set("Limit", strconv.Itoa(mergedItemsScanLimit))
 }
@@ -688,7 +706,7 @@ func (a *App) writePagedUserItems(w http.ResponseWriter, r *http.Request, items 
 func paginateItems(merged []map[string]any, query url.Values) map[string]any {
 	totalCount := len(merged)
 	startIndex := 0
-	if s := query.Get("StartIndex"); s != "" {
+	if s := query.Get(queryKey(query, "StartIndex")); s != "" {
 		if v, err := strconv.Atoi(s); err == nil && v >= 0 {
 			startIndex = v
 		}
@@ -697,7 +715,7 @@ func paginateItems(merged []map[string]any, query url.Values) map[string]any {
 		startIndex = len(merged)
 	}
 	merged = merged[startIndex:]
-	if lim := query.Get("Limit"); lim != "" {
+	if lim := query.Get(queryKey(query, "Limit")); lim != "" {
 		if v, err := strconv.Atoi(lim); err == nil && v >= 0 && v < len(merged) {
 			merged = merged[:v]
 		}

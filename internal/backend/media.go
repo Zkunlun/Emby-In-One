@@ -20,6 +20,7 @@ type upstreamItemsResult struct {
 	CompleteItems map[string]bool
 	Parents       map[string]*mergeSeriesEvidence
 	RequestScope  *RequestContext
+	BatchBudget   *batchItemBudget
 	// Err distinguishes "this upstream answered with no items" from "this upstream did not
 	// answer", which the index can no longer express now that an empty page is collected
 	// from every server alike.

@@ -77,6 +77,14 @@ func (a *App) hydrateMergeResults(r *http.Request, results []upstreamItemsResult
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
+	budgets := make(map[string]*batchItemBudget, len(results))
+	for _, result := range results {
+		if result.BatchBudget != nil {
+			budgets[result.ServerID] = result.BatchBudget
+		} else if budgets[result.ServerID] == nil {
+			budgets[result.ServerID] = &batchItemBudget{}
+		}
+	}
 
 	// Only independent first-pass metadata HTTP requests fan out. All parent
 	// proof, DTO mutation, IDStore reads/writes, and merge publication below
@@ -116,7 +124,7 @@ func (a *App) hydrateMergeResults(r *http.Request, results []upstreamItemsResult
 					}
 				}
 				if len(missing) > 0 {
-					prefetched[index] = a.fetchEncounteredMergeMetadata(ctx, reqCtx, client, missing, requestedPath)
+					prefetched[index] = a.fetchEncounteredMergeMetadata(ctx, reqCtx, client, missing, requestedPath, budgets[result.ServerID])
 				}
 			}
 		}()
@@ -216,7 +224,7 @@ func (a *App) hydrateMergeResults(r *http.Request, results []upstreamItemsResult
 				missing = append(missing, parentID)
 			}
 		}
-		for id, item := range a.fetchEncounteredMergeMetadata(ctx, reqCtx, client, missing, false) {
+		for id, item := range a.fetchEncounteredMergeMetadata(ctx, reqCtx, client, missing, false, budgets[result.ServerID]) {
 			if parent := newMergeSeriesEvidence(result.ServerID, item); parent != nil {
 				result.Parents[id] = parent
 			}
@@ -252,7 +260,7 @@ func (a *App) hydrateMergeResults(r *http.Request, results []upstreamItemsResult
 	return results
 }
 
-func (a *App) fetchEncounteredMergeMetadata(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, ids []string, includePath bool) map[string]map[string]any {
+func (a *App) fetchEncounteredMergeMetadata(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, ids []string, includePath bool, budget *batchItemBudget) map[string]map[string]any {
 	metadata := map[string]map[string]any{}
 	for start := 0; start < len(ids); start += maxBatchIDCount {
 		if ctx.Err() != nil || !a.isServerAllowed(reqCtx, client.ID) {
@@ -271,7 +279,7 @@ func (a *App) fetchEncounteredMergeMetadata(ctx context.Context, reqCtx *Request
 			q.Set("Fields", "Path")
 		}
 		requestMergeFields(q)
-		payload, _, err := a.requestBatchItems(ctx, reqCtx, client, q)
+		payload, _, err := a.requestBatchItems(ctx, reqCtx, client, q, budget)
 		if err != nil || !a.isServerAllowed(reqCtx, client.ID) {
 			break
 		}
@@ -667,8 +675,11 @@ func (a *App) projectMergeItem(raw map[string]any, server, id, user string) map[
 
 // Used by single-source endpoints: the acquisition is still demand driven and
 // shares the same version model, without inventing cross-server requests.
-func (a *App) rewriteMergeResponseItems(r *http.Request, items []map[string]any, server string, complete bool) []map[string]any {
+func (a *App) rewriteMergeResponseItems(r *http.Request, items []map[string]any, server string, complete bool, budgets ...*batchItemBudget) []map[string]any {
 	results := []upstreamItemsResult{{ServerID: server, Items: items, FullSources: complete, RequestScope: requestContextFrom(r.Context())}}
+	if len(budgets) > 0 {
+		results[0].BatchBudget = budgets[0]
+	}
 	results = a.hydrateMergeResults(r, results)
 	return a.mergeRoundRobinItems(results, a.clientFacingUserIDFor(r), requestContextFrom(r.Context()))
 }

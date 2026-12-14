@@ -147,6 +147,7 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 			continue
 		}
 		q := url.Values{}
+		budget := &batchItemBudget{}
 		q.Set("Fields", "BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,Overview,DateCreated,MediaSources,Path,SortName,Studios,Taglines,Genres,CommunityRating,OfficialRating,CumulativeRunTimeTicks,Chapters,ProviderIds")
 		for start := 0; start < len(g.originalIDs); start += maxBatchIDCount {
 			end := start + maxBatchIDCount
@@ -158,7 +159,7 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 			}
 			q.Set("Ids", joinComma(g.originalIDs[start:end]))
 			attempted++
-			payload, _, err := a.requestBatchItems(r.Context(), reqCtx, client, q)
+			payload, _, err := a.requestBatchItems(r.Context(), reqCtx, client, q, budget)
 			if err != nil || !a.isServerAllowed(reqCtx, serverID) {
 				break
 			}

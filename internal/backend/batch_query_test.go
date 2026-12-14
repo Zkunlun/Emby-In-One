@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -55,7 +56,8 @@ func TestBatchItemsFallbackOnlyAfterBadRequest(t *testing.T) {
 			defer upstream.Close()
 			withTempAppConfig(t, singleUpstreamConfig(upstream.URL), func(app *App, handler http.Handler) {
 				id := app.IDStore.GetOrCreateVirtualID("original", app.Upstream.Clients()[0].ID)
-				rr := doJSONRequest(t, handler, http.MethodGet, "/Items?Ids="+id, nil, loginToken(t, handler, "secret"))
+				token := loginToken(t, handler, "secret")
+				rr := doJSONRequest(t, handler, http.MethodGet, "/Items?Ids="+id, nil, token)
 				if got := calls.Load(); got != tc.want {
 					t.Errorf("upstream requests = %d, want %d", got, tc.want)
 				}
@@ -63,6 +65,26 @@ func TestBatchItemsFallbackOnlyAfterBadRequest(t *testing.T) {
 					items := asItems(decodeItemsResponse(t, rr.Body.Bytes()))
 					if len(items) != 1 || itemID(items[0]) != id {
 						t.Fatalf("missing projected item: %s", rr.Body.String())
+					}
+				} else if rr.Code != http.StatusBadGateway {
+					t.Fatalf("all actual requests failed: status = %d, want 502", rr.Code)
+				}
+				if tc.name == "rate limited" || tc.name == "details" {
+					budget := &batchItemBudget{}
+					if tc.name == "details" {
+						budget.requests = maxBatchItemRequests - 3
+					}
+					client := app.Upstream.GetClient(0)
+					requestContext := &RequestContext{ProxyToken: token, ProxyUser: app.Auth.ValidateToken(token)}
+					q := url.Values{"Ids": {"original"}}
+					_, _, err := app.requestBatchItems(context.Background(), requestContext, client, q, budget)
+					if tc.name == "details" && err != nil || tc.name == "rate limited" && !upstreamStatusIs(err, http.StatusTooManyRequests) {
+						t.Fatalf("unexpected first batch outcome: %v", err)
+					}
+					before := calls.Load()
+					_, _, err = app.requestBatchItems(context.Background(), requestContext, client, q, budget)
+					if err != errBatchItemBudgetExhausted || calls.Load() != before {
+						t.Fatal("second metadata stage sent requests after the budget closed")
 					}
 				}
 			})
@@ -81,13 +103,19 @@ func TestItemsBatchQueryTranslatesDedupedMovieIDsAcrossServers(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/Items":
 			primaryIDs.Store(r.URL.Query().Get("Ids"))
 			items := []map[string]any{}
-			if r.URL.Query().Get("Ids") == "movie-a" {
+			if ids := r.URL.Query().Get("Ids"); ids == "movie-a" || ids == "movie-a,movie-extra" {
 				items = append(items, map[string]any{
 					"Id":             "movie-a",
 					"Type":           "Movie",
 					"Name":           "Movie A",
 					"ProductionYear": 2024,
 				})
+			}
+			if r.URL.Query().Get("Ids") == "movie-a,movie-extra" {
+				if r.URL.Query().Get("StartIndex") != "0" || r.URL.Query().Get("Limit") == "1" || r.URL.Query().Has("startindex") {
+					t.Error("upstream received client pagination instead of the bounded candidate query")
+				}
+				items = append(items, map[string]any{"Id": "movie-extra", "Type": "Folder", "Name": "Extra"})
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"Items": items, "TotalRecordCount": len(items), "StartIndex": 0})
 		default:
@@ -148,6 +176,17 @@ func TestItemsBatchQueryTranslatesDedupedMovieIDsAcrossServers(t *testing.T) {
 		}
 		if got, _ := secondaryIDs.Load().(string); got != "movie-b" {
 			t.Fatalf("secondary Ids query = %q, want movie-b", got)
+		}
+		extra := app.IDStore.GetOrCreateVirtualID("movie-extra", app.Upstream.Clients()[0].ID)
+		rr = doJSONRequest(t, handler, http.MethodGet, "/Items?Ids="+virtualMovie+","+extra+"&startindex=1&limit=1", nil, token)
+		page := decodeItemsResponse(t, rr.Body.Bytes())
+		items = toAnySlice(asItems(page))
+		if rr.Code != http.StatusOK || itemTotal(t, rr.Body.Bytes()) != 2 || len(items) != 1 || page["StartIndex"] != float64(1) {
+			t.Fatalf("merged ID page = %d %s", rr.Code, rr.Body.String())
+		}
+		rr = doJSONRequest(t, handler, http.MethodGet, "/Items?Ids=missing", nil, token)
+		if rr.Code != http.StatusOK || itemTotal(t, rr.Body.Bytes()) != 0 {
+			t.Fatalf("successful empty ID query = %d %s", rr.Code, rr.Body.String())
 		}
 	})
 }

@@ -6,12 +6,25 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
 // A long ID list may use the two batch endpoints, but it must not turn into
 // thousands of detail requests if neither endpoint supports batching.
 const maxBatchDetailRequests = 64
+
+const maxBatchItemRequests = maxBatchDetailRequests + 2
+
+var errBatchItemBudgetExhausted = errors.New("upstream item lookup budget exhausted or closed")
+
+// One upstream can contribute both item metadata and parent-series proof to
+// a single response. Neither lookup gets a fresh allowance after the other.
+type batchItemBudget struct {
+	mu       sync.Mutex
+	requests int
+	stopped  bool
+}
 
 func upstreamStatusIs(err error, status int) bool {
 	var response *upstreamHTTPStatusError
@@ -37,12 +50,26 @@ func isItemIDsKey(key string) bool {
 
 // query carries IDs already translated into this client's namespace. Return
 // whether all results are detail DTOs so callers can skip duplicate hydration.
-func (a *App) requestBatchItems(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values) (any, bool, error) {
+func (a *App) requestBatchItems(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values, budget *batchItemBudget) (_ any, _ bool, retErr error) {
+	budget.mu.Lock()
+	defer budget.mu.Unlock()
+	defer func() {
+		if retErr != nil {
+			budget.stopped = true
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
 	if !a.isServerAllowed(reqCtx, client.ID) {
 		return nil, false, errMediaAccessDenied
+	}
+	fetch := func(ctx context.Context, path string, params url.Values) (any, error) {
+		if budget.stopped || budget.requests >= maxBatchItemRequests {
+			return nil, errBatchItemBudgetExhausted
+		}
+		budget.requests++
+		return client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, path, params, nil)
 	}
 	rootQuery := cloneValues(query)
 	removePathScopedItemsUserQuery(rootQuery)
@@ -50,7 +77,7 @@ func (a *App) requestBatchItems(ctx context.Context, reqCtx *RequestContext, cli
 	if userID != "" {
 		rootQuery.Set("UserId", userID)
 	}
-	payload, err := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Items", rootQuery, nil)
+	payload, err := fetch(ctx, "/Items", rootQuery)
 	if !upstreamStatusIs(err, http.StatusBadRequest) || userID == "" {
 		return payload, false, err
 	}
@@ -60,13 +87,16 @@ func (a *App) requestBatchItems(ctx context.Context, reqCtx *RequestContext, cli
 	userPath := "/Users/" + url.PathEscape(userID) + "/Items"
 	userQuery := cloneValues(query)
 	removePathScopedItemsUserQuery(userQuery)
-	payload, err = client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, userPath, userQuery, nil)
+	payload, err = fetch(ctx, userPath, userQuery)
 	if !upstreamStatusIs(err, http.StatusBadRequest) {
 		return payload, false, err
 	}
 	ids, detailQuery, ok := batchDetailQuery(userQuery)
 	if !ok {
 		return nil, false, err
+	}
+	if len(ids) > maxBatchItemRequests-budget.requests {
+		return nil, false, errBatchItemBudgetExhausted
 	}
 	timeout := time.Duration(a.ConfigStore.Snapshot().Timeouts.Global) * time.Millisecond
 	if timeout <= 0 {
@@ -82,7 +112,7 @@ func (a *App) requestBatchItems(ctx context.Context, reqCtx *RequestContext, cli
 		if !a.isServerAllowed(reqCtx, client.ID) {
 			return nil, false, errMediaAccessDenied
 		}
-		value, err := client.RequestJSON(detailCtx, reqCtx, a.Identity, http.MethodGet, userPath+"/"+url.PathEscape(id), detailQuery, nil)
+		value, err := fetch(detailCtx, userPath+"/"+url.PathEscape(id), detailQuery)
 		if upstreamStatusIs(err, http.StatusNotFound) || upstreamStatusIs(err, http.StatusBadRequest) {
 			continue
 		}
