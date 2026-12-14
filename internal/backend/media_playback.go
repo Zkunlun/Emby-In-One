@@ -417,16 +417,12 @@ collectPlayback:
 			}
 			if transcodingURL, ok := mediaSource["TranscodingUrl"].(string); ok && transcodingURL != "" {
 				parsed, err := url.Parse(transcodingURL)
-				if err != nil && regularUser {
+				if err != nil || parsed.Path == "" {
 					delete(mediaSource, "TranscodingUrl")
-				}
-				if err == nil {
-					if parsed.Scheme == "" {
-						parsed, _ = url.Parse(inst.Client.StreamBaseURL + transcodingURL)
-					}
-					proxyPath := parsed.Path
-					proxyPath = strings.Replace(proxyPath, "/Videos/"+inst.OriginalID+"/", "/Videos/"+r.PathValue("itemId")+"/", 1)
-					proxyPath = strings.Replace(proxyPath, "/Audio/"+inst.OriginalID+"/", "/Audio/"+r.PathValue("itemId")+"/", 1)
+				} else {
+					proxyURL := localPlaybackURL(parsed.Path)
+					proxyURL.Path = strings.Replace(proxyURL.Path, "/Videos/"+inst.OriginalID+"/", "/Videos/"+r.PathValue("itemId")+"/", 1)
+					proxyURL.Path = strings.Replace(proxyURL.Path, "/Audio/"+inst.OriginalID+"/", "/Audio/"+r.PathValue("itemId")+"/", 1)
 					queryValues := parsed.Query()
 					queryValues.Del("api_key")
 					queryValues.Del("ApiKey")
@@ -446,7 +442,8 @@ collectPlayback:
 					if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyToken != "" {
 						queryValues.Set("api_key", reqCtx.ProxyToken)
 					}
-					mediaSource["TranscodingUrl"] = proxyPath + "?" + queryValues.Encode()
+					proxyURL.RawQuery = queryValues.Encode()
+					mediaSource["TranscodingUrl"] = proxyURL.String()
 				}
 			}
 			// Rewrite HTTP paths by exact path segment. MediaSource IDs can contain the
@@ -462,7 +459,7 @@ collectPlayback:
 					if stream, ok := rawStream.(map[string]any); ok {
 						if deliveryURL, ok := stream["DeliveryUrl"].(string); ok && deliveryURL != "" {
 							deliveryURL = rewriteMediaPathIDs(deliveryURL, inst.OriginalID, r.PathValue("itemId"), originalMSID, virtualMSID)
-							if parsed, err := url.Parse(deliveryURL); err == nil {
+							if parsed, err := url.Parse(deliveryURL); err == nil && parsed.Path != "" {
 								queryValues := parsed.Query()
 								queryValues.Del("api_key")
 								queryValues.Del("ApiKey")
@@ -479,16 +476,10 @@ collectPlayback:
 								if reqCtx != nil && reqCtx.ProxyToken != "" {
 									queryValues.Set("api_key", reqCtx.ProxyToken)
 								}
-								parsed.RawQuery = queryValues.Encode()
-								// DeliveryUrl must resolve back through EIO. Some upstreams return an
-								// absolute CDN URL; keeping that authority while replacing its token with
-								// EIO's token makes clients bypass EIO and fail authentication upstream.
-								parsed.Scheme = ""
-								parsed.Host = ""
-								parsed.User = nil
-								parsed.Opaque = ""
-								deliveryURL = parsed.String()
-							} else if regularUser {
+								localURL := localPlaybackURL(parsed.Path)
+								localURL.RawQuery = queryValues.Encode()
+								deliveryURL = localURL.String()
+							} else {
 								delete(stream, "DeliveryUrl")
 								continue
 							}
@@ -549,6 +540,12 @@ collectPlayback:
 	}
 	a.filterAuthorizedMediaSources(reqCtx, base)
 	writeJSON(w, http.StatusOK, base)
+}
+
+// Reconstruct the URI from a path and query so playback and subtitle URLs
+// always return through EIO, including URLs supplied as absolute references.
+func localPlaybackURL(path string) url.URL {
+	return url.URL{Path: "/" + strings.TrimLeft(path, "/\\")}
 }
 
 func playbackRequiresTranscoding(query url.Values, body, source map[string]any) bool {

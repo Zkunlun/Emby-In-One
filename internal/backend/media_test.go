@@ -197,7 +197,7 @@ func TestPlaybackInfoAndMasterPlaylistProxy(t *testing.T) {
 				"MediaSources": []map[string]any{{
 					"Id":             "ms-1",
 					"Container":      "ts",
-					"TranscodingUrl": "/Videos/episode-1/master.m3u8?MediaSourceId=ms-1&api_key=upstream-token",
+					"TranscodingUrl": "Videos/episode-1/master.m3u8?MediaSourceId=ms-1&api_key=upstream-token",
 				}},
 				"PlaySessionId": "play-1",
 			})
@@ -234,7 +234,7 @@ func TestPlaybackInfoAndMasterPlaylistProxy(t *testing.T) {
 		}
 		ms := mediaSources[0].(map[string]any)
 		transcodingURL, _ := ms["TranscodingUrl"].(string)
-		if !strings.Contains(transcodingURL, virtualEpisode) || !strings.Contains(transcodingURL, "api_key="+token) {
+		if !strings.HasPrefix(transcodingURL, "/Videos/"+virtualEpisode+"/master.m3u8?") || !strings.Contains(transcodingURL, "api_key="+token) {
 			t.Fatalf("unexpected transcoding url: %q", transcodingURL)
 		}
 		mediaSourceID, _ := ms["Id"].(string)
