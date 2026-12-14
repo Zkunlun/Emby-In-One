@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -131,6 +132,22 @@ func pinnedDialer(policy ssrfPolicy) func(ctx context.Context, network, addr str
 // upstreamTransportDialer guards upstream connections against link-local targets.
 func upstreamTransportDialer() func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return validatingDialer(upstreamSSRFPolicy)
+}
+
+// The dialer validates the socket peer. With a proxy, the request target
+// also needs validation before the transport hands it to that proxy.
+func validateUpstreamProxyTarget(selectProxy func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
+	return func(req *http.Request) (*url.URL, error) {
+		proxy, err := selectProxy(req)
+		if err != nil || proxy == nil {
+			return proxy, err
+		}
+		target := net.JoinHostPort(req.URL.Hostname(), req.URL.Port())
+		if _, err := upstreamSSRFPolicy.resolveTarget(req.Context(), target); err != nil {
+			return nil, err
+		}
+		return proxy, nil
+	}
 }
 
 // ssrfSafeDialer returns a DialContext function that checks resolved IP addresses

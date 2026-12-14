@@ -44,7 +44,7 @@ func TestBuildProxyTransport(t *testing.T) {
 		t.Fatal("expected *http.Transport")
 	}
 	// Verify proxy function is set by checking it returns the expected proxy URL
-	proxyURL, err := ht.Proxy(&http.Request{URL: &url.URL{Scheme: "http", Host: "target.com"}})
+	proxyURL, err := ht.Proxy(&http.Request{URL: &url.URL{Scheme: "http", Host: "127.0.0.1"}})
 	if err != nil {
 		t.Fatalf("proxy function error: %v", err)
 	}
@@ -61,7 +61,7 @@ func TestBuildProxyTransport(t *testing.T) {
 	if !isHTTP {
 		t.Fatal("expected *http.Transport")
 	}
-	proxyURL, err = ht.Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: "target.com"}})
+	proxyURL, err = ht.Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: "127.0.0.1"}})
 	if err != nil {
 		t.Fatalf("proxy function error: %v", err)
 	}

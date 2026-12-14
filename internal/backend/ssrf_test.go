@@ -86,6 +86,18 @@ func TestUpstreamDialerRefusesLinkLocalBeforeConnecting(t *testing.T) {
 	_ = conn.Close()
 }
 
+func TestConfiguredUpstreamProxyRejectsLinkLocalTarget(t *testing.T) {
+	transport, ok := buildProxyTransport("http://127.0.0.1:8080", nil, "test")
+	if !ok {
+		t.Fatal("failed to construct the test proxy transport")
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://[fe80::1]/System/Info", nil)
+	proxy, err := transport.(*http.Transport).Proxy(req)
+	if proxy != nil || err == nil || !strings.Contains(err.Error(), "link-local") {
+		t.Fatalf("expected a link-local policy error before selecting a proxy, got %v", err)
+	}
+}
+
 func TestAdminUpstreamCreateRejectsLinkLocalTarget(t *testing.T) {
 	withTempApp(t, func(app *App, handler http.Handler) {
 		token := loginToken(t, handler, "secret")
