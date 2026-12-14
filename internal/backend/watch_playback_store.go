@@ -43,6 +43,8 @@ func (ws *WatchStore) recordPlaybackProgress(metadata *WatchProgress, event play
 		runtime = event.Runtime.Ticks
 	}
 	candidate := event.completionCandidate() && autoPlayedItemType(metadata.ItemType)
+	restoreResume := !event.Failed && !event.Live && (event.Kind == playbackWatchStarted ||
+		(event.Kind == playbackWatchProgress && hasPosition && position > 0))
 	insertPlayed := candidate
 	insertPosition := position
 	if insertPlayed {
@@ -77,6 +79,7 @@ func (ws *WatchStore) recordPlaybackProgress(metadata *WatchProgress, event play
 			END,
 			last_played = excluded.last_played,
 			updated_at = excluded.updated_at,
+			hidden_from_resume = CASE WHEN ? = 1 THEN 0 ELSE user_watch_progress.hidden_from_resume END,
 			server_id = excluded.server_id,
 			original_item_id = excluded.original_item_id,
 			item_type = CASE WHEN excluded.item_type != '' THEN excluded.item_type ELSE user_watch_progress.item_type END,
@@ -93,6 +96,6 @@ func (ws *WatchStore) recordPlaybackProgress(metadata *WatchProgress, event play
 		metadata.ItemType, metadata.SeriesVirtualID, metadata.SeriesOriginalID, metadata.SeriesName,
 		metadata.ParentIndexNumber, metadata.IndexNumber, metadata.Name, metadata.ProductionYear, metadata.ProviderTmdb,
 		insertPosition, runtime, boolToInt(insertPlayed), lastPlayed, now,
-		boolToInt(candidate), boolToInt(hasPosition), position, boolToInt(candidate),
+		boolToInt(candidate), boolToInt(hasPosition), position, boolToInt(candidate), boolToInt(restoreResume),
 	)
 }

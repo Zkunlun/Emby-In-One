@@ -9,7 +9,7 @@ const mergedVisibleWatchTable = `(
  SELECT proxy_user_id, canonical_item_id AS virtual_item_id, server_id, original_item_id, item_type,
   canonical_series_id AS series_virtual_id, series_original_id, series_name,
   parent_index_number, index_number, name, production_year, provider_tmdb,
-  position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at
+  position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume
  FROM (
   SELECT w.*, COALESCE(alias.virtual_id,w.virtual_item_id) AS canonical_item_id,
    COALESCE(series_alias.virtual_id,w.series_virtual_id) AS canonical_series_id,

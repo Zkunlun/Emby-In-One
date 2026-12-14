@@ -29,6 +29,7 @@ type WatchProgress struct {
 	IsFavorite        bool
 	LastPlayed        int64 // Unix milliseconds; true playback time only
 	UpdatedAt         int64 // Unix milliseconds; any local user-state mutation
+	HiddenFromResume  bool
 }
 
 // WatchStore manages per-user watch history in SQLite.
@@ -77,6 +78,7 @@ func NewWatchStore(db *sqliteDB, logger *Logger) (*WatchStore, error) {
 			is_favorite INTEGER NOT NULL DEFAULT 0,
 			last_played INTEGER NOT NULL DEFAULT 0,
 			updated_at INTEGER NOT NULL DEFAULT 0,
+			hidden_from_resume INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (proxy_user_id, virtual_item_id)
 		);
 		CREATE INDEX IF NOT EXISTS idx_watch_user ON user_watch_progress(proxy_user_id);
@@ -84,6 +86,15 @@ func NewWatchStore(db *sqliteDB, logger *Logger) (*WatchStore, error) {
 		CREATE TABLE IF NOT EXISTS media_merge_aliases (alias_id TEXT PRIMARY KEY, virtual_id TEXT NOT NULL);
 	`); err != nil {
 		return nil, fmt.Errorf("watch store schema: %w", err)
+	}
+	hasHiddenFromResume, err := tableHasColumn(db, "user_watch_progress", "hidden_from_resume")
+	if err != nil {
+		return nil, fmt.Errorf("watch store resume schema probe: %w", err)
+	}
+	if !hasHiddenFromResume {
+		if err := db.writeParams(`ALTER TABLE user_watch_progress ADD COLUMN hidden_from_resume INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return nil, fmt.Errorf("watch store resume schema: %w", err)
+		}
 	}
 
 	// Opening the store must not infer Played from historical positions. Only
@@ -111,8 +122,8 @@ func (ws *WatchStore) RecordProgress(p *WatchProgress) error {
 			proxy_user_id, virtual_item_id, server_id, original_item_id,
 			item_type, series_virtual_id, series_original_id, series_name,
 			parent_index_number, index_number, name, production_year, provider_tmdb,
-			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(proxy_user_id, virtual_item_id) DO UPDATE SET
 			position_ticks = excluded.position_ticks,
 			runtime_ticks = CASE WHEN excluded.runtime_ticks > 0 THEN excluded.runtime_ticks ELSE runtime_ticks END,
@@ -120,6 +131,7 @@ func (ws *WatchStore) RecordProgress(p *WatchProgress) error {
 			is_favorite = CASE WHEN excluded.is_favorite = 1 THEN 1 ELSE is_favorite END,
 			last_played = excluded.last_played,
 			updated_at = excluded.updated_at,
+			hidden_from_resume = excluded.hidden_from_resume,
 			server_id = CASE WHEN excluded.server_id != '' THEN excluded.server_id ELSE server_id END,
 			original_item_id = CASE WHEN excluded.original_item_id != '' THEN excluded.original_item_id ELSE original_item_id END,
 			item_type = CASE WHEN excluded.item_type != '' THEN excluded.item_type ELSE item_type END,
@@ -135,7 +147,7 @@ func (ws *WatchStore) RecordProgress(p *WatchProgress) error {
 		p.ProxyUserID, p.VirtualItemID, p.ServerID, p.OriginalItemID,
 		p.ItemType, p.SeriesVirtualID, p.SeriesOriginalID, p.SeriesName,
 		p.ParentIndexNumber, p.IndexNumber, p.Name, p.ProductionYear, p.ProviderTmdb,
-		p.PositionTicks, p.RuntimeTicks, boolToInt(p.Played), boolToInt(p.IsFavorite), lastPlayed, updatedAt,
+		p.PositionTicks, p.RuntimeTicks, boolToInt(p.Played), boolToInt(p.IsFavorite), lastPlayed, updatedAt, boolToInt(p.HiddenFromResume),
 	)
 }
 
@@ -191,10 +203,11 @@ func (ws *WatchStore) UpdatePositionAt(proxyUserID, virtualItemID string, positi
 		UPDATE user_watch_progress SET
 			position_ticks = ?,
 			runtime_ticks = CASE WHEN ? > 0 THEN ? ELSE runtime_ticks END,
+			hidden_from_resume = CASE WHEN ? > 0 AND ? != position_ticks THEN 0 ELSE hidden_from_resume END,
 			last_played = ?,
 			updated_at = ?
 		WHERE proxy_user_id = ? AND virtual_item_id = ?
-	`, positionTicks, runtimeTicks, runtimeTicks, playedAt, now, proxyUserID, virtualItemID)
+	`, positionTicks, runtimeTicks, runtimeTicks, positionTicks, positionTicks, playedAt, now, proxyUserID, virtualItemID)
 }
 
 // MarkPlayed sets the played status for a user+item. Marking played records a
@@ -236,6 +249,20 @@ func (ws *WatchStore) SetFavorite(proxyUserID, virtualItemID string, favorite bo
 	`, proxyUserID, virtualItemID, boolToInt(favorite), now)
 }
 
+// SetHiddenFromResume preserves the actual item/episode position and last-played
+// timestamp. Updating aliases also preserves the deterministic merged row winner.
+func (ws *WatchStore) SetHiddenFromResume(userID, itemID string, hide bool) error {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	return ws.db.writeParams(`
+		WITH targets(id) AS (
+			SELECT ? UNION ALL SELECT alias_id FROM media_merge_aliases WHERE virtual_id = ?
+		)
+		UPDATE user_watch_progress SET hidden_from_resume = ?
+		WHERE proxy_user_id = ? AND (virtual_item_id IN targets OR series_virtual_id IN targets)
+	`, itemID, itemID, boolToInt(hide), userID)
+}
+
 // GetResumeItems returns items with a saved position, including previously played
 // titles being rewatched. Played is historical and independent of resume state.
 func (ws *WatchStore) GetResumeItems(proxyUserID string, limit int) ([]WatchProgress, error) {
@@ -248,7 +275,7 @@ func (ws *WatchStore) GetResumeItems(proxyUserID string, limit int) ([]WatchProg
 		SELECT virtual_item_id, server_id, original_item_id, item_type,
 			series_virtual_id, series_original_id, series_name,
 			parent_index_number, index_number, name, production_year, provider_tmdb,
-			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at
+			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume
 		FROM (
 			SELECT *, ROW_NUMBER() OVER (
 				PARTITION BY CASE
@@ -261,7 +288,7 @@ func (ws *WatchStore) GetResumeItems(proxyUserID string, limit int) ([]WatchProg
 			FROM user_watch_progress
 			WHERE proxy_user_id = ? AND position_ticks > 0
 		)
-		WHERE rn = 1
+		WHERE rn = 1 AND hidden_from_resume = 0
 		ORDER BY last_played DESC
 		LIMIT ?
 	`)
@@ -283,7 +310,7 @@ func (ws *WatchStore) GetFavoriteItems(proxyUserID string) ([]WatchProgress, err
 		SELECT virtual_item_id, server_id, original_item_id, item_type,
 			series_virtual_id, series_original_id, series_name,
 			parent_index_number, index_number, name, production_year, provider_tmdb,
-			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at
+			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume
 		FROM user_watch_progress
 		WHERE proxy_user_id = ? AND is_favorite = 1
 		ORDER BY updated_at DESC
@@ -306,7 +333,7 @@ func (ws *WatchStore) GetPlayedItems(proxyUserID string) ([]WatchProgress, error
 		SELECT virtual_item_id, server_id, original_item_id, item_type,
 			series_virtual_id, series_original_id, series_name,
 			parent_index_number, index_number, name, production_year, provider_tmdb,
-			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at
+			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume
 		FROM user_watch_progress
 		WHERE proxy_user_id = ? AND played = 1
 		ORDER BY last_played DESC
@@ -331,9 +358,9 @@ func (ws *WatchStore) GetResumableItems(proxyUserID string) ([]WatchProgress, er
 		SELECT virtual_item_id, server_id, original_item_id, item_type,
 			series_virtual_id, series_original_id, series_name,
 			parent_index_number, index_number, name, production_year, provider_tmdb,
-			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at
+			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume
 		FROM user_watch_progress
-		WHERE proxy_user_id = ? AND position_ticks > 0
+		WHERE proxy_user_id = ? AND position_ticks > 0 AND hidden_from_resume = 0
 		ORDER BY last_played DESC
 	`)
 	if err != nil {
@@ -354,7 +381,7 @@ func (ws *WatchStore) GetProgress(proxyUserID, virtualItemID string) *WatchProgr
 		SELECT virtual_item_id, server_id, original_item_id, item_type,
 			series_virtual_id, series_original_id, series_name,
 			parent_index_number, index_number, name, production_year, provider_tmdb,
-			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at
+			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume
 		FROM user_watch_progress
 		WHERE proxy_user_id = ? AND virtual_item_id = ?
 	`)
@@ -394,7 +421,7 @@ func (ws *WatchStore) GetProgressBatch(proxyUserID string, virtualItemIDs []stri
 		query := `SELECT virtual_item_id, server_id, original_item_id, item_type,
 			series_virtual_id, series_original_id, series_name,
 			parent_index_number, index_number, name, production_year, provider_tmdb,
-			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at
+			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume
 			FROM user_watch_progress WHERE proxy_user_id = ? AND virtual_item_id IN (` + placeholders + `)`
 		stmt, err := ws.db.prepare(query)
 		if err != nil {
@@ -426,7 +453,7 @@ func (ws *WatchStore) GetNextUpSeries(proxyUserID string) ([]WatchProgress, erro
 		SELECT virtual_item_id, server_id, original_item_id, item_type,
 			series_virtual_id, series_original_id, series_name,
 			parent_index_number, index_number, name, production_year, provider_tmdb,
-			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at
+			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume
 		FROM user_watch_progress
 		WHERE proxy_user_id = ? AND item_type = 'Episode' AND series_name != ''
 			AND (played = 1 OR position_ticks > 0)
@@ -472,7 +499,7 @@ func (ws *WatchStore) GetNextUpForSeries(proxyUserID, seriesVirtualID string) *W
 		SELECT virtual_item_id, server_id, original_item_id, item_type,
 			series_virtual_id, series_original_id, series_name,
 			parent_index_number, index_number, name, production_year, provider_tmdb,
-			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at
+			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume
 		FROM user_watch_progress
 		WHERE proxy_user_id = ? AND series_virtual_id = ? AND item_type = 'Episode'
 			AND (played = 1 OR position_ticks > 0)
@@ -569,6 +596,7 @@ func (ws *WatchStore) scanRows(proxyUserID string, stmt *sqliteStmt) ([]WatchPro
 			IsFavorite:        stmt.columnInt(15) != 0,
 			LastPlayed:        stmt.columnInt64(16),
 			UpdatedAt:         stmt.columnInt64(17),
+			HiddenFromResume:  stmt.columnInt(18) != 0,
 		})
 	}
 	return results, nil

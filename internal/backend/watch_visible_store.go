@@ -13,7 +13,7 @@ import (
 const visibleWatchColumns = `virtual_item_id, server_id, original_item_id, item_type,
 	series_virtual_id, series_original_id, series_name,
 	parent_index_number, index_number, name, production_year, provider_tmdb,
-	position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at`
+	position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume`
 
 // A delimited hexadecimal set is one bound TEXT value, so large source sets do
 // not exhaust SQLite's variable limit alongside a batch of item IDs. Delimiters
@@ -113,7 +113,7 @@ func (ws *WatchStore) GetVisiblePlayedItems(scope mediaAccessScope) ([]WatchProg
 }
 
 func (ws *WatchStore) GetVisibleResumableItems(scope mediaAccessScope) ([]WatchProgress, error) {
-	return ws.visibleWatchRows(scope, "w.position_ticks > 0", " ORDER BY w.last_played DESC, w.virtual_item_id")
+	return ws.visibleWatchRows(scope, "w.position_ticks > 0 AND w.hidden_from_resume = 0", " ORDER BY w.last_played DESC, w.virtual_item_id")
 }
 
 // Filter before ROW_NUMBER and LIMIT: an unauthorized episode must not displace
@@ -148,7 +148,7 @@ func (ws *WatchStore) visibleResumeRows(scope mediaAccessScope, parentID string,
 		) AS rn
 		FROM ` + mergedVisibleWatchTable + ` WHERE ` + where + `
 			AND w.position_ticks > 0
-	) WHERE rn = 1 ORDER BY last_played DESC, virtual_item_id`
+	) WHERE rn = 1 AND hidden_from_resume = 0 ORDER BY last_played DESC, virtual_item_id`
 	if limit > 0 {
 		query += " LIMIT ?"
 		args = append(args, limit)

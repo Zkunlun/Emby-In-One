@@ -1,0 +1,77 @@
+package backend
+
+import (
+	"net/http"
+	"testing"
+)
+
+func TestNativeHideFromResumePreservesProgress(t *testing.T) {
+	stub := newFilterStub(t, paginationStubLibrary(1))
+	withTempAppConfig(t, singleUpstreamConfig(stub.server.URL), func(app *App, handler http.Handler) {
+		token := createRegularUser(t, handler)
+		userID := app.Auth.ValidateToken(token).UserID
+		serverID := app.Upstream.Clients()[0].ID
+		item := app.IDStore.GetOrCreateVirtualID("movie-001", serverID)
+		markInProgressLocally(t, app, token, item, 12345)
+		root := "/Users/" + userID + "/Items/"
+		path := root + item + "/HideFromResume"
+		resume := func(want int) {
+			t.Helper()
+			rr := doJSONRequest(t, handler, http.MethodGet, root+"Resume", nil, token)
+			if rr.Code != 200 || itemTotal(t, rr.Body.Bytes()) != want {
+				t.Fatalf("resume status = %d, expected %d items, body=%s", rr.Code, want, rr.Body.String())
+			}
+		}
+		resume(1)
+		if rr := doJSONRequest(t, handler, http.MethodPost, path, nil, token); rr.Code != http.StatusOK && rr.Code != http.StatusNoContent {
+			t.Fatalf("hide resume status = %d", rr.Code)
+		}
+		resume(0)
+		row := app.WatchStore.GetProgress(userID, item)
+		if row == nil || row.PositionTicks != 12345 || row.Played {
+			t.Fatalf("hide changed playback state: %+v", row)
+		}
+		if err := app.WatchStore.RecordPlaybackProgress(row, playbackWatchEvent{
+			Kind: playbackWatchStopped, Source: playbackWatchSource{ServerID: serverID, OriginalItemID: "movie-001"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resume(0)
+		if err := app.WatchStore.RecordPlaybackProgress(row, playbackWatchEvent{
+			Kind: playbackWatchStarted, Source: playbackWatchSource{ServerID: serverID, OriginalItemID: "movie-001"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resume(1)
+	})
+}
+
+func TestNativeResumeVisibilityMigratesPriorWatchRows(t *testing.T) {
+	withTempApp(t, func(app *App, _ http.Handler) {
+		db := app.IDStore.DB()
+		if err := db.writeParams(`ALTER TABLE user_watch_progress DROP COLUMN hidden_from_resume`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.writeParams(`INSERT INTO user_watch_progress (proxy_user_id,virtual_item_id,server_id,position_ticks,last_played)
+			VALUES ('viewer','movie','source',2468,42)`); err != nil {
+			t.Fatal(err)
+		}
+		store, err := NewWatchStore(db, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row := store.GetProgress("viewer", "movie"); row == nil || row.HiddenFromResume || row.PositionTicks != 2468 || row.LastPlayed != 42 {
+			t.Fatalf("migration altered the prior row: %+v", row)
+		}
+		if err := store.SetHiddenFromResume("viewer", "movie", true); err != nil {
+			t.Fatal(err)
+		}
+		store, err = NewWatchStore(db, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row := store.GetProgress("viewer", "movie"); row == nil || !row.HiddenFromResume || row.PositionTicks != 2468 {
+			t.Fatalf("second open altered the migrated row: %+v", row)
+		}
+	})
+}

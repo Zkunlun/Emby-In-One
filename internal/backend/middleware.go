@@ -187,6 +187,8 @@ func canonicalNativeClientPath(path string) string {
 		return "/Items/Prefixes"
 	case len(parts) == 5 && strings.EqualFold(parts[1], "Users") && strings.EqualFold(parts[3], "Items") && strings.EqualFold(parts[4], "Prefixes"):
 		return "/Users/" + parts[2] + "/Items/Prefixes"
+	case len(parts) == 6 && strings.EqualFold(parts[1], "Users") && strings.EqualFold(parts[3], "Items") && strings.EqualFold(parts[5], "HideFromResume"):
+		return "/Users/" + parts[2] + "/Items/" + parts[4] + "/HideFromResume"
 	}
 	var target int
 	switch {
