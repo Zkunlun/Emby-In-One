@@ -395,7 +395,7 @@ func TestPlaybackInfoSubtitleDeliveryURLDoesNotCorruptNestedMediaSourceID(t *tes
 						"Codec":          "srt",
 						"IsExternal":     true,
 						"DeliveryMethod": "External",
-						"DeliveryUrl":    "https://cdn.example.test/Videos/" + originalItemID + "/" + originalMSID + "/Subtitles/2/0/Stream.srt?api_key=upstream-token&tag=1",
+						"DeliveryUrl":    "https://cdn.example.test/Videos/" + originalItemID + "/" + originalMSID + "/Subtitles/2/0/Stream.srt?api_key=upstream-token&tag=1&mediaSourceId=" + url.QueryEscape(originalMSID),
 					}},
 				}},
 			})
@@ -457,6 +457,9 @@ func TestPlaybackInfoSubtitleDeliveryURLDoesNotCorruptNestedMediaSourceID(t *tes
 		wantDeliveryPath := "/Videos/" + virtualItemID + "/" + virtualMSID + "/Subtitles/2/0/Stream.srt"
 		if parsed.Path != wantDeliveryPath {
 			t.Fatalf("subtitle delivery path = %q, want %q", parsed.Path, wantDeliveryPath)
+		}
+		if parsed.Query().Get("MediaSourceId") != virtualMSID || parsed.Query().Has("mediaSourceId") {
+			t.Fatal("subtitle media source query and virtual path must refer to the same version")
 		}
 		if parsed.Query().Get("api_key") != token {
 			t.Fatalf("subtitle delivery api_key = %q, want proxy token", parsed.Query().Get("api_key"))

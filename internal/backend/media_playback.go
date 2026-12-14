@@ -461,6 +461,19 @@ collectPlayback:
 							deliveryURL = rewriteMediaPathIDs(deliveryURL, inst.OriginalID, r.PathValue("itemId"), originalMSID, virtualMSID)
 							if parsed, err := url.Parse(deliveryURL); err == nil && parsed.Path != "" {
 								queryValues := parsed.Query()
+								hadSource := false
+								for key := range queryValues {
+									switch {
+									case strings.EqualFold(key, "MediaSourceId"):
+										hadSource = true
+										queryValues.Del(key)
+									case strings.EqualFold(key, "PlaySessionId"):
+										queryValues.Del(key)
+									}
+								}
+								if hadSource && virtualMSID != "" {
+									queryValues.Set("MediaSourceId", virtualMSID)
+								}
 								queryValues.Del("api_key")
 								queryValues.Del("ApiKey")
 								if regularUser {
