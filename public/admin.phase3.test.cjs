@@ -67,6 +67,27 @@ test('dashboard playback polling pauses in a hidden tab and cancels on navigatio
   assert.equal(timers.size, 0);
 });
 
+test('resident UA import persists the six profile fields without capture metadata', async () => {
+  const { ui } = fixture();
+  ui.clientInfo = { userAgent:'Fixture/1', client:'Fixture', clientVersion:'1', deviceName:'Room', deviceId:'id', capturedAt:'today' };
+  ui.importUAProfile();
+  assert.equal(ui.showUAProfileModal, true);
+  let written;
+  ui.api = async (path, request) => { written = [path, request.method, JSON.parse(request.body)]; };
+  ui.refreshUAProfiles = async () => {};
+  await ui.saveUAProfile();
+  assert.deepEqual(written, ['/admin/api/ua-library', 'POST', {name:'Room', userAgent:'Fixture/1', client:'Fixture', clientVersion:'1', deviceName:'Room', deviceId:'id'}]);
+});
+
+test('a resident upstream must have a selected profile before saving', async () => {
+  const { ui, alerts } = fixture();
+  ui.openAddServer();
+  ui.serverForm.spoofClient = 'resident';
+  ui.api = async () => assert.fail('an incomplete resident upstream was submitted');
+  await ui.saveServer();
+  assert.match(alerts[0], /常驻 UA/);
+});
+
 test('one in-flight server save issues only one HTTP write', async () => {
   const { ui } = fixture();
   const d = deferred();

@@ -80,6 +80,7 @@ type UpstreamConfig struct {
 	APIKey              string
 	PlaybackMode        string
 	SpoofClient         string
+	ResidentProfileID   string
 	FollowRedirects     bool
 	AggregationDisabled bool
 	ProxyID             string
@@ -221,6 +222,9 @@ func normalizeUpstream(upstream *UpstreamConfig, index int, cfg *Config) {
 	}
 	if upstream.SpoofClient == "" {
 		upstream.SpoofClient = "none"
+	}
+	if upstream.SpoofClient != "resident" {
+		upstream.ResidentProfileID = ""
 	}
 	// Migrate legacy "official" spoofClient to "custom" with the original official profile values.
 	if upstream.SpoofClient == "official" {
@@ -569,6 +573,8 @@ func assignListField(cfg *Config, listName string, index int, key, value string)
 			upstream.PlaybackMode = parseStringValue(value)
 		case "spoofClient":
 			upstream.SpoofClient = parseStringValue(value)
+		case "residentProfileId":
+			upstream.ResidentProfileID = parseStringValue(value)
 		case "followRedirects":
 			upstream.FollowRedirects = parseBoolValue(value)
 		case "aggregationDisabled":
@@ -681,6 +687,9 @@ func renderConfigYAML(cfg *Config) string {
 			}
 			if upstream.SpoofClient != "" && upstream.SpoofClient != "none" {
 				fmt.Fprintf(&b, "    spoofClient: %s\n", yamlStr(upstream.SpoofClient))
+			}
+			if upstream.SpoofClient == "resident" && upstream.ResidentProfileID != "" {
+				fmt.Fprintf(&b, "    residentProfileId: %s\n", yamlStr(upstream.ResidentProfileID))
 			}
 			if len(upstream.StreamingURLs) > 1 {
 				fmt.Fprintf(&b, "    streamingUrls: [%s]\n", joinQuoted(upstream.StreamingURLs))

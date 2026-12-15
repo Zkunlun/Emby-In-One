@@ -134,7 +134,7 @@ func (c *UpstreamClient) inheritAuthRetry(old *UpstreamClient) {
 	if c.configuredCountsLoginBinding() != old.configuredCountsLoginBinding() ||
 		c.Config.SpoofClient != old.Config.SpoofClient ||
 		c.Config.ProxyID != old.Config.ProxyID ||
-		customLoginHeaders(c.Config) != customLoginHeaders(old.Config) {
+		c.customLoginHeaders() != old.customLoginHeaders() {
 		return
 	}
 	old.recoveryMu.Lock()
@@ -145,6 +145,15 @@ func (c *UpstreamClient) inheritAuthRetry(old *UpstreamClient) {
 	old.recoveryMu.Unlock()
 }
 
-func customLoginHeaders(cfg UpstreamConfig) [5]string {
-	return [5]string{cfg.CustomUserAgent, cfg.CustomClient, cfg.CustomClientVersion, cfg.CustomDeviceName, cfg.CustomDeviceId}
+type loginIdentityBinding struct {
+	residentProfileID string
+	headers           [5]string
+}
+
+func (c *UpstreamClient) customLoginHeaders() loginIdentityBinding {
+	cfg := c.Config
+	if cfg.SpoofClient == "resident" {
+		return loginIdentityBinding{residentProfileID: cfg.ResidentProfileID, headers: c.residentLogin}
+	}
+	return loginIdentityBinding{headers: [5]string{cfg.CustomUserAgent, cfg.CustomClient, cfg.CustomClientVersion, cfg.CustomDeviceName, cfg.CustomDeviceId}}
 }

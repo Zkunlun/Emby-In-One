@@ -177,6 +177,48 @@
       </table>
     </div>
 
+    <section v-if="currentPage === 'ua-library'" class="card p-4 md:p-6 space-y-4">
+      <div class="flex flex-wrap items-center gap-3">
+        <button @click="openUAProfile()" :disabled="mutationPending" class="btn-primary px-4 py-2 rounded-lg">添加 UA 配置</button>
+        <button v-if="clientInfo" @click="importUAProfile" :disabled="mutationPending" class="px-4 py-2 border rounded-lg hover:bg-slate-50">从已捕获客户端导入</button>
+      </div>
+      <p v-if="!uaProfiles.length" class="text-sm text-slate-500">暂无常驻 UA 配置</p>
+      <div v-else class="overflow-x-auto">
+        <table class="w-full min-w-[600px] text-left text-sm">
+          <thead class="text-slate-500"><tr><th class="px-3 py-2">名称</th><th class="px-3 py-2">User-Agent</th><th class="px-3 py-2">使用中的上游</th><th class="px-3 py-2">操作</th></tr></thead>
+          <tbody class="divide-y divide-slate-100">
+            <tr v-for="profile in uaProfiles" :key="profile.id">
+              <td class="px-3 py-2 font-medium">{{ profile.name }}</td>
+              <td class="px-3 py-2 max-w-xs truncate" :title="profile.userAgent">{{ profile.userAgent }}</td>
+              <td class="px-3 py-2">{{ profile.usedBy?.map(source => source.serverName).join('、') || '—' }}</td>
+              <td class="px-3 py-2 whitespace-nowrap">
+                <button @click="openUAProfile(profile)" :disabled="mutationPending" class="px-2 py-1 text-blue-600">编辑</button>
+                <button @click="deleteUAProfile(profile)" :disabled="mutationPending || !!profile.usedBy?.length" class="px-2 py-1 text-red-600 disabled:opacity-50">删除</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <div v-if="showUAProfileModal" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" @click.self="showUAProfileModal = false">
+      <section class="card p-6 w-full max-w-xl space-y-4" role="dialog" aria-modal="true" aria-labelledby="ua-profile-heading">
+        <h2 id="ua-profile-heading" class="text-lg font-bold">{{ editUAProfileId ? '编辑常驻 UA 配置' : '添加常驻 UA 配置' }}</h2>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+          <label>名称<input v-model="uaProfileForm.name" maxlength="100" class="w-full px-3 py-2 border rounded-lg"></label>
+          <label class="sm:col-span-2">User-Agent<input v-model="uaProfileForm.userAgent" maxlength="512" class="w-full px-3 py-2 border rounded-lg"></label>
+          <label>客户端<input v-model="uaProfileForm.client" maxlength="128" class="w-full px-3 py-2 border rounded-lg"></label>
+          <label>客户端版本<input v-model="uaProfileForm.clientVersion" maxlength="64" class="w-full px-3 py-2 border rounded-lg"></label>
+          <label>设备名称<input v-model="uaProfileForm.deviceName" maxlength="128" class="w-full px-3 py-2 border rounded-lg"></label>
+          <label>设备 ID<input v-model="uaProfileForm.deviceId" maxlength="128" class="w-full px-3 py-2 border rounded-lg"></label>
+        </div>
+        <div class="flex justify-end gap-3">
+          <button @click="showUAProfileModal = false" class="px-4 py-2 border rounded-lg">取消</button>
+          <button @click="saveUAProfile" :disabled="mutationPending" class="btn-primary px-4 py-2 rounded-lg">保存</button>
+        </div>
+      </section>
+    </div>
+
     <!-- Proxies -->
     <div v-if="currentPage === 'proxies'" class="space-y-6">
       <div v-if="proxyList.length === 0" class="card p-12 text-center text-slate-400 italic">暂未添加网络代理</div>
@@ -283,7 +325,8 @@
           <div class="sm:col-span-2"><label class="text-sm font-medium">推流地址（每行一个，可留空）</label><textarea v-model="serverForm.streamingUrlsText" rows="2" placeholder="https://stream.example.com&#10;https://backup.example.com（备用线路）" class="w-full px-4 py-2 border rounded-lg outline-none font-mono text-sm"></textarea><p class="mt-1 text-xs text-slate-400">第 1 个为主线路，其余为备用线路；留空 = 与地址相同。所有线路必须指向同一台 Emby 服务器。代理模式会在主线路连接失败时自动切换备用线路；直连模式按线路健康状态选择。</p></div>
           <div><label class="text-sm font-medium">认证方式</label><select v-model="serverForm.authType" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="password">用户名/密码</option><option value="apiKey">API Key</option></select></div>
           <div><label class="text-sm font-medium">播放模式</label><select v-model="serverForm.playbackMode" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="proxy">代理模式</option><option value="redirect">直连模式</option></select><p v-if="serverForm.playbackMode === 'redirect'" class="mt-1 text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded p-2">⚠ <b>直连播放模式的安全风险：</b>直连播放模式会把上游账号凭据写入 302 跳转链接，<b>任何能播放的用户都可从中提取凭据</b>并绕过本代理直连上游（相当于上游管理员权限）。请为该上游使用<b>专用的受限账号</b>（仅授予必要的媒体库播放权限、不授予管理权限，不要复用上游管理员账号），或改用代理模式。</p></div>
-          <div><label class="text-sm font-medium">UA 伪装</label><select v-model="serverForm.spoofClient" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="none">无</option><option value="passthrough">透传客户端</option><option value="infuse">Infuse</option><option value="hills">Hills</option><option value="capyplayer">CapyPlayer</option><option value="custom">自定义</option></select></div>
+          <div><label class="text-sm font-medium">UA 伪装</label><select v-model="serverForm.spoofClient" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="none">无</option><option value="passthrough">透传客户端</option><option value="infuse">Infuse</option><option value="hills">Hills</option><option value="capyplayer">CapyPlayer</option><option value="custom">自定义</option><option value="resident">常驻 UA 库</option></select></div>
+          <label v-if="serverForm.spoofClient === 'resident'" class="text-sm font-medium">常驻 UA 配置<select v-model="serverForm.residentProfileId" class="w-full px-4 py-2 border rounded-lg outline-none"><option value="" disabled>选择常驻 UA 配置</option><option v-for="profile in uaProfiles" :key="profile.id" :value="profile.id">{{ profile.name }}</option></select></label>
           <div><label class="text-sm font-medium">跟随上游重定向</label><select v-model="serverForm.followRedirects" class="w-full px-4 py-2 border rounded-lg outline-none"><option :value="true">跟随（默认）</option><option :value="false">不跟随</option></select><p class="mt-1 text-xs text-slate-400">上游返回 301/302/303/307/308 时是否自动跟到新地址。选择「不跟随」后按上游错误处理，不会把上游的重定向地址交给客户端。</p></div>
           <div><label class="text-sm font-medium">使用网络代理</label><select v-model="serverForm.proxyId" :disabled="serverForm.playbackMode === 'redirect'" class="w-full px-4 py-2 border rounded-lg outline-none disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"><option :value="null">不使用</option><option v-for="p in proxyList" :key="p.id" :value="p.id">{{ p.name }}</option></select><p v-if="serverForm.playbackMode === 'redirect'" class="mt-1 text-xs text-slate-400">直连模式下媒体流由客户端直接访问源服务器，不能使用 EIO 的 HTTP 网络代理。</p></div>
           <div class="flex items-center space-x-2 sm:pt-6"><input type="checkbox" v-model="serverForm.priorityMetadata" class="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"><label class="text-sm font-bold text-purple-600">元数据优先</label></div>

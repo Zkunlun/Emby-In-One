@@ -3,9 +3,51 @@ package backend
 import (
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestWave43ActivityWriteThrottleBoundary(t *testing.T) {
+	db, err := openSQLite(filepath.Join(t.TempDir(), "activity.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeSQLite(db)
+	store, err := newUpstreamActivityStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const start = int64(1_000_000)
+	for _, event := range []struct {
+		server, kind string
+		at           int64
+	}{{"a", "playing", start}, {"a", "progress", start + 59_999}, {"b", "stream", start + 59_999}} {
+		if err := store.RecordPassiveWatch(event.server, event.kind, event.at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := store.snapshot()["a"].lastWatchAt; got != start+59_999 {
+		t.Fatalf("latest in-memory activity = %d", got)
+	}
+	reopened, err := newUpstreamActivityStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows := reopened.snapshot(); rows["a"].lastWatchAt != start || rows["b"].lastWatchAt != start+59_999 {
+		t.Fatalf("unexpected persisted rows inside the throttle interval: %+v", rows)
+	}
+	if err := store.RecordPassiveWatch("a", "stream", start+60_000); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err = newUpstreamActivityStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row := reopened.snapshot()["a"]; row.lastWatchAt != start+60_000 || row.lastEventKind != "stream" {
+		t.Fatalf("unexpected persisted row at the throttle boundary: %+v", row)
+	}
+}
 
 func TestWave43UpstreamActivityIsPassiveAndDefaultOff(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

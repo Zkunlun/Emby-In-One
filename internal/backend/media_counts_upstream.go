@@ -83,11 +83,17 @@ func countsSignature(key [32]byte, fields []string) [32]byte {
 // It takes no locks, captures no client identity, and never starts work.
 func countsDataSignature(client *UpstreamClient, userID, proxyURL string, key [32]byte) [32]byte {
 	cfg := client.Config
-	return countsSignature(key, []string{
+	fields := []string{
 		client.ID, client.BaseURL, cfg.Username, cfg.Password, cfg.APIKey, userID,
 		cfg.SpoofClient, cfg.CustomUserAgent, cfg.CustomClient, cfg.CustomClientVersion,
 		cfg.CustomDeviceName, cfg.CustomDeviceId, cfg.ProxyID, proxyURL, strconv.FormatBool(cfg.FollowRedirects),
-	})
+	}
+	if cfg.SpoofClient == "resident" {
+		binding := client.customLoginHeaders()
+		fields = append(fields, binding.residentProfileID)
+		fields = append(fields, binding.headers[:]...)
+	}
+	return countsSignature(key, fields)
 }
 
 // proxyURL is the resolved URL from the currently published Config snapshot,

@@ -24,6 +24,7 @@ type App struct {
 	WatchStore        *WatchStore
 	HiddenLibraries   *HiddenLibraryStore
 	ActivityStore     *UpstreamActivityStore
+	UALibrary         *UALibrary
 	clientPreferences *clientPreferencesStore
 	libraryCache      *upstreamLibraryCache
 	sourceProbeCache  detailProbeCache
@@ -97,6 +98,10 @@ func NewApp() (*App, error) {
 			return nil, err
 		}
 	}
+	uaLibrary, err := newUALibrary(idStore.DB())
+	if err != nil {
+		return nil, err
+	}
 	identity := NewClientIdentityServiceFromDetectedConfig()
 	auth, err := NewAuthManager(configStore, identity, logger, users)
 	if err != nil {
@@ -104,7 +109,7 @@ func NewApp() (*App, error) {
 	}
 	app := &App{ConfigStore: configStore, Logger: logger, IDStore: idStore,
 		Identity: identity, Auth: auth, UserStore: users, WatchStore: watch,
-		HiddenLibraries: hidden, ActivityStore: activity, clientPreferences: prefs, libraryCache: newUpstreamLibraryCache(),
+		HiddenLibraries: hidden, ActivityStore: activity, UALibrary: uaLibrary, clientPreferences: prefs, libraryCache: newUpstreamLibraryCache(),
 		PlaybackLimiter: NewPlaybackLimiter(), playbackRoutes: newPlaybackRouteStore()}
 	app.watchLifecycleMu.Lock()
 	app.publishConfiguredSourcesLocked(configStore.Snapshot())
@@ -120,7 +125,7 @@ func NewApp() (*App, error) {
 		return nil, err
 	}
 	app.installIdentityLifecycle()
-	app.Upstream = NewUpstreamPool(configStore.Snapshot(), logger)
+	app.Upstream = NewUpstreamPool(configStore.Snapshot(), logger, uaLibrary)
 	app.Upstream.LoginAll()
 	counts, err := newMediaCountsService(app, realCountsScheduleClock(), nil)
 	if err != nil {

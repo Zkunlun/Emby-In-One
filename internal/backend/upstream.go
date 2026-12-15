@@ -206,6 +206,8 @@ type UpstreamClient struct {
 	LastError         string
 	Config            UpstreamConfig
 	serverKey         string
+	uaLibrary         *UALibrary
+	residentLogin     [5]string // Profile headers at generation publication.
 	retired           bool
 	apiObservation    uint64             // Protected by mu; statistics API/login ordering fence.
 	apiLoginAttempts  uint64             // Protected by mu; overlapping existing login attempts.
@@ -243,6 +245,7 @@ type UpstreamPool struct {
 	clients       []*UpstreamClient
 	logger        *Logger
 	identity      *ClientIdentityService
+	uaLibrary     *UALibrary
 	health        *healthCheckRunner
 	onCountsState func()
 	// userIDs is an immutable server-ID -> real upstream user-ID snapshot. It is
@@ -251,9 +254,12 @@ type UpstreamPool struct {
 	userIDs atomic.Pointer[map[string]string]
 }
 
-func NewUpstreamPool(cfg Config, logger *Logger) *UpstreamPool {
+func NewUpstreamPool(cfg Config, logger *Logger, libraries ...*UALibrary) *UpstreamPool {
 	identity := activeIdentityService()
 	pool := &UpstreamPool{logger: logger, identity: identity}
+	if len(libraries) != 0 {
+		pool.uaLibrary = libraries[0]
+	}
 	if identity != nil {
 		identity.RegisterCaptureListener(pool.handleCapturedIdentity)
 	}
@@ -292,31 +298,45 @@ func (p *UpstreamPool) LoginAll() {
 	}
 }
 
+type upstreamCarryKey struct {
+	stable, legacy string
+	residentID     string
+	resident       [5]string
+}
+
+func (c *UpstreamClient) carryKey() upstreamCarryKey {
+	key := upstreamCarryKey{stable: StableUpstreamKey(c.Config), legacy: legacyUpstreamKey(c.Config)}
+	if c.Config.SpoofClient == "resident" {
+		key.residentID, key.resident = c.Config.ResidentProfileID, c.residentLogin
+	}
+	return key
+}
+
 func (p *UpstreamPool) Reload(cfg Config) {
 	p.mu.RLock()
 	countsListener := p.onCountsState
 	oldClients := append([]*UpstreamClient(nil), p.clients...)
 	p.mu.RUnlock()
 
-	oldByKey := make(map[string]*UpstreamClient, len(oldClients))
+	oldByKey := make(map[upstreamCarryKey]*UpstreamClient, len(oldClients))
 	oldByStableKey := make(map[string]*UpstreamClient, len(oldClients))
 	for _, c := range oldClients {
 		if c == nil {
 			continue
 		}
 		stableKey := StableUpstreamKey(c.Config)
-		oldByKey[stableKey+"|"+legacyUpstreamKey(c.Config)] = c
+		oldByKey[c.carryKey()] = c
 		oldByStableKey[stableKey] = c
 	}
 
 	clients := make([]*UpstreamClient, 0, len(cfg.Upstream))
 	for i, upstream := range cfg.Upstream {
-		newClient := newUpstreamClient(cfg, upstream, i, p.logger)
+		newClient := newUpstreamClient(cfg, upstream, i, p.logger, p.uaLibrary)
 		newClient.onAuthError = p.handleUpstreamAuthError
 		newClient.onUserIDChanged = p.refreshUserIDSnapshot
 		newClient.onCountsState = countsListener
 		newClient.inheritAuthRetry(oldByStableKey[StableUpstreamKey(newClient.Config)])
-		if old, ok := oldByKey[StableUpstreamKey(newClient.Config)+"|"+legacyUpstreamKey(newClient.Config)]; ok {
+		if old, ok := oldByKey[newClient.carryKey()]; ok {
 			old.mu.RLock()
 			newClient.AccessToken = old.AccessToken
 			newClient.UserID = old.UserID
@@ -456,7 +476,7 @@ func buildProxyTransport(proxyURL string, logger *Logger, serverName string) (ht
 	}, true
 }
 
-func newUpstreamClient(cfg Config, upstream UpstreamConfig, index int, logger *Logger) *UpstreamClient {
+func newUpstreamClient(cfg Config, upstream UpstreamConfig, index int, logger *Logger, libraries ...*UALibrary) *UpstreamClient {
 	timeouts := cfg.Timeouts
 	if timeouts.API == 0 {
 		timeouts.API = 30000
@@ -496,7 +516,7 @@ func newUpstreamClient(cfg Config, upstream UpstreamConfig, index int, logger *L
 	}
 
 	streamTransport := deriveStreamTransport(transport)
-	return &UpstreamClient{
+	client := &UpstreamClient{
 		ID:             upstream.ID,
 		ServerIndex:    index,
 		Name:           upstream.Name,
@@ -518,6 +538,14 @@ func newUpstreamClient(cfg Config, upstream UpstreamConfig, index int, logger *L
 		timeouts:         timeouts,
 		streamHealth:     streamHealth,
 	}
+	if len(libraries) != 0 {
+		client.uaLibrary = libraries[0]
+	}
+	if upstream.SpoofClient == "resident" {
+		identity, _ := client.configuredOutboundIdentity()
+		client.residentLogin = identity.loginHeaders()
+	}
+	return client
 }
 
 // streamFailureCooldown is a revalidation throttle for a dead stream base.
@@ -922,10 +950,12 @@ func (c *UpstreamClient) runAuthAttempt(ctx context.Context, reqCtx *RequestCont
 			mode = "passthrough"
 		}
 		c.logger.Infof("[%s] Authenticating: user=%q mode=%s source=%s", c.Name, c.Config.Username, mode, resolvedSource)
-		c.logger.Infof("[%s] Login identity: Client=%q Device=%q DeviceId=%q Version=%q",
-			c.Name, headers.Get("X-Emby-Client"), headers.Get("X-Emby-Device-Name"),
-			headers.Get("X-Emby-Device-Id"), headers.Get("X-Emby-Client-Version"))
-		c.logger.Debugf("[%s] Login User-Agent: %s", c.Name, headers.Get("User-Agent"))
+		if mode != "resident" {
+			c.logger.Infof("[%s] Login identity: Client=%q Device=%q DeviceId=%q Version=%q",
+				c.Name, headers.Get("X-Emby-Client"), headers.Get("X-Emby-Device-Name"),
+				headers.Get("X-Emby-Device-Id"), headers.Get("X-Emby-Client-Version"))
+			c.logger.Debugf("[%s] Login User-Agent: %s", c.Name, headers.Get("User-Agent"))
+		}
 	}
 	headers.Set("Content-Type", "application/json")
 	// A username/password login authenticates with the body and presents no user

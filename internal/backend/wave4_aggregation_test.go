@@ -52,11 +52,22 @@ func TestWave41AggregationPatchWorksOffline(t *testing.T) {
 
 func TestWave41AggregationKeepsExplicitRoutes(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		episode := map[string]any{"Id": "episode", "Name": "Paused episode", "Type": "Episode", "IndexNumber": 1, "ParentIndexNumber": 1, "SeriesId": "series", "SeriesName": "Fixture series"}
 		switch r.URL.Path {
 		case "/Users/AuthenticateByName":
 			writeJSON(w, 200, map[string]any{"AccessToken": "upstream-test-token", "User": map[string]any{"Id": "up-user"}})
 		case "/Items/movie":
 			writeJSON(w, 200, map[string]any{"Id": "movie", "Name": "Paused detail", "Type": "Movie"})
+		case "/Items":
+			if strings.Contains(r.URL.Query().Get("Ids"), "episode") {
+				writeJSON(w, 200, map[string]any{"Items": []any{episode}})
+			} else {
+				writeJSON(w, 200, map[string]any{"Items": []any{map[string]any{"Id": "movie", "Name": "Paused row", "Type": "Movie"}}})
+			}
+		case "/Items/episode":
+			writeJSON(w, 200, episode)
+		case "/Shows/series/Episodes":
+			writeJSON(w, 200, map[string]any{"Items": []any{episode}})
 		case "/Items/movie/Images/Primary":
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write([]byte("paused-image"))
@@ -85,15 +96,27 @@ func TestWave41AggregationKeepsExplicitRoutes(t *testing.T) {
 		regularID := app.Auth.ValidateToken(regular).UserID
 		item := app.IDStore.GetOrCreateVirtualID("movie", "server-a")
 		library := app.IDStore.GetOrCreateVirtualID("library", "server-a")
+		series := app.IDStore.GetOrCreateVirtualID("series", "server-a")
+		episode := app.IDStore.GetOrCreateVirtualID("episode", "server-a")
 		if err := app.HiddenLibraries.SetServerHidden(regularID, "server-a", []string{"hidden"}); err != nil {
 			t.Fatal(err)
 		}
+		if err := app.WatchStore.RecordProgress(&WatchProgress{ProxyUserID: regularID, VirtualItemID: episode, ServerID: "server-a",
+			OriginalItemID: "episode", ItemType: "Episode", SeriesVirtualID: series, SeriesOriginalID: "series", SeriesName: "Fixture series",
+			ParentIndexNumber: 1, IndexNumber: 1, PositionTicks: 100, RuntimeTicks: 1000}); err != nil {
+			t.Fatal(err)
+		}
+		resume := "/Users/" + regularID + "/Items/Resume"
 		for _, tc := range []struct{ path, token, want string }{
 			{"/Users/" + app.Auth.ProxyUserID() + "/Views", admin, `"Items":[]`},
 			{"/Search/Hints?SearchTerm=x", admin, `"SearchHints":[]`},
 			{"/Items/Counts", admin, `"MovieCount":0`},
 			{"/Users/" + app.Auth.ProxyUserID() + "/Items/Resume", admin, `"Items":[]`},
 			{"/Shows/NextUp", admin, `"Items":[]`},
+			{resume, regular, `"Items":[]`},
+			{"/Shows/NextUp", regular, `"Items":[]`},
+			{resume + "?ParentId=" + series, regular, "Paused episode"},
+			{"/Shows/NextUp?SeriesId=" + series, regular, "Paused episode"},
 			{"/Items/" + item, regular, "Paused detail"},
 			{"/Items?Ids=" + item, regular, "Paused row"},
 			{"/Items/" + item + "/Images/Primary", regular, "paused-image"},

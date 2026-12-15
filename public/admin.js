@@ -8,6 +8,7 @@ createApp({
       currentPage: 'dashboard', pages: [
         {id:'dashboard', name:'系统概览', icon:'layout-dashboard'},
         {id:'servers', name:'上游节点', icon:'server'},
+        {id:'ua-library', name:'常驻 UA 库', icon:'fingerprint'},
         {id:'users', name:'用户管理', icon:'users'},
         {id:'proxies', name:'网络代理', icon:'shield'},
         {id:'settings', name:'全局设置', icon:'settings'},
@@ -17,6 +18,7 @@ createApp({
       activePlayback: [],
       upstreamActivity: { enabled: false, items: [] },
       upstreamList: [], proxyList: [],
+      uaProfiles: [], uaProfileForm: {}, showUAProfileModal: false, editUAProfileId: null,
       settings: { serverName: '', playbackMode: 'proxy', adminUsername: '', adminPassword: '', currentPassword: '', keepalive: { enabled: false, thresholdDays: 7 }, timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 } },
       adminUsernameOriginal: '',   // 服务端当前的管理员用户名，用于判断这次保存是否真的改了用户名
       logs: [], isLoadingLogs: false, downloadingLogs: false, saveSuccess: false,
@@ -150,6 +152,7 @@ createApp({
         this.refreshActivePlayback();
       }
       if(this.currentPage === 'servers') this.refreshServers();
+      if(this.currentPage === 'ua-library') this.refreshUAProfiles();
       if(this.currentPage === 'users') this.refreshUsers();
       if(this.currentPage === 'proxies') this.refreshProxies();
       if(this.currentPage === 'settings') this.refreshSettings();
@@ -186,6 +189,7 @@ createApp({
         this.readLatest('upstream-activity', '/admin/api/upstream-activity', data => {
           if (Array.isArray(data?.items)) this.upstreamActivity = data;
         }),
+        this.refreshUAProfiles(),
         this.refreshProxies()
       ]);
       this.$nextTick(()=>lucide.createIcons());
@@ -199,6 +203,45 @@ createApp({
       const status = this.upstreamActivity.items.find(item => item.serverId === serverId)?.status;
       return { unknown: '暂无观影记录', healthy: '近期有观影', due: '待观影' }[status] || '';
     },
+    async refreshUAProfiles() {
+      await this.readLatest('ua-library', '/admin/api/ua-library', profiles => {
+        if (Array.isArray(profiles)) this.uaProfiles = profiles;
+      });
+    },
+    openUAProfile(profile = null) {
+      this.editUAProfileId = profile?.id || null;
+      this.uaProfileForm = {
+        name: profile?.name || '', userAgent: profile?.userAgent || '', client: profile?.client || '',
+        clientVersion: profile?.clientVersion || '', deviceName: profile?.deviceName || '', deviceId: profile?.deviceId || ''
+      };
+      this.showUAProfileModal = true;
+    },
+    importUAProfile() {
+      if (!this.clientInfo) return;
+      this.openUAProfile({ ...this.clientInfo, name: this.clientInfo.deviceName || this.clientInfo.client });
+    },
+    async saveUAProfile() { return this.runMutation(async () => {
+      if (Object.values(this.uaProfileForm).some(value => !value.trim())) {
+        alert('请填写常驻 UA 配置的全部字段'); return;
+      }
+      const id = this.editUAProfileId;
+      try {
+        await this.api('/admin/api/ua-library' + (id ? '/' + encodeURIComponent(id) : ''), {
+          method: id ? 'PUT' : 'POST', body: JSON.stringify(this.uaProfileForm)
+        });
+        this.showUAProfileModal = false;
+        await this.refreshUAProfiles();
+      } catch(e) { alert(e.message); }
+    }); },
+    async deleteUAProfile(profile) { return this.runMutation(async () => {
+      if (profile.usedBy?.length || !confirm('删除常驻 UA 配置「' + profile.name + '」？')) return;
+      try {
+        await this.api('/admin/api/ua-library/' + encodeURIComponent(profile.id), { method:'DELETE' });
+        await this.refreshUAProfiles();
+      } catch(e) {
+        alert(e.code === 'UA_PROFILE_IN_USE' ? '仍有上游使用此常驻 UA 配置' : e.message);
+      }
+    }); },
     async refreshSettings() {
       await this.readLatest('settings','/admin/api/settings', s => {
         this.settings = { ...this.settings, ...s, adminPassword: '', currentPassword: '', timeouts: s.timeouts || this.settings.timeouts, keepalive: s.keepalive || this.settings.keepalive };
@@ -281,10 +324,13 @@ createApp({
         await Promise.all([this.refreshServers(), this.refreshDashboard()]);
       } catch(e) { alert(e.message); }
     }); },
-    openAddServer() { this.editID = null; this.editIndex = null; this.serverForm = { name:'', url:'', streamingUrlsText:'', authType:'password', spoofClient:'none', followRedirects:true, aggregationDisabled:false, proxyId:null, priorityMetadata:false, maxConcurrent:0, customUserAgent:'', customClient:'', customClientVersion:'', customDeviceName:'', customDeviceId:'' }; this.showModal = true; },
-    editServer(s) { this.editID = s.id || s.index; this.editIndex = s.index; this.serverForm = { ...s, maxConcurrent: s.maxConcurrent || 0, streamingUrlsText: (s.streamingUrls && s.streamingUrls.length ? s.streamingUrls : (s.streamingUrl ? [s.streamingUrl] : [])).join('\n'), customUserAgent: s.customUserAgent || '', customClient: s.customClient || '', customClientVersion: s.customClientVersion || '', customDeviceName: s.customDeviceName || '', customDeviceId: s.customDeviceId || '' }; this.showModal = true; },
+    openAddServer() { this.editID = null; this.editIndex = null; this.serverForm = { name:'', url:'', streamingUrlsText:'', authType:'password', spoofClient:'none', residentProfileId:'', followRedirects:true, aggregationDisabled:false, proxyId:null, priorityMetadata:false, maxConcurrent:0, customUserAgent:'', customClient:'', customClientVersion:'', customDeviceName:'', customDeviceId:'' }; this.showModal = true; },
+    editServer(s) { this.editID = s.id || s.index; this.editIndex = s.index; this.serverForm = { ...s, residentProfileId: s.residentProfileId || '', maxConcurrent: s.maxConcurrent || 0, streamingUrlsText: (s.streamingUrls && s.streamingUrls.length ? s.streamingUrls : (s.streamingUrl ? [s.streamingUrl] : [])).join('\n'), customUserAgent: s.customUserAgent || '', customClient: s.customClient || '', customClientVersion: s.customClientVersion || '', customDeviceName: s.customDeviceName || '', customDeviceId: s.customDeviceId || '' }; this.showModal = true; },
     async saveServer() { return this.runMutation(async () => {
       if(!Number.isSafeInteger(this.serverForm.maxConcurrent) || this.serverForm.maxConcurrent < 0) { alert('同播数量限制必须为非负整数，0 表示不限'); return; }
+      if (this.serverForm.spoofClient === 'resident' && !this.uaProfiles.some(profile => profile.id === this.serverForm.residentProfileId)) {
+        alert('请选择有效的常驻 UA 配置'); return;
+      }
       const target = this.editID !== null && this.editID !== undefined ? this.editID : this.editIndex;
       const m = target === null || target === undefined ? 'POST' : 'PUT';
       const payload = { ...this.serverForm, streamingUrls: (this.serverForm.streamingUrlsText || '').split(/[\n,]/).map(x => x.trim()).filter(x => x !== '') };

@@ -20,6 +20,7 @@ type adminUpstreamInput struct {
 	AuthType            *string   `json:"authType"`
 	PlaybackMode        *string   `json:"playbackMode"`
 	SpoofClient         *string   `json:"spoofClient"`
+	ResidentProfileID   *string   `json:"residentProfileId"`
 	FollowRedirects     *bool     `json:"followRedirects"`
 	AggregationDisabled *bool     `json:"aggregationDisabled"`
 	ProxyID             *string   `json:"proxyId"`
@@ -71,6 +72,7 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 			"online":              isOnline,
 			"playbackMode":        client.Config.PlaybackMode,
 			"aggregationDisabled": client.Config.AggregationDisabled,
+			"residentProfileId":   client.Config.ResidentProfileID,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -185,6 +187,7 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 			"online":              onlineByIndex[index],
 			"playbackMode":        upstream.PlaybackMode,
 			"spoofClient":         upstream.SpoofClient,
+			"residentProfileId":   upstream.ResidentProfileID,
 			"followRedirects":     upstream.FollowRedirects,
 			"aggregationDisabled": upstream.AggregationDisabled,
 			"proxyId":             valueOrNil(upstream.ProxyID),
@@ -218,6 +221,10 @@ func (a *App) handleAdminUpstreamCreate(w http.ResponseWriter, r *http.Request) 
 	applyAdminUpstreamInput(&draft, body, true)
 	normalizeUpstream(&draft, len(cfg.Upstream), &cfg)
 	if err := validateUpstreamDraft(draft); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if err := a.validateResidentProfile(draft); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
@@ -325,6 +332,10 @@ func (a *App) handleAdminUpstreamUpdate(w http.ResponseWriter, r *http.Request) 
 	draft.ID = existing.ID // Keep existing persistent ID
 	normalizeUpstream(&draft, index, &cfg)
 	if err := validateUpstreamDraft(draft); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if err := a.validateResidentProfile(draft); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}

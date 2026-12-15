@@ -341,6 +341,20 @@ check('dashboard renders the live playback rows', () => {
   assert.match(text, /活跃播放会话/);
   assert.match(text, /alice.*Alpha.*Living room.*A movie/);
 });
+check('resident profile management renders usage and the server form profile selector', () => {
+  const h = panel();
+  h.app.isLoggedIn = true;
+  h.app.currentPage = 'ua-library';
+  h.app.uaProfiles = [{ id: 'p', name: 'Room identity', userAgent: 'Fixture/1', usedBy: [{serverId:'a', serverName:'Alpha'}] }];
+  const tree = render(h.app, []);
+  assert.match(textOf(tree), /常驻 UA 库.*Room identity.*Alpha/);
+  const remove = nodes(tree).find(node => node.type === 'button' && textOf(node).trim() === '删除');
+  assert.equal(remove.props.disabled, true);
+  h.app.currentPage = 'servers';
+  h.app.openAddServer();
+  h.app.serverForm.spoofClient = 'resident';
+  assert.match(textOf(render(h.app, [])), /选择常驻 UA 配置.*Room identity/);
+});
 check('rendered server page displays assigned/unlimited capacities and chosen label', () => {
   const h = panel(); h.app.isLoggedIn = true; h.app.currentPage = 'servers'; h.app.upstreamList = servers(2);
   const text = textOf(render(h.app, []));

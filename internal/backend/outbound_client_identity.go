@@ -25,6 +25,11 @@ func (c *UpstreamClient) configuredOutboundIdentity() (outboundClientIdentity, b
 	if cfg.SpoofClient == "passthrough" {
 		return outboundClientIdentity{}, false
 	}
+	if cfg.SpoofClient == "resident" {
+		if profile, ok := c.uaLibrary.lookup(cfg.ResidentProfileID); ok {
+			return profile.outboundIdentity(), true
+		}
+	}
 	if cfg.SpoofClient == "custom" {
 		// A partially configured custom profile must not fall back to the Go
 		// HTTP transport User-Agent or present an incomplete Emby device.
@@ -53,6 +58,10 @@ func (c *UpstreamClient) configuredOutboundIdentity() (outboundClientIdentity, b
 		Version: profile["X-Emby-Client-Version"], DeviceName: profile["X-Emby-Device-Name"],
 		DeviceID: profile["X-Emby-Device-Id"], accept: profile["Accept"],
 	}, true
+}
+
+func (identity outboundClientIdentity) loginHeaders() [5]string {
+	return [5]string{identity.UserAgent, identity.Client, identity.Version, identity.DeviceName, identity.DeviceID}
 }
 
 func (identity outboundClientIdentity) headers() http.Header {

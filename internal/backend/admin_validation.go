@@ -266,8 +266,17 @@ func withRedirectWarning(draft UpstreamConfig, result upstreamValidationResult) 
 	return result
 }
 
+func (a *App) validateResidentProfile(draft UpstreamConfig) error {
+	if draft.SpoofClient == "resident" {
+		if _, ok := a.UALibrary.lookup(draft.ResidentProfileID); !ok {
+			return errors.New("请选择有效的常驻 UA 配置")
+		}
+	}
+	return nil
+}
+
 func (a *App) validateUpstreamConnectivity(cfg Config, draft UpstreamConfig, index int, reqCtx *RequestContext) (upstreamValidationResult, error) {
-	client := newUpstreamClient(cfg, draft, index, a.Logger)
+	client := newUpstreamClient(cfg, draft, index, a.Logger, a.UALibrary)
 	if draft.SpoofClient == "passthrough" && strings.TrimSpace(draft.APIKey) == "" {
 		source, _ := client.resolveIdentityHeaders(reqCtx, a.Identity, nil)
 		if source == "infuse-fallback" {
@@ -447,10 +456,10 @@ func validatePlaybackMode(mode string) error {
 
 func validateSpoofClient(mode string) error {
 	switch strings.TrimSpace(mode) {
-	case "none", "passthrough", "infuse", "hills", "capyplayer", "custom":
+	case "none", "passthrough", "infuse", "hills", "capyplayer", "custom", "resident":
 		return nil
 	default:
-		return &httpError{message: "spoofClient 必须为 none、passthrough、infuse、hills、capyplayer 或 custom"}
+		return &httpError{message: "spoofClient 必须为 none、passthrough、infuse、hills、capyplayer、custom 或 resident"}
 	}
 }
 
@@ -517,6 +526,9 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 		if body.SpoofClient != nil {
 			dst.SpoofClient = strings.TrimSpace(*body.SpoofClient)
 		}
+		if body.ResidentProfileID != nil {
+			dst.ResidentProfileID = strings.TrimSpace(*body.ResidentProfileID)
+		}
 		if body.FollowRedirects != nil {
 			dst.FollowRedirects = *body.FollowRedirects
 		}
@@ -572,6 +584,9 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 	}
 	if body.SpoofClient != nil {
 		dst.SpoofClient = strings.TrimSpace(*body.SpoofClient)
+	}
+	if body.ResidentProfileID != nil {
+		dst.ResidentProfileID = strings.TrimSpace(*body.ResidentProfileID)
 	}
 	if body.FollowRedirects != nil {
 		dst.FollowRedirects = *body.FollowRedirects
