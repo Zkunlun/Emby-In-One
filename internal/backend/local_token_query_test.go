@@ -222,3 +222,80 @@ func TestLocalTokenQueryHillsDiscovery(t *testing.T) {
 		}
 	})
 }
+
+func TestItemsPrefixesParentIdCaseVariantsAndUntranslatableIds(t *testing.T) {
+	var seenQueries []url.Values
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "upstream-token", "User": map[string]any{"Id": "user-a"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/Items/Prefixes":
+			seenQueries = append(seenQueries, r.URL.Query())
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"Name": "A", "Value": "A"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	second := newFilterStub(t, nil)
+
+	withTempAppConfig(t, dualUpstreamConfig(upstream.URL, second.server.URL), func(app *App, handler http.Handler) {
+		clients := app.Upstream.Clients()
+		serverID := clients[0].ID
+		admin := loginToken(t, handler, "secret")
+		if rr := doJSONRequest(t, handler, http.MethodPost, "/admin/api/users", map[string]any{
+			"username":       "prefixes-user",
+			"password":       "fixture123",
+			"allowedServers": []string{serverID},
+		}, admin); rr.Code != http.StatusCreated {
+			t.Fatalf("create user status = %d body=%s", rr.Code, rr.Body.String())
+		}
+		token := loginTokenAs(t, handler, "prefixes-user", "fixture123")
+		userID := app.Auth.ValidateToken(token).UserID
+		visible := app.IDStore.GetOrCreateVirtualID("lib-visible", serverID)
+		hidden := app.IDStore.GetOrCreateVirtualID("lib-hidden", serverID)
+		foreign := app.IDStore.GetOrCreateVirtualID("lib-foreign", clients[1].ID)
+		if err := app.HiddenLibraries.SetServerHidden(userID, serverID, []string{"lib-hidden"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Uppercase PARENTID targeting hidden library must not reach upstream.
+		seenQueries = nil
+		rr := doJSONRequest(t, handler, http.MethodGet, "/Items/Prefixes?PARENTID="+hidden, nil, token)
+		if rr.Code != http.StatusOK || strings.TrimSpace(rr.Body.String()) != "[]" || len(seenQueries) != 0 {
+			t.Fatalf("hidden PARENTID leaked upstream: code=%d body=%s queries=%v", rr.Code, rr.Body.String(), seenQueries)
+		}
+
+		// Raw upstream hidden library ID via case-variant PARENTID must also not reach upstream.
+		rr = doJSONRequest(t, handler, http.MethodGet, "/Items/Prefixes?PARENTID=lib-hidden", nil, token)
+		if rr.Code != http.StatusOK || strings.TrimSpace(rr.Body.String()) != "[]" || len(seenQueries) != 0 {
+			t.Fatalf("raw hidden PARENTID leaked upstream: code=%d body=%s queries=%v", rr.Code, rr.Body.String(), seenQueries)
+		}
+
+		// Conflicting ParentId case variants must fail closed.
+		rr = doJSONRequest(t, handler, http.MethodGet, "/Items/Prefixes?ParentId="+visible+"&PARENTID="+hidden, nil, token)
+		if rr.Code != http.StatusBadRequest || len(seenQueries) != 0 {
+			t.Fatalf("conflicting ParentId variants allowed: code=%d body=%s queries=%v", rr.Code, rr.Body.String(), seenQueries)
+		}
+
+		// Untranslatable Ids query should yield empty 200 rather than 502.
+		seenQueries = nil
+		rr = doJSONRequest(t, handler, http.MethodGet, "/Items/Prefixes?Ids="+foreign, nil, token)
+		if rr.Code != http.StatusOK || strings.TrimSpace(rr.Body.String()) != "[]" || len(seenQueries) != 0 {
+			t.Fatalf("untranslatable Ids status=%d body=%s queries=%v, want 200 [] without upstream calls", rr.Code, rr.Body.String(), seenQueries)
+		}
+
+		// Canonical ParentId forwarding and empty clientUserID UserId omission.
+		seenQueries = nil
+		rr = doJSONRequest(t, handler, http.MethodGet, "/Items/Prefixes?ParentID="+visible, nil, token)
+		if rr.Code != http.StatusOK || len(seenQueries) != 1 || seenQueries[0].Get("UserId") != "user-a" || seenQueries[0].Get("ParentId") != "lib-visible" || seenQueries[0].Has("ParentID") {
+			t.Fatalf("unexpected upstream prefix query: code=%d queries=%v", rr.Code, seenQueries)
+		}
+		params := url.Values{"UserId": {"stale"}}
+		setOptionalClientUserID(params, &UpstreamClient{})
+		if params.Has("UserId") {
+			t.Fatalf("empty clientUserID preserved stale UserId param: %v", params)
+		}
+	})
+}

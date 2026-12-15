@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"sort"
@@ -42,8 +43,11 @@ func (a *App) handleItemsPrefixes(w http.ResponseWriter, r *http.Request) {
 	}
 	removePathScopedItemsUserQuery(query)
 	items := make([]itemPrefix, 0)
-	parent := firstQueryValue(query, "ParentId", "parentId", "parentid")
-	clearRootMediaParent(query)
+	parent, ok := extractSingleQueryValueFold(query, "ParentId")
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"message": "Conflicting ParentId parameters"})
+		return
+	}
 	clients := a.allowedClients(reqCtx)
 	if parent != "" && !isRootMediaParent(parent) {
 		resolved, ok := a.resolveRequestRouteID(w, r, parent)
@@ -54,8 +58,6 @@ func (a *App) handleItemsPrefixes(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, items)
 			return
 		}
-		query.Del("parentId")
-		query.Del("parentid")
 		query.Set("ParentId", resolved.OriginalID)
 		clients = []*UpstreamClient{resolved.Client}
 	}
@@ -81,7 +83,7 @@ func (a *App) handleItemsPrefixes(w http.ResponseWriter, r *http.Request) {
 			result.err = errBatchQueryNotTranslatable
 			return result
 		}
-		params.Set("UserId", client.clientUserID())
+		setOptionalClientUserID(params, client)
 		payload, err := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Items/Prefixes", params, nil)
 		result.items, result.err = asItems(payload), err
 		return result
@@ -95,6 +97,8 @@ func (a *App) handleItemsPrefixes(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case result.err == nil:
 			available++
+		case errors.Is(result.err, errBatchQueryNotTranslatable):
+			continue
 		case upstreamStatusIs(result.err, http.StatusNotFound), upstreamStatusIs(result.err, http.StatusMethodNotAllowed):
 			unsupported++
 			continue
@@ -122,4 +126,33 @@ func (a *App) handleItemsPrefixes(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
 	writeJSON(w, http.StatusOK, items)
+}
+
+func setOptionalClientUserID(params url.Values, client *UpstreamClient) {
+	if uid := client.clientUserID(); uid != "" {
+		params.Set("UserId", uid)
+	} else {
+		params.Del("UserId")
+	}
+}
+
+func extractSingleQueryValueFold(query url.Values, target string) (string, bool) {
+	var selected string
+	for key, values := range query {
+		if !strings.EqualFold(key, target) {
+			continue
+		}
+		query.Del(key)
+		for _, raw := range values {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				continue
+			}
+			if selected != "" && selected != trimmed {
+				return "", false
+			}
+			selected = trimmed
+		}
+	}
+	return selected, true
 }
