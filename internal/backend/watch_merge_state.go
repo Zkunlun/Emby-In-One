@@ -5,7 +5,7 @@ import "strings"
 // Rows remain stored under their original IDs. Client reads choose one winner
 // per user/canonical group, before state filtering, series folding and paging.
 // A current canonical row wins a timestamp tie; old aliases remain auditable.
-const mergedVisibleWatchTable = `(
+const mergedVisibleWatchPrefix = `(
  SELECT proxy_user_id, canonical_item_id AS virtual_item_id, server_id, original_item_id, item_type,
   canonical_series_id AS series_virtual_id, series_original_id, series_name,
   parent_index_number, index_number, name, production_year, provider_tmdb,
@@ -20,9 +20,22 @@ const mergedVisibleWatchTable = `(
   FROM user_watch_progress AS w
   LEFT JOIN media_merge_aliases AS alias ON alias.alias_id=w.virtual_item_id
   LEFT JOIN media_merge_aliases AS series_alias ON series_alias.alias_id=w.series_virtual_id
-  WHERE w.proxy_user_id = ?
+  WHERE w.proxy_user_id = ?`
+
+const mergedVisibleWatchSuffix = `
  ) WHERE merge_row=1
 ) AS w`
+
+const mergedVisibleWatchTable = mergedVisibleWatchPrefix + mergedVisibleWatchSuffix
+
+// A single IN over the direct IDs and aliases lets SQLite seek by the
+// (proxy_user_id, virtual_item_id) primary key before the window runs.
+const targetedVisibleWatchTable = mergedVisibleWatchPrefix + `
+   AND w.virtual_item_id IN (
+    SELECT id FROM target_ids
+    UNION ALL
+    SELECT alias_id FROM media_merge_aliases WHERE virtual_id IN (SELECT id FROM target_ids)
+   )` + mergedVisibleWatchSuffix
 
 // Before an explicit write/event, materialize the deterministic winning state
 // under the canonical ID. This happens lazily, never during startup/discovery,

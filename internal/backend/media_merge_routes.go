@@ -72,21 +72,20 @@ func (s *IDStore) GetMergeMediaSourceID(server, item, source string) (string, er
 		return "", errMediaMappingMissing
 	}
 	encoded := mergeSourceRouteKey(item, source)
+	key := compositeKey(encoded, server)
+	s.mu.RLock()
+	id, err := s.lookupMergeMediaSourceLocked(server, encoded, key)
+	s.mu.RUnlock()
+	if id != "" || err != nil {
+		return id, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.mergeStoreReadyLocked(); err != nil {
-		return "", err
+	if id, err = s.lookupMergeMediaSourceLocked(server, encoded, key); id != "" || err != nil {
+		return id, err
 	}
-	if !s.sourceAllowedForMergeLocked(server) {
-		return "", errMediaAccessDenied
-	}
-	if id := s.originalToVirtual[compositeKey(encoded, server)]; id != "" {
-		if entry := s.virtualToOriginal[id]; entry != nil && entry.ServerID == server && entry.OriginalID == encoded {
-			return id, nil
-		}
-		return "", errMediaMappingMissing
-	}
-	id := s.nextMergeIDLocked()
+	id = s.nextMergeIDLocked()
 	if err := s.db.withWriteTx(func() error {
 		return s.db.execParams(
 			"INSERT INTO id_mappings (virtual_id,original_id,server_id) VALUES (?,?,?)", id, encoded, server)
@@ -97,6 +96,23 @@ func (s *IDStore) GetMergeMediaSourceID(server, item, source string) (string, er
 	s.originalToVirtual[compositeKey(encoded, server)] = id
 	s.originalIDToVirtual[encoded] = append(s.originalIDToVirtual[encoded], id)
 	return id, nil
+}
+
+func (s *IDStore) lookupMergeMediaSourceLocked(server, encoded, key string) (string, error) {
+	if err := s.mergeStoreReadyLocked(); err != nil {
+		return "", err
+	}
+	if !s.sourceAllowedForMergeLocked(server) {
+		return "", errMediaAccessDenied
+	}
+	id := s.originalToVirtual[key]
+	if id == "" {
+		return "", nil
+	}
+	if entry := s.virtualToOriginal[id]; entry != nil && entry.ServerID == server && entry.OriginalID == encoded {
+		return id, nil
+	}
+	return "", errMediaMappingMissing
 }
 
 func (s *IDStore) ResolveMergeMediaSourceForItem(source, server, item string) (string, *ResolvedID, bool) {

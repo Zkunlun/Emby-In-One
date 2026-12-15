@@ -439,6 +439,24 @@ func (a *App) mergeHTTPItems(results []upstreamItemsResult, clientUserID string,
 		order[server.ID] = i
 	}
 	sort.SliceStable(results, func(i, j int) bool { return order[results[i].ServerID] < order[results[j].ServerID] })
+	legacyRawIDs := make(map[string][]string, len(results))
+	for _, result := range results {
+		if reqCtx != nil && !a.isServerAllowed(reqCtx, result.ServerID) {
+			continue
+		}
+		for _, item := range result.Items {
+			kind := itemText(item, "Type")
+			switch kind {
+			case "", "Movie", "Episode", "Series", "Season":
+				continue
+			}
+			legacyRawIDs[result.ServerID] = append(legacyRawIDs[result.ServerID], mergeWireItemID(item))
+		}
+	}
+	legacyIDs := make(map[string]map[string]string, len(legacyRawIDs))
+	for serverID, rawIDs := range legacyRawIDs {
+		legacyIDs[serverID] = a.IDStore.GetOrCreateVirtualIDsBatch(serverID, rawIDs)
+	}
 	var units []httpMergeUnit
 	index := map[string][]int{}
 	maxLen := 0
@@ -465,7 +483,11 @@ func (a *App) mergeHTTPItems(results []upstreamItemsResult, clientUserID string,
 				}
 			}
 			if kind != "Movie" && kind != "Episode" && kind != "Series" && kind != "Season" {
-				units = append(units, httpMergeUnit{Item: deepCloneMap(item), ServerID: result.ServerID, VirtualID: a.IDStore.GetOrCreateVirtualID(candidate.ItemID, result.ServerID)})
+				id := legacyIDs[result.ServerID][candidate.ItemID]
+				if kind == "" {
+					id = a.IDStore.GetOrCreateVirtualID(candidate.ItemID, result.ServerID)
+				}
+				units = append(units, httpMergeUnit{Item: deepCloneMap(item), ServerID: result.ServerID, VirtualID: id})
 				continue
 			}
 			unit := httpMergeUnit{Candidate: candidate, Item: deepCloneMap(item), ServerID: result.ServerID}

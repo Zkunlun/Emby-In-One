@@ -131,6 +131,7 @@ func (a *App) registerBackgroundIDs(result upstreamItemsResult) {
 	}
 	// Late data only registers independent primary/version members. Response
 	// rewriting would manufacture unproven historical parent/raw-item mappings.
+	var legacyIDs []string
 	for _, item := range result.Items {
 		candidate := mergeResultCandidate(result, item)
 		switch candidate.Identity.Type {
@@ -164,11 +165,10 @@ func (a *App) registerBackgroundIDs(result upstreamItemsResult) {
 				_, _ = a.IDStore.RegisterMergePlaceholder(candidate)
 			}
 		default:
-			if candidate.ItemID != "" {
-				a.IDStore.GetOrCreateVirtualID(candidate.ItemID, result.ServerID)
-			}
+			legacyIDs = append(legacyIDs, candidate.ItemID)
 		}
 	}
+	a.IDStore.GetOrCreateVirtualIDsBatch(result.ServerID, legacyIDs)
 }
 
 // upstreamTask represents a single upstream fetch to be run in parallel.

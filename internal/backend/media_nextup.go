@@ -160,7 +160,6 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 		}
 		if nextEp != nil && a.isServerAllowed(reqCtx, serverID) {
 			items := a.projectNextEpisode(r, nextEp, serverID, &sp)
-			a.overlayLocalUserDataItems(r, items)
 			nextUpItems = append(nextUpItems, items...)
 		}
 	}
@@ -171,6 +170,7 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 		}
 		return
 	}
+	a.overlayLocalUserDataItems(r, nextUpItems)
 	writeJSON(w, http.StatusOK, watchResponsePage(nextUpItems, query))
 }
 

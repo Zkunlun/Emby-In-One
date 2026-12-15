@@ -2,6 +2,7 @@ package backend
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -95,6 +96,20 @@ func NewWatchStore(db *sqliteDB, logger *Logger) (*WatchStore, error) {
 		if err := db.writeParams(`ALTER TABLE user_watch_progress ADD COLUMN hidden_from_resume INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return nil, fmt.Errorf("watch store resume schema: %w", err)
 		}
+	}
+
+	if err := db.withWriteLock(func() error {
+		return db.exec(`
+			CREATE INDEX IF NOT EXISTS idx_watch_user_resume ON user_watch_progress(proxy_user_id, last_played DESC, hidden_from_resume) WHERE position_ticks > 0;
+			CREATE INDEX IF NOT EXISTS idx_watch_user_favorite ON user_watch_progress(proxy_user_id, is_favorite, updated_at DESC);
+			CREATE INDEX IF NOT EXISTS idx_watch_user_played ON user_watch_progress(proxy_user_id, played, last_played DESC);
+			CREATE INDEX IF NOT EXISTS idx_watch_user_series_nextup ON user_watch_progress(proxy_user_id, series_virtual_id, item_type, parent_index_number DESC, index_number DESC);
+			CREATE INDEX IF NOT EXISTS idx_watch_user_type_series_ep ON user_watch_progress(proxy_user_id, item_type, series_name, parent_index_number DESC, index_number DESC);
+			CREATE INDEX IF NOT EXISTS idx_watch_virtual_item ON user_watch_progress(virtual_item_id);
+			CREATE INDEX IF NOT EXISTS idx_media_merge_aliases_virtual ON media_merge_aliases(virtual_id);
+		`)
+	}); err != nil {
+		return nil, fmt.Errorf("watch store indexes: %w", err)
 	}
 
 	// Opening the store must not infer Played from historical positions. Only
@@ -342,7 +357,7 @@ func (ws *WatchStore) GetResumeItems(proxyUserID string, limit int) ([]WatchProg
 	if err := stmt.bindAll(proxyUserID, limit); err != nil {
 		return nil, err
 	}
-	return ws.scanRows(proxyUserID, stmt)
+	return scanWatchRows(proxyUserID, stmt)
 }
 
 // GetFavoriteItems returns all favorited items for a user.
@@ -365,7 +380,7 @@ func (ws *WatchStore) GetFavoriteItems(proxyUserID string) ([]WatchProgress, err
 	if err := stmt.bindAll(proxyUserID); err != nil {
 		return nil, err
 	}
-	return ws.scanRows(proxyUserID, stmt)
+	return scanWatchRows(proxyUserID, stmt)
 }
 
 // GetPlayedItems returns every item the user has marked as played.
@@ -388,7 +403,7 @@ func (ws *WatchStore) GetPlayedItems(proxyUserID string) ([]WatchProgress, error
 	if err := stmt.bindAll(proxyUserID); err != nil {
 		return nil, err
 	}
-	return ws.scanRows(proxyUserID, stmt)
+	return scanWatchRows(proxyUserID, stmt)
 }
 
 // GetResumableItems returns the items the user is part-way through. It is the same
@@ -413,7 +428,7 @@ func (ws *WatchStore) GetResumableItems(proxyUserID string) ([]WatchProgress, er
 	if err := stmt.bindAll(proxyUserID); err != nil {
 		return nil, err
 	}
-	return ws.scanRows(proxyUserID, stmt)
+	return scanWatchRows(proxyUserID, stmt)
 }
 
 // GetProgress returns the watch progress for a specific user+item, or nil if not found.
@@ -435,55 +450,57 @@ func (ws *WatchStore) GetProgress(proxyUserID, virtualItemID string) *WatchProgr
 	if err := stmt.bindAll(proxyUserID, virtualItemID); err != nil {
 		return nil
 	}
-	rows, _ := ws.scanRows(proxyUserID, stmt)
+	rows, _ := scanWatchRows(proxyUserID, stmt)
 	if len(rows) == 0 {
 		return nil
 	}
 	return &rows[0]
 }
 
-// GetNextUpSeries returns one row per series the user has played episodes of,
+const watchProgressBatchChunkSize = 200
 
-// GetProgressBatch returns local rows for the requested virtual IDs. The query is
-// chunked to stay comfortably below SQLite's parameter limit.
-func (ws *WatchStore) GetProgressBatch(proxyUserID string, virtualItemIDs []string) map[string]WatchProgress {
-	result := make(map[string]WatchProgress)
+func distinctWatchProgressIDs(virtualItemIDs []string) []string {
+	ids := make([]string, 0, len(virtualItemIDs))
+	seen := make(map[string]struct{}, len(virtualItemIDs))
+	for _, id := range virtualItemIDs {
+		if _, duplicate := seen[id]; duplicate || id == "" {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// GetProgressBatch reads the current local state with one store/connection lock.
+func (ws *WatchStore) GetProgressBatch(proxyUserID string, virtualItemIDs []string) map[string]*WatchProgress {
+	result := make(map[string]*WatchProgress)
 	if proxyUserID == "" || len(virtualItemIDs) == 0 {
 		return result
 	}
+	ids := distinctWatchProgressIDs(virtualItemIDs)
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
-	const chunkSize = 400
-	for start := 0; start < len(virtualItemIDs); start += chunkSize {
-		end := start + chunkSize
-		if end > len(virtualItemIDs) {
-			end = len(virtualItemIDs)
-		}
-		ids := virtualItemIDs[start:end]
-		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-		query := `SELECT virtual_item_id, server_id, original_item_id, item_type,
-			series_virtual_id, series_original_id, series_name,
-			parent_index_number, index_number, name, production_year, provider_tmdb,
-			position_ticks, runtime_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume
-			FROM user_watch_progress WHERE proxy_user_id = ? AND virtual_item_id IN (` + placeholders + `)`
-		stmt, err := ws.db.prepare(query)
-		if err != nil {
-			continue
-		}
-		args := make([]any, 0, len(ids)+1)
-		args = append(args, proxyUserID)
-		for _, id := range ids {
-			args = append(args, id)
-		}
-		if err := stmt.bindAll(args...); err == nil {
-			if rows, err := ws.scanRows(proxyUserID, stmt); err == nil {
-				for _, row := range rows {
-					result[row.VirtualItemID] = row
-				}
+	_ = ws.db.withWriteLock(func() error {
+		for chunk := range slices.Chunk(ids, watchProgressBatchChunkSize) {
+			placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+			query := "SELECT " + visibleWatchColumns +
+				" FROM user_watch_progress WHERE proxy_user_id = ? AND virtual_item_id IN (" + placeholders + ")"
+			args := make([]any, 1, len(chunk)+1)
+			args[0] = proxyUserID
+			for _, id := range chunk {
+				args = append(args, id)
+			}
+			rows, err := scanWatchProgressQuery(ws.db, proxyUserID, query, args)
+			if err != nil {
+				continue
+			}
+			for i := range rows {
+				result[rows[i].VirtualItemID] = &rows[i]
 			}
 		}
-		stmt.finalize()
-	}
+		return nil
+	})
 	return result
 }
 
@@ -509,7 +526,7 @@ func (ws *WatchStore) GetNextUpSeries(proxyUserID string) ([]WatchProgress, erro
 	if err := stmt.bindAll(proxyUserID); err != nil {
 		return nil, err
 	}
-	all, err := ws.scanRows(proxyUserID, stmt)
+	all, err := scanWatchRows(proxyUserID, stmt)
 	if err != nil {
 		return nil, err
 	}
@@ -556,7 +573,7 @@ func (ws *WatchStore) GetNextUpForSeries(proxyUserID, seriesVirtualID string) *W
 	if err := stmt.bindAll(proxyUserID, seriesVirtualID); err != nil {
 		return nil
 	}
-	rows, _ := ws.scanRows(proxyUserID, stmt)
+	rows, _ := scanWatchRows(proxyUserID, stmt)
 	if len(rows) == 0 {
 		return nil
 	}
@@ -609,7 +626,7 @@ func (ws *WatchStore) DeleteServerData(serverID string) error {
 	return ws.db.writeParams(`DELETE FROM user_watch_progress WHERE server_id = ?`, serverID)
 }
 
-func (ws *WatchStore) scanRows(proxyUserID string, stmt *sqliteStmt) ([]WatchProgress, error) {
+func scanWatchRows(proxyUserID string, stmt *sqliteStmt) ([]WatchProgress, error) {
 	var results []WatchProgress
 	for {
 		hasRow, err := stmt.step()

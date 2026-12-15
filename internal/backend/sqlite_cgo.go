@@ -157,6 +157,18 @@ func (stmt *sqliteStmt) finalize() {
 	}
 }
 
+func (stmt *sqliteStmt) reset() error {
+	resetCode := C.sqlite3_reset(stmt.ptr)
+	bindingsCode := C.sqlite3_clear_bindings(stmt.ptr)
+	if resetCode != 0 {
+		return fmt.Errorf("sqlite reset: %d", int(resetCode))
+	}
+	if bindingsCode != 0 {
+		return fmt.Errorf("sqlite clear bindings: %d", int(bindingsCode))
+	}
+	return nil
+}
+
 func (stmt *sqliteStmt) bindAll(args ...any) error {
 	for i, arg := range args {
 		switch v := arg.(type) {

@@ -45,14 +45,31 @@ func bindLibraryDisplayPreferencesID(item map[string]any) {
 }
 
 func rewriteResponseIDs(value any, serverID string, idStore *IDStore, proxyServerID, proxyUserID string) any {
+	var originalIDs []string
+	walkResponseIDs(value, proxyServerID, proxyUserID, func(id string) string {
+		originalIDs = append(originalIDs, id)
+		return id
+	}, true)
+	if len(originalIDs) == 0 {
+		return value
+	}
+	virtualIDs := idStore.GetOrCreateVirtualIDsBatch(serverID, originalIDs)
+	return walkResponseIDs(value, proxyServerID, proxyUserID, func(id string) string {
+		return virtualIDs[id]
+	}, false)
+}
+
+func walkResponseIDs(value any, proxyServerID, proxyUserID string, resolve func(string) string, collect bool) any {
 	switch typed := value.(type) {
 	case []any:
 		for i := range typed {
-			typed[i] = rewriteResponseIDs(typed[i], serverID, idStore, proxyServerID, proxyUserID)
+			typed[i] = walkResponseIDs(typed[i], proxyServerID, proxyUserID, resolve, collect)
 		}
 		return typed
 	case map[string]any:
-		bindLibraryDisplayPreferencesID(typed)
+		if collect {
+			bindLibraryDisplayPreferencesID(typed)
+		}
 		for key, raw := range typed {
 			switch key {
 			case "ServerId":
@@ -65,13 +82,13 @@ func rewriteResponseIDs(value any, serverID string, idStore *IDStore, proxyServe
 					if proxyUserID != "" {
 						typed[key] = proxyUserID
 					} else if text != "" {
-						typed[key] = idStore.GetOrCreateVirtualID(text, serverID)
+						typed[key] = resolve(text)
 					}
 				}
 				continue
 			case "SessionId", "PlaySessionId":
 				if text, ok := raw.(string); ok && text != "" {
-					typed[key] = idStore.GetOrCreateVirtualID(text, serverID)
+					typed[key] = resolve(text)
 				}
 				continue
 			case "ImageTags", "BackdropImageTags", "ParentBackdropImageTags", "ImageBlurHashes":
@@ -79,7 +96,7 @@ func rewriteResponseIDs(value any, serverID string, idStore *IDStore, proxyServe
 			case "UserData":
 				if block, ok := raw.(map[string]any); ok {
 					if itemID, ok := block["ItemId"].(string); ok && itemID != "" {
-						block["ItemId"] = idStore.GetOrCreateVirtualID(itemID, serverID)
+						block["ItemId"] = resolve(itemID)
 					}
 				}
 				// The UserData block carries a single ID field (ItemId); recursing into it would
@@ -89,23 +106,29 @@ func rewriteResponseIDs(value any, serverID string, idStore *IDStore, proxyServe
 
 			if _, ok := simpleIDFields[key]; ok {
 				if text, ok := raw.(string); ok && text != "" && text != "0" {
-					typed[key] = idStore.GetOrCreateVirtualID(text, serverID)
+					typed[key] = resolve(text)
 				}
 				continue
 			}
 
 			if key == "Trickplay" {
 				if block, ok := raw.(map[string]any); ok {
-					rewritten := map[string]any{}
-					for oldKey, blockValue := range block {
-						rewritten[idStore.GetOrCreateVirtualID(oldKey, serverID)] = blockValue
+					if collect {
+						for oldKey := range block {
+							resolve(oldKey)
+						}
+					} else {
+						rewritten := make(map[string]any, len(block))
+						for oldKey, blockValue := range block {
+							rewritten[resolve(oldKey)] = blockValue
+						}
+						typed[key] = rewritten
 					}
-					typed[key] = rewritten
 				}
 				continue
 			}
 
-			typed[key] = rewriteResponseIDs(raw, serverID, idStore, proxyServerID, proxyUserID)
+			typed[key] = walkResponseIDs(raw, proxyServerID, proxyUserID, resolve, collect)
 		}
 		return typed
 	default:

@@ -3,6 +3,7 @@ package backend
 import (
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -72,15 +73,8 @@ func (ws *WatchStore) readVisibleWatchSQL(scope mediaAccessScope, query string, 
 	defer ws.mu.Unlock()
 	var rows []WatchProgress
 	err := ws.db.withWriteLock(func() error {
-		stmt, err := ws.db.prepare(query)
-		if err != nil {
-			return err
-		}
-		defer stmt.finalize()
-		if err := stmt.bindAll(args...); err != nil {
-			return err
-		}
-		rows, err = ws.scanRows(scope.userID, stmt)
+		var err error
+		rows, err = scanWatchProgressQuery(ws.db, scope.userID, query, args)
 		return err
 	})
 	if err != nil {
@@ -197,7 +191,8 @@ func (ws *WatchStore) GetVisibleProgress(scope mediaAccessScope, virtualItemID s
 	if virtualItemID == "" {
 		return nil, nil
 	}
-	rows, err := ws.visibleWatchRows(scope, "w.virtual_item_id = ?", "", virtualItemID)
+	query, args := visibleProgressQuery(scope, []string{virtualItemID})
+	rows, err := ws.readVisibleWatchSQL(scope, query, args)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
@@ -214,34 +209,13 @@ func (ws *WatchStore) GetVisibleProgressBatch(scope mediaAccessScope, virtualIte
 	if ws == nil || ws.db == nil {
 		return nil, fmt.Errorf("visible watch batch: database unavailable")
 	}
-	ids := make([]string, 0, len(virtualItemIDs))
-	seen := make(map[string]struct{}, len(virtualItemIDs))
-	for _, id := range virtualItemIDs {
-		if id == "" {
-			continue
-		}
-		if _, duplicate := seen[id]; duplicate {
-			continue
-		}
-		seen[id] = struct{}{}
-		ids = append(ids, id)
-	}
+	ids := distinctWatchProgressIDs(virtualItemIDs)
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	err := ws.db.withWriteLock(func() error {
-		const chunkSize = 400
-		for start := 0; start < len(ids); start += chunkSize {
-			end := start + chunkSize
-			if end > len(ids) {
-				end = len(ids)
-			}
-			where, args := visibleWatchWhere(scope)
-			query := "SELECT " + visibleWatchColumns + " FROM " + mergedVisibleWatchTable + " WHERE " + where +
-				" AND w.virtual_item_id IN (" + strings.TrimSuffix(strings.Repeat("?,", end-start), ",") + ")"
-			for _, id := range ids[start:end] {
-				args = append(args, id)
-			}
-			rows, err := ws.scanVisibleWatchBatchChunk(scope.userID, query, args)
+		for chunk := range slices.Chunk(ids, watchProgressBatchChunkSize) {
+			query, args := visibleProgressQuery(scope, chunk)
+			rows, err := scanWatchProgressQuery(ws.db, scope.userID, query, args)
 			if err != nil {
 				return err
 			}
@@ -257,9 +231,25 @@ func (ws *WatchStore) GetVisibleProgressBatch(scope mediaAccessScope, virtualIte
 	return result, nil
 }
 
-// Caller owns WatchStore.mu and db.writeMu; do not acquire either again.
-func (ws *WatchStore) scanVisibleWatchBatchChunk(userID, query string, args []any) ([]WatchProgress, error) {
-	stmt, err := ws.db.prepare(query)
+func visibleProgressQuery(scope mediaAccessScope, ids []string) (string, []any) {
+	placeholders := strings.TrimSuffix(strings.Repeat("(?),", len(ids)), ",")
+	where, watchArgs := visibleWatchWhere(scope)
+	// Keep the outer condition so a raw historical alias cannot act as a
+	// direct lookup key. The inner condition still includes its row if the
+	// canonical item was requested, so it can win the same merge partition.
+	query := "WITH target_ids(id) AS (VALUES " + placeholders + ") SELECT " + visibleWatchColumns +
+		" FROM " + targetedVisibleWatchTable + " WHERE " + where +
+		" AND w.virtual_item_id IN (SELECT id FROM target_ids)"
+	args := make([]any, 0, len(ids)+len(watchArgs))
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	return query, append(args, watchArgs...)
+}
+
+// Caller owns WatchStore.mu and db.writeMu.
+func scanWatchProgressQuery(db *sqliteDB, userID, query string, args []any) ([]WatchProgress, error) {
+	stmt, err := db.prepare(query)
 	if err != nil {
 		return nil, err
 	}
@@ -267,5 +257,5 @@ func (ws *WatchStore) scanVisibleWatchBatchChunk(userID, query string, args []an
 	if err := stmt.bindAll(args...); err != nil {
 		return nil, err
 	}
-	return ws.scanRows(userID, stmt)
+	return scanWatchRows(userID, stmt)
 }

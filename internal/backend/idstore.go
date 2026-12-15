@@ -216,52 +216,134 @@ func (s *IDStore) GetOrCreateVirtualID(originalID, serverID string) string {
 	if originalID == "" {
 		return originalID
 	}
-	key := compositeKey(originalID, serverID)
-	// Fast path: the mapping already exists, so a shared read lock suffices.
 	s.mu.RLock()
 	if s.configuredSources != nil && !s.configuredSources[serverID] {
 		s.mu.RUnlock()
 		return ""
 	}
-	if existing, ok := s.originalToVirtual[key]; ok {
-		s.mu.RUnlock()
+	existing, found := s.lookupOriginalIDLocked(originalID, serverID)
+	s.mu.RUnlock()
+	if found {
 		return existing
 	}
-	s.mu.RUnlock()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.configuredSources != nil && !s.configuredSources[serverID] {
 		return ""
 	}
-	if existing, ok := s.originalToVirtual[key]; ok {
+	if existing, found := s.lookupOriginalIDLocked(originalID, serverID); found {
 		return existing
 	}
-	// A raw item may span multiple exact version identities. Do not manufacture
-	// an unqualified mapping that bypasses their explicit member lookup.
-	if groups := s.mergeState.Items[mergeItemKey{serverID, originalID}]; len(groups) != 0 {
-		if len(groups) == 1 {
-			for id := range groups {
-				return id
-			}
-		}
-		return ""
-	}
-	virtualID := randomHex(16)
-	s.virtualToOriginal[virtualID] = &idEntry{OriginalID: originalID, ServerID: serverID, OtherInstances: []AdditionalInstance{}}
-	s.originalToVirtual[key] = virtualID
-	s.originalIDToVirtual[originalID] = append(s.originalIDToVirtual[originalID], virtualID)
+	virtualID := s.mintOriginalIDLocked(originalID, serverID)
 	if s.db != nil {
-		if err := s.db.writeParams(
-			`INSERT OR IGNORE INTO id_mappings (virtual_id, original_id, server_id) VALUES (?, ?, ?)`,
-			virtualID, originalID, serverID,
-		); err != nil && s.logger != nil {
-			// The in-memory mapping stays authoritative for this process; without the row
-			// every client-held virtual ID for this item turns into a 404 after a restart.
+		if err := s.db.writeParams(insertIDMapping, virtualID, originalID, serverID); err != nil && s.logger != nil {
 			s.logger.Warnf("idstore: persist mapping %s -> %s@%s: %v", virtualID, originalID, serverID, err)
 		}
 	}
 	return virtualID
+}
+
+const insertIDMapping = "INSERT OR IGNORE INTO id_mappings (virtual_id, original_id, server_id) VALUES (?, ?, ?)"
+
+func (s *IDStore) lookupOriginalIDLocked(originalID, serverID string) (string, bool) {
+	if id, ok := s.originalToVirtual[compositeKey(originalID, serverID)]; ok {
+		return id, true
+	}
+	groups := s.mergeState.Items[mergeItemKey{serverID, originalID}]
+	if len(groups) > 1 {
+		// An ambiguous raw ID must be resolved through an explicit version.
+		return "", true
+	}
+	for id := range groups {
+		return id, true
+	}
+	return "", false
+}
+
+func (s *IDStore) mintOriginalIDLocked(originalID, serverID string) string {
+	id := s.nextMergeIDLocked()
+	s.virtualToOriginal[id] = &idEntry{OriginalID: originalID, ServerID: serverID, OtherInstances: []AdditionalInstance{}}
+	s.originalToVirtual[compositeKey(originalID, serverID)] = id
+	s.originalIDToVirtual[originalID] = append(s.originalIDToVirtual[originalID], id)
+	return id
+}
+
+// GetOrCreateVirtualIDsBatch resolves distinct raw IDs with one read lock.
+// Newly issued mappings are written together, using one prepared statement.
+func (s *IDStore) GetOrCreateVirtualIDsBatch(serverID string, originalIDs []string) map[string]string {
+	result := make(map[string]string, len(originalIDs))
+	if len(originalIDs) == 0 {
+		return result
+	}
+	var missing []string
+	s.mu.RLock()
+	if s.configuredSources != nil && !s.configuredSources[serverID] {
+		s.mu.RUnlock()
+		return result
+	}
+	for _, originalID := range originalIDs {
+		if _, seen := result[originalID]; seen || originalID == "" {
+			continue
+		}
+		id, found := s.lookupOriginalIDLocked(originalID, serverID)
+		result[originalID] = id
+		if !found {
+			missing = append(missing, originalID)
+		}
+	}
+	s.mu.RUnlock()
+	if len(missing) == 0 {
+		return result
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.configuredSources != nil && !s.configuredSources[serverID] {
+		clear(result)
+		return result
+	}
+	// Associations may have absorbed a warm mapping as well as created a
+	// missing one while the read lock was released.
+	for originalID := range result {
+		result[originalID], _ = s.lookupOriginalIDLocked(originalID, serverID)
+	}
+	pending := missing[:0]
+	for _, originalID := range missing {
+		if id, found := s.lookupOriginalIDLocked(originalID, serverID); found {
+			result[originalID] = id
+			continue
+		}
+		result[originalID] = s.mintOriginalIDLocked(originalID, serverID)
+		pending = append(pending, originalID)
+	}
+	if s.db == nil || len(pending) == 0 {
+		return result
+	}
+	err := s.db.withWriteTx(func() error {
+		stmt, err := s.db.prepare(insertIDMapping)
+		if err != nil {
+			return err
+		}
+		defer stmt.finalize()
+		for _, originalID := range pending {
+			if err := stmt.bindAll(result[originalID], originalID, serverID); err != nil {
+				return err
+			}
+			if _, err := stmt.step(); err != nil {
+				return err
+			}
+			if err := stmt.reset(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil && s.logger != nil {
+		// Like the single insert, the issued IDs remain valid in this process.
+		s.logger.Warnf("idstore: persist %d mappings for server=%s: %v", len(pending), serverID, err)
+	}
+	return result
 }
 
 func (s *IDStore) AssociateAdditionalInstance(virtualID, originalID, serverID string) {

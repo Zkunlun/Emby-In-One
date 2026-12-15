@@ -49,7 +49,14 @@ func TestNativeHideFromResumePreservesProgress(t *testing.T) {
 func TestNativeResumeVisibilityMigratesPriorWatchRows(t *testing.T) {
 	withTempApp(t, func(app *App, _ http.Handler) {
 		db := app.IDStore.DB()
-		if err := db.writeParams(`ALTER TABLE user_watch_progress DROP COLUMN hidden_from_resume`); err != nil {
+		// Recreate the legacy schema, including the absence of indexes that
+		// depend on the column added by the migration.
+		if err := db.withWriteTx(func() error {
+			return db.exec(`
+				DROP INDEX IF EXISTS idx_watch_user_resume;
+				ALTER TABLE user_watch_progress DROP COLUMN hidden_from_resume;
+			`)
+		}); err != nil {
 			t.Fatal(err)
 		}
 		if err := db.writeParams(`INSERT INTO user_watch_progress (proxy_user_id,virtual_item_id,server_id,position_ticks,last_played)
