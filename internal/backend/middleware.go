@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	allowMethods = "GET, POST, PUT, DELETE, OPTIONS"
+	allowMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
 	allowHeaders = "Content-Type, Authorization, X-Emby-Token, X-MediaBrowser-Token, X-Emby-Authorization, X-Emby-Client, X-Emby-Client-Version, X-Emby-Device-Name, X-Emby-Device-Id"
 )
 

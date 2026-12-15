@@ -21,6 +21,7 @@ type adminUpstreamInput struct {
 	PlaybackMode        *string   `json:"playbackMode"`
 	SpoofClient         *string   `json:"spoofClient"`
 	FollowRedirects     *bool     `json:"followRedirects"`
+	AggregationDisabled *bool     `json:"aggregationDisabled"`
 	ProxyID             *string   `json:"proxyId"`
 	PriorityMetadata    *bool     `json:"priorityMetadata"`
 	CustomUserAgent     *string   `json:"customUserAgent"`
@@ -57,16 +58,18 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 	upstream := make([]map[string]any, 0, len(clients))
 	online := 0
 	for _, client := range clients {
-		if client.Online {
+		isOnline := client.IsOnline()
+		if isOnline {
 			online++
 		}
 		upstream = append(upstream, map[string]any{
-			"id":           client.ID,
-			"index":        client.ServerIndex,
-			"name":         client.Name,
-			"url":          sanitizeUpstreamURL(client.BaseURL),
-			"online":       client.Online,
-			"playbackMode": client.Config.PlaybackMode,
+			"id":                  client.ID,
+			"index":               client.ServerIndex,
+			"name":                client.Name,
+			"url":                 sanitizeUpstreamURL(client.BaseURL),
+			"online":              isOnline,
+			"playbackMode":        client.Config.PlaybackMode,
+			"aggregationDisabled": client.Config.AggregationDisabled,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -88,7 +91,7 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 	clients := a.Upstream.Clients()
 	onlineByIndex := map[int]bool{}
 	for _, client := range clients {
-		onlineByIndex[client.ServerIndex] = client.Online
+		onlineByIndex[client.ServerIndex] = client.IsOnline()
 	}
 	assignedUsers := map[string]int{}
 	if a.UserStore != nil {
@@ -120,6 +123,7 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 			"playbackMode":        upstream.PlaybackMode,
 			"spoofClient":         upstream.SpoofClient,
 			"followRedirects":     upstream.FollowRedirects,
+			"aggregationDisabled": upstream.AggregationDisabled,
 			"proxyId":             valueOrNil(upstream.ProxyID),
 			"priorityMetadata":    upstream.PriorityMetadata,
 			"customUserAgent":     upstream.CustomUserAgent,
@@ -194,6 +198,35 @@ func parsePathUpstream(r *http.Request, cfg *Config) (int, *UpstreamConfig, bool
 		return idx, &cfg.Upstream[idx], true
 	}
 	return -1, nil, false
+}
+
+func (a *App) handleAdminUpstreamAggregation(w http.ResponseWriter, r *http.Request) {
+	a.grantCapacityMu.Lock()
+	defer a.grantCapacityMu.Unlock()
+
+	cfg := a.ConfigStore.Snapshot()
+	index, existing, ok := parsePathUpstream(r, &cfg)
+	if !ok {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	var body struct {
+		AggregationDisabled *bool `json:"aggregationDisabled"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil || body.AggregationDisabled == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "aggregationDisabled must be a boolean"})
+		return
+	}
+	nextCfg := cfg
+	nextCfg.Upstream = append([]UpstreamConfig(nil), cfg.Upstream...)
+	nextCfg.Upstream[index].AggregationDisabled = *body.AggregationDisabled
+	if err := a.commitConfigSettingsOnly(nextCfg); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save aggregation settings"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true, "id": existing.ID, "index": index, "aggregationDisabled": *body.AggregationDisabled,
+	})
 }
 
 func (a *App) validateUpstreamAssignedCapacity(upstream UpstreamConfig, maxConcurrentSubmitted bool) error {

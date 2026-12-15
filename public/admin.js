@@ -236,7 +236,15 @@ createApp({
       return `${name} 的同播数量限制不能低于已授权用户数（已授权 ${e.assigned} 人，提交上限 ${e.limit} 人）。请先减少授权或提高限制。`;
     },
     async refreshCapacity() { await this.readLatest('upstream','/admin/api/upstream', s => { this.upstreamList = s; }); },
-    openAddServer() { this.editID = null; this.editIndex = null; this.serverForm = { name:'', url:'', streamingUrlsText:'', authType:'password', spoofClient:'none', followRedirects:true, proxyId:null, priorityMetadata:false, maxConcurrent:0, customUserAgent:'', customClient:'', customClientVersion:'', customDeviceName:'', customDeviceId:'' }; this.showModal = true; },
+    async toggleServerAggregation(server) { return this.runMutation(async () => {
+      try {
+        await this.api('/admin/api/upstream/' + (server.id || server.index) + '/aggregation', {
+          method:'PATCH', body:JSON.stringify({aggregationDisabled: !server.aggregationDisabled})
+        });
+        await Promise.all([this.refreshServers(), this.refreshDashboard()]);
+      } catch(e) { alert(e.message); }
+    }); },
+    openAddServer() { this.editID = null; this.editIndex = null; this.serverForm = { name:'', url:'', streamingUrlsText:'', authType:'password', spoofClient:'none', followRedirects:true, aggregationDisabled:false, proxyId:null, priorityMetadata:false, maxConcurrent:0, customUserAgent:'', customClient:'', customClientVersion:'', customDeviceName:'', customDeviceId:'' }; this.showModal = true; },
     editServer(s) { this.editID = s.id || s.index; this.editIndex = s.index; this.serverForm = { ...s, maxConcurrent: s.maxConcurrent || 0, streamingUrlsText: (s.streamingUrls && s.streamingUrls.length ? s.streamingUrls : (s.streamingUrl ? [s.streamingUrl] : [])).join('\n'), customUserAgent: s.customUserAgent || '', customClient: s.customClient || '', customClientVersion: s.customClientVersion || '', customDeviceName: s.customDeviceName || '', customDeviceId: s.customDeviceId || '' }; this.showModal = true; },
     async saveServer() { return this.runMutation(async () => {
       if(!Number.isSafeInteger(this.serverForm.maxConcurrent) || this.serverForm.maxConcurrent < 0) { alert('同播数量限制必须为非负整数，0 表示不限'); return; }

@@ -217,3 +217,31 @@ func (a *App) withVisibleWatchScope(reqCtx *RequestContext, onlineOnly bool, rea
 	}
 	return read(scope)
 }
+
+// Filter only the per-request scope. Direct resolution and stored grants remain
+// available for sources that are outside of aggregation.
+func (a *App) aggregatedWatchScopeLocked(scope mediaAccessScope) mediaAccessScope {
+	for _, source := range a.ConfigStore.Snapshot().Upstream {
+		if source.AggregationDisabled {
+			delete(scope.allowed, source.ID)
+		}
+	}
+	eligible := make([]string, 0, len(scope.serverIDs))
+	for _, id := range scope.serverIDs {
+		if scope.allows(id) {
+			eligible = append(eligible, id)
+		}
+	}
+	scope.serverIDs = eligible
+	return scope
+}
+
+func (a *App) resolveWatchBrowseRoute(reqCtx *RequestContext, virtualID string, aggregated bool) (*routeResolution, error) {
+	if !aggregated {
+		return a.resolveAuthorizedRouteID(reqCtx, virtualID)
+	}
+	a.watchLifecycleMu.RLock()
+	defer a.watchLifecycleMu.RUnlock()
+	scope := a.aggregatedWatchScopeLocked(a.mediaAccessScopeLocked(reqCtx))
+	return a.routeForAuthorizedMapping(scope, a.IDStore.ResolveVirtualID(virtualID))
+}

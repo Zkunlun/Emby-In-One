@@ -112,6 +112,17 @@ func (a *App) allowedClients(reqCtx *RequestContext) []*UpstreamClient {
 	return clients
 }
 
+func (a *App) aggregatedClients(reqCtx *RequestContext) []*UpstreamClient {
+	clients := a.allowedClients(reqCtx)
+	aggregated := clients[:0]
+	for _, client := range clients {
+		if !client.Config.AggregationDisabled {
+			aggregated = append(aggregated, client)
+		}
+	}
+	return aggregated
+}
+
 // isServerAllowed checks whether the current user is allowed to access the
 // upstream server with the given ID. Admin users may access every server;
 // regular users may access only servers explicitly listed in AllowedServers.

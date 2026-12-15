@@ -271,11 +271,17 @@ func (a *App) readCountsScopeLocked(scope mediaAccessScope) (map[string]int64, s
 	}
 	clients := make([]*UpstreamClient, 0, len(scope.serverIDs))
 	for _, id := range scope.serverIDs {
+		if configured[id].AggregationDisabled {
+			continue
+		}
 		client := a.Upstream.ClientByID(id)
 		if client == nil {
 			return nil, "COUNTS_UNAVAILABLE", nil
 		}
 		clients = append(clients, client)
+	}
+	if len(clients) == 0 {
+		return empty, "", nil
 	}
 	var cache *countsCache
 	if a.mediaCounts != nil {

@@ -53,7 +53,7 @@ func (a *App) handleLibrarySelectableRemoteLibraries(w http.ResponseWriter, r *h
 
 func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, upstreamPath string) {
 	reqCtx := requestContextFrom(r.Context())
-	onlineClients := a.allowedClients(reqCtx)
+	onlineClients := a.aggregatedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
 	multiSource := len(onlineClients) > 1
 	hidden := a.hiddenLibrariesFor(reqCtx)
@@ -82,7 +82,7 @@ func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, up
 
 func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
-	clients := a.allowedClients(reqCtx)
+	clients := a.aggregatedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
 	hidden := a.hiddenLibrariesFor(reqCtx)
 
@@ -105,11 +105,27 @@ func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) 
 
 func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endpoint string) {
 	reqCtx := requestContextFrom(r.Context())
-	clients := a.allowedClients(reqCtx)
+	clients := a.aggregatedClients(reqCtx)
+	baseQuery := r.URL.Query()
+	parent := firstQueryValue(baseQuery, "ParentId", "parentId", "parentid")
+	if parent != "" && !isRootMediaParent(parent) {
+		resolved, ok := a.resolveRequestRouteID(w, r, parent)
+		if !ok {
+			return
+		}
+		if resolved == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"Items": []any{}, "TotalRecordCount": 0, "StartIndex": 0})
+			return
+		}
+		clients = []*UpstreamClient{resolved.Client}
+		baseQuery.Del("parentId")
+		baseQuery.Del("parentid")
+		baseQuery.Set("ParentId", resolved.OriginalID)
+	}
 	cfg := a.ConfigStore.Snapshot()
 
 	groups := fanOutClients(clients, func(c *UpstreamClient) []map[string]any {
-		query := cloneValues(r.URL.Query())
+		query := cloneValues(baseQuery)
 		query.Set("UserId", c.clientUserID())
 		if hasBatchIDQuery(query) {
 			translated, ok := translateBatchIDQueryForServer(query, c.ID, a.IDStore)
@@ -374,7 +390,7 @@ func normalizeSearchHintIDs(items []map[string]any) []map[string]any {
 
 func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
-	clients := a.allowedClients(reqCtx)
+	clients := a.aggregatedClients(reqCtx)
 
 	// SearchHints is an optional upstream compatibility surface. A successful
 	// but empty/unrecognized response is not conclusive evidence that /Items

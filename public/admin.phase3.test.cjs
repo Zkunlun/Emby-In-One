@@ -33,6 +33,16 @@ function fixture() {
 }
 async function settle() { await Promise.resolve(); await Promise.resolve(); }
 
+test('aggregation toggle patches only the server switch and refreshes both lists', async () => {
+  const { ui } = fixture();
+  const requests = [];
+  ui.api = async (path, options) => requests.push([path, options.method, JSON.parse(options.body)]);
+  ui.refreshServers = async () => requests.push('servers');
+  ui.refreshDashboard = async () => requests.push('dashboard');
+  await ui.toggleServerAggregation({id:'source', aggregationDisabled:false});
+  assert.deepEqual(requests, [['/admin/api/upstream/source/aggregation', 'PATCH', {aggregationDisabled:true}], 'servers', 'dashboard']);
+});
+
 test('one in-flight server save issues only one HTTP write', async () => {
   const { ui } = fixture();
   const d = deferred();

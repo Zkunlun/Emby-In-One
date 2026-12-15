@@ -128,6 +128,7 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 	// No SeriesId: compute for all series the user is watching
 	var seriesList []WatchProgress
 	err := a.withVisibleWatchScope(reqCtx, true, func(scope mediaAccessScope) error {
+		scope = a.aggregatedWatchScopeLocked(scope)
 		var err error
 		seriesList, err = a.WatchStore.GetVisibleNextUpSeries(scope)
 		return err
@@ -145,7 +146,7 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 	var nextUpItems []map[string]any
 	attempted, confirmed := 0, 0
 	for _, sp := range seriesList {
-		resolved, err := a.resolveAuthorizedRouteID(reqCtx, sp.SeriesVirtualID)
+		resolved, err := a.resolveWatchBrowseRoute(reqCtx, sp.SeriesVirtualID, true)
 		if err != nil || resolved == nil {
 			continue
 		}

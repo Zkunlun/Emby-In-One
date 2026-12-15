@@ -78,7 +78,12 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 		prepareNativeItemSort(query)
 	}
 	reqCtx := requestContextFrom(r.Context())
-	clients := a.allowedClients(reqCtx)
+	var clients []*UpstreamClient
+	if hasBatchItemIDs(query) {
+		clients = a.allowedClients(reqCtx)
+	} else {
+		clients = a.aggregatedClients(reqCtx)
+	}
 
 	cfg := a.ConfigStore.Snapshot()
 	globalTimeout := time.Duration(cfg.Timeouts.Global) * time.Millisecond
@@ -328,7 +333,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 	}
 	clearRootMediaParent(query)
 	reqCtx := requestContextFrom(r.Context())
-	clients := a.allowedClients(reqCtx)
+	clients := a.aggregatedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
 	globalTimeout := time.Duration(cfg.Timeouts.Global) * time.Millisecond
 	if globalTimeout <= 0 {
@@ -466,7 +471,7 @@ func removePathScopedItemsUserQuery(query url.Values) {
 }
 
 func (a *App) fetchItemsAcrossUpstreams(ctx context.Context, reqCtx *RequestContext, pathTemplate string, query url.Values, body any) []upstreamItemsResult {
-	clients := a.allowedClients(reqCtx)
+	clients := a.aggregatedClients(reqCtx)
 	if len(clients) == 0 {
 		return nil
 	}
@@ -774,7 +779,7 @@ func clearRootMediaParent(query url.Values) {
 // authorized sources becomes 502. Empty successful pages and zero accessible
 // online sources retain their existing successful empty-list contract.
 func (a *App) failAllMediaListUpstreams(w http.ResponseWriter, r *http.Request, successful []upstreamItemsResult) bool {
-	if len(successful) > 0 || len(a.allowedClients(requestContextFrom(r.Context()))) == 0 {
+	if len(successful) > 0 || len(a.aggregatedClients(requestContextFrom(r.Context()))) == 0 {
 		return false
 	}
 	if r.Context().Err() != nil {

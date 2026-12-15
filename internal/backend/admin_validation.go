@@ -520,6 +520,9 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 		if body.FollowRedirects != nil {
 			dst.FollowRedirects = *body.FollowRedirects
 		}
+		if body.AggregationDisabled != nil {
+			dst.AggregationDisabled = *body.AggregationDisabled
+		}
 		if body.ProxyID != nil {
 			dst.ProxyID = strings.TrimSpace(*body.ProxyID)
 		}
@@ -572,6 +575,9 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 	}
 	if body.FollowRedirects != nil {
 		dst.FollowRedirects = *body.FollowRedirects
+	}
+	if body.AggregationDisabled != nil {
+		dst.AggregationDisabled = *body.AggregationDisabled
 	}
 	if body.ProxyID != nil {
 		dst.ProxyID = strings.TrimSpace(*body.ProxyID)

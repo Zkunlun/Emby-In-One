@@ -86,6 +86,9 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 	}
 	var items []WatchProgress
 	err := a.withVisibleWatchScope(reqCtx, true, func(scope mediaAccessScope) error {
+		if parentID == "" {
+			scope = a.aggregatedWatchScopeLocked(scope)
+		}
 		var err error
 		items, err = a.WatchStore.GetVisibleResumeCandidates(scope, a.IDStore.CanonicalMergeID(parentID))
 		return err
@@ -95,7 +98,7 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "Failed to read resume state"})
 		return
 	}
-	enriched, metadataUnavailable := a.enrichWatchItems(r, reqCtx, items)
+	enriched, metadataUnavailable := a.enrichWatchItems(r, reqCtx, items, parentID == "")
 	if metadataUnavailable {
 		if r.Context().Err() == nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream resume metadata unavailable"})
@@ -108,7 +111,7 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 // enrichWatchItems fetches fresh metadata from upstream for a list of WatchProgress items,
 // groups by server, batch-fetches via GET /Items?Ids=..., overlays local UserData.
 // When a recorded server is offline, items are remapped to an online OtherInstance via IDStore.
-func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []WatchProgress) ([]map[string]any, bool) {
+func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []WatchProgress, aggregated bool) ([]map[string]any, bool) {
 
 	// Group by server ID, remapping offline servers to online alternatives
 	type serverGroup struct {
@@ -117,7 +120,7 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 	}
 	groups := map[string]*serverGroup{}
 	for i := range items {
-		resolved, err := a.resolveAuthorizedRouteID(reqCtx, items[i].VirtualItemID)
+		resolved, err := a.resolveWatchBrowseRoute(reqCtx, items[i].VirtualItemID, aggregated)
 		if err != nil || resolved == nil {
 			continue // all instances offline
 		}
@@ -143,7 +146,7 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 	attempted, confirmed := 0, 0
 	for serverID, g := range groups {
 		client := a.Upstream.ClientByID(serverID)
-		if client == nil || !client.IsOnline() || !a.isServerAllowed(reqCtx, serverID) {
+		if client == nil || !client.IsOnline() || (aggregated && client.Config.AggregationDisabled) || !a.isServerAllowed(reqCtx, serverID) {
 			continue
 		}
 		q := url.Values{}
