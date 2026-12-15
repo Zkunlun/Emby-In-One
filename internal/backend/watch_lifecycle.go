@@ -371,7 +371,7 @@ func (a *App) finishCleanupLocked(op watchCleanupOperation) error {
 		a.markCleanupRevisions(op.Users)
 		a.playbackRoutes.RemoveLifecycle("", op.Target)
 		a.PlaybackLimiter.RemoveLifecycle("", op.Target)
-		a.IDStore.removeActiveSource(op.Target)
+		a.IDStore.removeSourceRoutingHints(op.Target)
 		a.invalidateUpstreamLibraryCache(op.Target)
 	} else if op.Kind == "user_delete" || op.ClearUser {
 		a.watchPlayback.cleanLifecycle(op.Target, "", false)
@@ -657,9 +657,10 @@ func (m *AuthManager) revokeUsersDurably(userIDs []string) error {
 	return m.revokeMatchingTokens(func(info tokenInfo) bool { return selected[info.UserID] })
 }
 
-func (s *IDStore) removeActiveSource(source string) {
+func (s *IDStore) removeSourceRoutingHints(source string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.prunePrimaryPosterSourceLocked(source)
 	for id, active := range s.activeStreamServer {
 		if active.ServerID == source {
 			delete(s.activeStreamServer, id)

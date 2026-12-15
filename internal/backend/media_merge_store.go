@@ -727,6 +727,19 @@ func (s *IDStore) publishMergeGroupLocked(group *mergeStoredGroup, absorbed []st
 	}
 	for _, id := range absorbed {
 		delete(s.mergeState.Groups, id)
+		if absorbedTags := s.primaryPosterTags[id]; len(absorbedTags) > 0 {
+			tags := s.primaryPosterTags[group.VirtualID]
+			if tags == nil {
+				tags = make(map[string]string, len(absorbedTags))
+				s.primaryPosterTags[group.VirtualID] = tags
+			}
+			for server, tag := range absorbedTags {
+				if _, observed := tags[server]; !observed {
+					tags[server] = tag
+				}
+			}
+			delete(s.primaryPosterTags, id)
+		}
 	}
 	copy := cloneMergeGroup(group)
 	s.mergeState.Groups[copy.VirtualID] = copy

@@ -682,6 +682,40 @@ func (a *App) streamItemImageDirect(w http.ResponseWriter, r *http.Request, cand
 	writeImageStreamResponse(w, r, resp, imageQuery)
 }
 
+func (a *App) prioritizePrimaryPoster(candidates []seriesInstance, virtualID string, query url.Values) {
+	tags := a.IDStore.PrimaryPosterTags(virtualID)
+	requested := query.Get("tag")
+	if requested == "" {
+		requested = query.Get("Tag")
+	}
+	selected := -1
+	if requested != "" {
+		for i, candidate := range candidates {
+			if tags[candidate.ServerID] == requested {
+				selected = i
+				break
+			}
+		}
+	}
+	if first, known := tags[candidates[0].ServerID]; selected < 0 && known && first == "" {
+		cfg := a.ConfigStore.Snapshot()
+		order := make(map[string]int, len(cfg.Upstream))
+		for i, server := range cfg.Upstream {
+			order[server.ID] = i
+		}
+		for i, candidate := range candidates {
+			if tags[candidate.ServerID] != "" && (selected < 0 || order[candidate.ServerID] < order[candidates[selected].ServerID]) {
+				selected = i
+			}
+		}
+	}
+	if selected > 0 {
+		poster := candidates[selected]
+		copy(candidates[1:selected+1], candidates[:selected])
+		candidates[0] = poster
+	}
+}
+
 func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
 	var resolved *routeResolution
@@ -714,6 +748,9 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	imageQuery := cloneValues(r.URL.Query())
 	imageQuery.Del("api_key")
 	imageQuery.Del("ApiKey")
+	if len(candidates) > 1 && strings.EqualFold(imageType, "Primary") && (imageIndex == "" || imageIndex == "0") {
+		a.prioritizePrimaryPoster(candidates, r.PathValue("itemId"), imageQuery)
+	}
 
 	conditionalHeaders := imageForwardConditionalHeaders(r.Header)
 	if r.Method == http.MethodHead || len(conditionalHeaders) > 0 {

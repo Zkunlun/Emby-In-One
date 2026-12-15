@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"sort"
 	"time"
 )
 
@@ -152,6 +153,18 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 			}
 		}
 	}
+	order := make(map[string]int, len(cfg.Upstream))
+	for rank, server := range cfg.Upstream {
+		order[server.ID] = rank
+	}
+	sort.SliceStable(results, func(i, j int) bool {
+		left, right := results[i], results[j]
+		if left.ServerID == right.ServerID {
+			return mergeWireItemID(left.Items[0]) < mergeWireItemID(right.Items[0])
+		}
+		return order[left.ServerID] < order[right.ServerID]
+	})
+	var posters []mergePosterObservation
 	var base map[string]any
 	baseServer := ""
 	var sources []any
@@ -160,6 +173,7 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 			continue
 		}
 		raw := result.Items[0]
+		posters = append(posters, mergePosterObservation{id: id, server: result.ServerID, item: raw})
 		projected := a.projectMergeItem(raw, result.ServerID, id, a.clientFacingUserIDFor(r))
 		if projected == nil {
 			continue
@@ -192,6 +206,7 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 		base["MediaSources"] = mergeProjectedSources(sources)
 		base["MediaSourceCount"] = len(asItems(base["MediaSources"]))
 	}
+	a.completeMergePosters(reqCtx, order, posters, func(string) map[string]any { return base })
 	a.overlayLocalUserData(r, id, base)
 	writeJSON(w, http.StatusOK, base)
 }

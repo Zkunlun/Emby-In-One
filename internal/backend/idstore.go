@@ -3,6 +3,7 @@ package backend
 import (
 	"crypto/rand"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -58,6 +59,7 @@ type IDStore struct {
 	activeStreamServer  map[string]activeStreamEntry // virtualItemID → last-chosen server
 	configuredSources   map[string]bool              // nil for standalone/internal stores; production is explicit.
 	mergeState          mergeStoreState
+	primaryPosterTags   map[string]map[string]string
 	closed              bool
 }
 
@@ -76,6 +78,7 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
 		originalIDToVirtual: map[string][]string{},
 		activeStreamServer:  map[string]activeStreamEntry{},
 		mergeState:          emptyMergeStoreState(),
+		primaryPosterTags:   make(map[string]map[string]string),
 	}
 
 	dbPath := filepath.Join(dataDir, "mappings.db")
@@ -346,6 +349,46 @@ func (s *IDStore) GetOrCreateVirtualIDsBatch(serverID string, originalIDs []stri
 	return result
 }
 
+// RecordPrimaryPosterTag stores an observed tag, including an explicit absence.
+func (s *IDStore) RecordPrimaryPosterTag(virtualID, serverID, tag string) {
+	s.mu.RLock()
+	id := s.canonicalMergeIDLocked(virtualID)
+	current, observed := s.primaryPosterTags[id][serverID]
+	s.mu.RUnlock()
+	if observed && current == tag {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id = s.canonicalMergeIDLocked(virtualID)
+	if s.virtualToOriginal[id] == nil || !s.sourceAllowedForMergeLocked(serverID) {
+		return
+	}
+	tags := s.primaryPosterTags[id]
+	if tags == nil {
+		tags = make(map[string]string)
+		s.primaryPosterTags[id] = tags
+	}
+	tags[serverID] = tag
+}
+
+// PrimaryPosterTags returns a detached snapshot for image routing.
+func (s *IDStore) PrimaryPosterTags(virtualID string) map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return maps.Clone(s.primaryPosterTags[s.canonicalMergeIDLocked(virtualID)])
+}
+
+func (s *IDStore) prunePrimaryPosterSourceLocked(serverID string) {
+	for id, tags := range s.primaryPosterTags {
+		delete(tags, serverID)
+		if len(tags) == 0 || s.virtualToOriginal[id] == nil {
+			delete(s.primaryPosterTags, id)
+		}
+	}
+}
+
 func (s *IDStore) AssociateAdditionalInstance(virtualID, originalID, serverID string) {
 	if virtualID == "" || originalID == "" {
 		return
@@ -613,6 +656,7 @@ func (s *IDStore) RemoveByServerIDPreservingInstances(serverID string) (ServerRe
 		}
 	}
 	s.publishMergeRemovalLocked(mergeRemoval)
+	s.prunePrimaryPosterSourceLocked(serverID)
 	s.rebuildIndexesLocked()
 	return result, nil
 }

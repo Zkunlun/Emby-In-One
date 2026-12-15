@@ -542,11 +542,13 @@ func (a *App) mergeHTTPItems(results []upstreamItemsResult, clientUserID string,
 	merged := []map[string]any{}
 	seen := map[string]int{}
 	servers := map[string]string{}
+	var posters []mergePosterObservation
 	for _, unit := range units {
 		if unit.VirtualID == "" || (reqCtx != nil && !a.isServerAllowed(reqCtx, unit.ServerID)) {
 			continue
 		}
 		id := a.IDStore.CanonicalMergeID(unit.VirtualID)
+		posters = append(posters, mergePosterObservation{id: id, server: unit.ServerID, item: unit.Item})
 		item := a.projectMergeItem(unit.Item, unit.ServerID, id, clientUserID)
 		if item == nil {
 			continue
@@ -572,6 +574,12 @@ func (a *App) mergeHTTPItems(results []upstreamItemsResult, clientUserID string,
 		servers[id] = unit.ServerID
 		merged = append(merged, item)
 	}
+	a.completeMergePosters(reqCtx, order, posters, func(id string) map[string]any {
+		if index, ok := seen[id]; ok {
+			return merged[index]
+		}
+		return nil
+	})
 	return merged
 }
 
