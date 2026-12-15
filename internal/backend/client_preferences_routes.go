@@ -222,7 +222,7 @@ func (v preferenceMediaVisibility) filterObject(object map[string]any) {
 	for key, value := range object {
 		if v.hasBlockedReference(key) {
 			delete(object, key)
-		} else if filtered, keep := v.filterValue(value, v.ids != nil && isPreferenceLibraryList(key)); keep {
+		} else if filtered, keep := v.filterValue(value, v.ids != nil && isPreferenceLibraryList(key), false); keep {
 			object[key] = filtered
 		} else {
 			delete(object, key)
@@ -230,7 +230,7 @@ func (v preferenceMediaVisibility) filterObject(object map[string]any) {
 	}
 }
 
-func (v preferenceMediaVisibility) filterValue(value any, requireMapping bool) (any, bool) {
+func (v preferenceMediaVisibility) filterValue(value any, requireMapping, inSlice bool) (any, bool) {
 	switch data := value.(type) {
 	case map[string]any:
 		if requireMapping {
@@ -238,9 +238,9 @@ func (v preferenceMediaVisibility) filterValue(value any, requireMapping bool) (
 		}
 		v.filterObject(data)
 	case []any:
-		filtered := data[:0]
+		filtered := make([]any, 0, len(data))
 		for _, entry := range data {
-			if entry, keep := v.filterValue(entry, requireMapping); keep {
+			if entry, keep := v.filterValue(entry, requireMapping, true); keep {
 				filtered = append(filtered, entry)
 			}
 		}
@@ -250,7 +250,7 @@ func (v preferenceMediaVisibility) filterValue(value any, requireMapping bool) (
 			if strings.HasPrefix(strings.TrimSpace(data), "[") {
 				var entries []any
 				if json.Unmarshal([]byte(data), &entries) == nil {
-					filtered, _ := v.filterValue(entries, requireMapping)
+					filtered, _ := v.filterValue(entries, requireMapping, false)
 					payload, _ := json.Marshal(filtered)
 					return string(payload), true
 				}
@@ -263,7 +263,7 @@ func (v preferenceMediaVisibility) filterValue(value any, requireMapping bool) (
 						kept = append(kept, id)
 					}
 				}
-				if requireMapping || len(kept) > 0 {
+				if len(kept) > 0 || (requireMapping && !inSlice) {
 					return strings.Join(kept, ","), true
 				}
 			}

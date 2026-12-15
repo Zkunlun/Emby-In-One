@@ -107,3 +107,60 @@ func TestNativeClientPreferencesScopeAndPartial(t *testing.T) {
 		}
 	})
 }
+
+func TestNativeClientPreferencesPrunesArrayElementsWithoutEmptyPlaceholders(t *testing.T) {
+	first := newFilterStub(t, nil)
+	second := newFilterStub(t, nil)
+	withTempAppConfig(t, dualUpstreamConfig(first.server.URL, second.server.URL), func(app *App, handler http.Handler) {
+		clients := app.Upstream.Clients()
+		admin := loginToken(t, handler, "secret")
+		if rr := doJSONRequest(t, handler, http.MethodPost, "/admin/api/users", map[string]any{
+			"username":       "one",
+			"password":       "fixture123",
+			"allowedServers": []string{clients[0].ID},
+		}, admin); rr.Code != http.StatusCreated {
+			t.Fatalf("create restricted user status = %d body=%s", rr.Code, rr.Body.String())
+		}
+		token := loginTokenAs(t, handler, "one", "fixture123")
+		userID := app.Auth.ValidateToken(token).UserID
+		visible := app.IDStore.GetOrCreateVirtualID("visible", clients[0].ID)
+		hidden := app.IDStore.GetOrCreateVirtualID("hidden", clients[0].ID)
+		forbidden := app.IDStore.GetOrCreateVirtualID("forbidden", clients[1].ID)
+		if err := app.HiddenLibraries.SetServerHidden(userID, clients[0].ID, []string{"hidden"}); err != nil {
+			t.Fatal(err)
+		}
+
+		prefs := "/emby/DisplayPreferences/usersettings"
+		if rr := doJSONRequest(t, handler, http.MethodPost, prefs+"?client=web-array", map[string]any{
+			"CustomPrefs": map[string]any{
+				"OrderedViews": []any{visible, hidden, forbidden},
+				"LatestItems":  `["` + visible + `","` + hidden + `","` + forbidden + `"]`,
+				"AllBlocked":   []any{hidden, forbidden},
+			},
+		}, token); rr.Code != http.StatusNoContent {
+			t.Fatalf("save array preferences status = %d", rr.Code)
+		}
+
+		rr := doJSONRequest(t, handler, http.MethodGet, prefs+"?client=web-array", nil, token)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("get array preferences status = %d", rr.Code)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		custom, _ := body["CustomPrefs"].(map[string]any)
+		ordered, _ := custom["OrderedViews"].([]any)
+		if len(ordered) != 1 || ordered[0] != visible {
+			t.Fatalf("OrderedViews = %#v, want [%q]", ordered, visible)
+		}
+		latestStr, _ := custom["LatestItems"].(string)
+		if latestStr != `["`+visible+`"]` {
+			t.Fatalf("LatestItems = %q, want [visible] without empty strings", latestStr)
+		}
+		allBlocked, _ := custom["AllBlocked"].([]any)
+		if len(allBlocked) != 0 {
+			t.Fatalf("AllBlocked = %#v, want empty slice", allBlocked)
+		}
+	})
+}
