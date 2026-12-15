@@ -644,6 +644,29 @@ func TestUserItemsFilterAsksForSortFields(t *testing.T) {
 	})
 }
 
+func TestPrepareLocalUserFilterStripsCaseVariantPagingKeys(t *testing.T) {
+	stub := newFilterStub(t, []map[string]any{
+		filterStubItem("movie-a", "Alpha", "lib-1", 2001, filterStubUserData(false, false, 0)),
+	})
+
+	withTempAppConfig(t, singleUpstreamConfig(stub.server.URL), func(app *App, handler http.Handler) {
+		serverID := app.Upstream.Clients()[0].ID
+		userToken := createRegularUser(t, handler)
+		favoriteLocally(t, handler, app, userToken, app.IDStore.GetOrCreateVirtualID("movie-a", serverID))
+
+		rr := doJSONRequest(t, handler, http.MethodGet,
+			"/Users/"+app.Auth.ProxyUserID()+"/Items?Filters=IsFavorite&startindex=10&limit=5",
+			nil, userToken)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d body=%s", rr.Code, rr.Body.String())
+		}
+		forwarded := stub.lastItemRequest(t)
+		if forwarded.Has("startindex") || forwarded.Has("limit") || forwarded.Get("StartIndex") != "0" || forwarded.Get("Limit") != "5000" {
+			t.Fatalf("forwarded paging query retained lowercase keys: %v", forwarded)
+		}
+	})
+}
+
 func filterNoticeLogged(app *App, value string) bool {
 	for _, entry := range app.Logger.Entries(0) {
 		if entry.Level == "warn" && strings.Contains(entry.Message, value) {

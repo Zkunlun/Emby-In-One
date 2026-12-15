@@ -157,6 +157,7 @@ func (a *App) prepareLocalUserFilter(w http.ResponseWriter, r *http.Request, val
 	}
 	f.stripFrom(values)
 	// What comes back is a candidate set, not the answer.
+	deleteQueryKeysInsensitive(values, "StartIndex", "Limit")
 	values.Set("StartIndex", "0")
 	values.Set("Limit", strconv.Itoa(localFilterScanLimit))
 	ensureSortFields(values)
@@ -174,11 +175,23 @@ func (a *App) localUserStateIntersect(w http.ResponseWriter, r *http.Request, va
 		return f, false
 	}
 	f.stripFrom(values)
+	deleteQueryKeysInsensitive(values, "StartIndex", "Limit")
 	values.Set("StartIndex", "0")
 	values.Set("Limit", strconv.Itoa(maxBatchIDCount))
 	ensureSortFields(values)
 	prepareNativeItemSort(values)
 	return f, true
+}
+
+func deleteQueryKeysInsensitive(values url.Values, targets ...string) {
+	for key := range values {
+		for _, target := range targets {
+			if strings.EqualFold(key, target) {
+				values.Del(key)
+				break
+			}
+		}
+	}
 }
 
 // isRegularProxyUser reports whether the request carries a non-admin proxy user,
