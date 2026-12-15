@@ -511,6 +511,7 @@ func (a *App) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 			"searchGracePeriod":   cfg.Timeouts.SearchGracePeriod,
 			"metadataGracePeriod": cfg.Timeouts.MetadataGracePeriod,
 			"latestGracePeriod":   cfg.Timeouts.LatestGracePeriod,
+			"streamIdle":          cfg.Timeouts.StreamIdle,
 		},
 	})
 }
@@ -583,14 +584,14 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 	}
 	for _, key := range positiveTimeoutKeys {
 		if raw, ok := body.Timeouts[key]; ok {
-			if parsed, ok := toPositiveInt(raw); ok {
+			if parsed, ok := toTimeoutInt(raw); ok {
 				assignTimeout(&nextCfg.Timeouts, key, parsed)
 			}
 		}
 	}
 	for _, key := range nonNegativeTimeoutKeys {
 		if raw, ok := body.Timeouts[key]; ok {
-			if parsed, ok := toNonNegativeInt(raw); ok {
+			if parsed, ok := toTimeoutInt(raw); ok {
 				assignTimeout(&nextCfg.Timeouts, key, parsed)
 			}
 		}

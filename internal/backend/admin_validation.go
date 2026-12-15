@@ -353,10 +353,10 @@ const (
 )
 
 // positiveTimeoutKeys must be at least 1 ms. The grace periods additionally accept
-// 0, which disables the grace timer.
+// 0, as does the optional stream idle watchdog.
 var (
 	positiveTimeoutKeys    = []string{"api", "global", "login", "healthCheck", "healthInterval"}
-	nonNegativeTimeoutKeys = []string{"searchGracePeriod", "metadataGracePeriod", "latestGracePeriod"}
+	nonNegativeTimeoutKeys = []string{"searchGracePeriod", "metadataGracePeriod", "latestGracePeriod", "streamIdle"}
 )
 
 // assignTimeout copies one panel-supplied timeout override into the config.
@@ -376,6 +376,8 @@ func assignTimeout(timeouts *TimeoutsConfig, key string, value int) {
 		timeouts.SearchGracePeriod = value
 	case "metadataGracePeriod":
 		timeouts.MetadataGracePeriod = value
+	case "streamIdle":
+		timeouts.StreamIdle = value
 	case "latestGracePeriod":
 		timeouts.LatestGracePeriod = value
 	}
@@ -399,6 +401,7 @@ func validateTimeouts(timeouts TimeoutsConfig) error {
 		{"searchGracePeriod", timeouts.SearchGracePeriod, 0, maxGraceMillis},
 		{"metadataGracePeriod", timeouts.MetadataGracePeriod, 0, maxGraceMillis},
 		{"latestGracePeriod", timeouts.LatestGracePeriod, 0, maxGraceMillis},
+		{"streamIdle", timeouts.StreamIdle, 0, maxTimeoutMillis},
 	}
 	for _, check := range checks {
 		if check.value < check.minValue || check.value > check.maxValue {
@@ -620,42 +623,16 @@ func applyDeclaredAuthType(dst *UpstreamConfig, body adminUpstreamInput) {
 	}
 }
 
-func toPositiveInt(raw any) (int, bool) {
+func toTimeoutInt(raw any) (int, bool) {
 	switch value := raw.(type) {
 	case float64:
-		if value > 0 {
-			return int(value), true
-		}
+		return int(value), true
 	case string:
 		parsed, err := strconv.Atoi(strings.TrimSpace(value))
-		if err == nil && parsed > 0 {
-			return parsed, true
-		}
+		return parsed, err == nil
 	case json.Number:
-		parsed, err := value.Int64()
-		if err == nil && parsed > 0 {
-			return int(parsed), true
-		}
-	}
-	return 0, false
-}
-
-func toNonNegativeInt(raw any) (int, bool) {
-	switch value := raw.(type) {
-	case float64:
-		if value >= 0 {
-			return int(value), true
-		}
-	case string:
-		parsed, err := strconv.Atoi(strings.TrimSpace(value))
-		if err == nil && parsed >= 0 {
-			return parsed, true
-		}
-	case json.Number:
-		parsed, err := value.Int64()
-		if err == nil && parsed >= 0 {
-			return int(parsed), true
-		}
+		parsed, err := strconv.Atoi(string(value))
+		return parsed, err == nil
 	}
 	return 0, false
 }

@@ -43,6 +43,7 @@ type TimeoutsConfig struct {
 	Login               int
 	HealthCheck         int
 	HealthInterval      int
+	StreamIdle          int // Media read idle limit in milliseconds (0 disables it).
 	SearchGracePeriod   int // 搜索/批量聚合宽恕期 (ms)，默认 3000
 	MetadataGracePeriod int // 元数据多实例获取宽恕期 (ms)，默认 3000
 	LatestGracePeriod   int // 最新添加宽恕期 (ms)，0=禁用
@@ -491,6 +492,8 @@ func assignSectionField(cfg *Config, section, key, value string) {
 			cfg.Timeouts.SearchGracePeriod = parseIntValue(value)
 		case "metadataGracePeriod":
 			cfg.Timeouts.MetadataGracePeriod = parseIntValue(value)
+		case "streamIdle":
+			cfg.Timeouts.StreamIdle = parseIntValue(value)
 		case "latestGracePeriod":
 			cfg.Timeouts.LatestGracePeriod = parseIntValue(value)
 		}
@@ -596,7 +599,8 @@ func renderConfigYAML(cfg *Config) string {
 	fmt.Fprintf(&b, "  healthInterval: %d\n", cfg.Timeouts.HealthInterval)
 	fmt.Fprintf(&b, "  searchGracePeriod: %d\n", cfg.Timeouts.SearchGracePeriod)
 	fmt.Fprintf(&b, "  metadataGracePeriod: %d\n", cfg.Timeouts.MetadataGracePeriod)
-	fmt.Fprintf(&b, "  latestGracePeriod: %d\n\n", cfg.Timeouts.LatestGracePeriod)
+	fmt.Fprintf(&b, "  latestGracePeriod: %d\n", cfg.Timeouts.LatestGracePeriod)
+	fmt.Fprintf(&b, "  streamIdle: %d\n\n", cfg.Timeouts.StreamIdle)
 
 	if len(cfg.Proxies) == 0 {
 		b.WriteString("proxies: []\n\n")

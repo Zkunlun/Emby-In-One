@@ -174,7 +174,28 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 			r.Header.Get("Range"), r.Header.Get("Accept"), r.Header.Get("Accept-Encoding"))
 	}
 
-	resp, err := client.StreamWithMethod(r.Context(), reqCtx, a.Identity, r.Method, upstreamPath, query, streamRequestHeaders(r))
+	// A watchdog belongs to the request and its current lease revision. Capture
+	// both before network I/O, so a later seek or playback can replace the lease.
+	streamCtx := r.Context()
+	var cancelStream context.CancelFunc
+	var limiterUserID, deviceID, playSessionID string
+	var leaseRev uint64
+	idleMillis := client.timeouts.StreamIdle
+	if idleMillis <= 0 {
+		idleMillis = a.ConfigStore.Snapshot().Timeouts.StreamIdle
+	}
+	if idleMillis > 0 && r.Method != http.MethodHead {
+		streamCtx, cancelStream = context.WithCancel(streamCtx)
+		defer cancelStream()
+		if userID, applies := a.playbackLimiterKey(reqCtx, client.ID); applies {
+			limiterUserID = userID
+			deviceID = playbackDeviceID(reqCtx)
+			playSessionID = query.Get("PlaySessionId")
+			leaseRev = a.PlaybackLimiter.PlaybackRevision(limiterUserID, client.ID, deviceID, virtualItemID, playSessionID)
+		}
+	}
+
+	resp, err := client.StreamWithMethod(streamCtx, reqCtx, a.Identity, r.Method, upstreamPath, query, streamRequestHeaders(r))
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return // client disconnected or timed out — not a server error
@@ -200,9 +221,32 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 		return
 	}
 
+	var bodyReader io.Reader = resp.Body
+	var watchdog *streamIdleReader
+	if cancelStream != nil {
+		watchdog = newStreamIdleReader(resp.Body)
+		stop := watchdog.watch(r.Context(), cancelStream, time.Duration(idleMillis)*time.Millisecond)
+		defer func() {
+			stop()
+			if watchdog.idleTimedOut.Load() {
+				if a.Logger != nil {
+					a.Logger.Warnf("Stream read idle timeout: itemId=%s server=%s", virtualItemID, client.ID)
+				}
+				if leaseRev != 0 {
+					a.PlaybackLimiter.StopPlaybackRevision(limiterUserID, client.ID, deviceID, virtualItemID, playSessionID, leaseRev)
+				}
+			}
+		}()
+		bodyReader = watchdog
+	}
+
 	contentType := resp.Header.Get("Content-Type")
 	if isPlaylistResponse(contentType, rest) {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(bodyReader)
+		if watchdog != nil && watchdog.idleTimedOut.Load() {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream playlist read timed out"})
+			return
+		}
 		proxyToken := ""
 		if reqCtx != nil {
 			proxyToken = reqCtx.ProxyToken
@@ -252,7 +296,7 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 	}
 	copyStreamResponseHeaders(w, resp)
 	w.WriteHeader(resp.StatusCode)
-	copyStreamBody(w, resp.Body)
+	copyStreamBody(w, bodyReader)
 }
 
 // streamCopyBufferSize is the pooled copy buffer for proxied media bodies. Large
