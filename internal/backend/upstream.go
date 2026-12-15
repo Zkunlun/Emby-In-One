@@ -1,7 +1,9 @@
 package backend
 
 import (
+	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1063,20 +1065,63 @@ func (e *upstreamHTTPStatusError) Error() string {
 	return fmt.Sprintf("upstream %s %s failed: %s %s", e.Method, e.Path, e.Status, e.Body)
 }
 
+const (
+	maxUpstreamJSONBytes  = 64 << 20
+	maxUpstreamErrorBytes = 1 << 20
+)
+
+type upstreamGzipDecoder struct {
+	buffer *bufio.Reader
+	reader gzip.Reader
+}
+
+var upstreamGzipPool = sync.Pool{New: func() any {
+	return &upstreamGzipDecoder{buffer: bufio.NewReader(http.NoBody)}
+}}
+
 func (c *UpstreamClient) RequestJSON(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, method, path string, params url.Values, body any) (any, error) {
-	resp, err := c.doRequest(ctx, reqCtx, method, path, params, body, c.requestHeaders(reqCtx, identity), false)
+	headers := c.requestHeaders(reqCtx, identity)
+	headers.Set("Accept-Encoding", "gzip")
+	resp, err := c.doRequest(ctx, reqCtx, method, path, params, body, headers, false)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		payload, _ := io.ReadAll(resp.Body)
+
+	success := resp.StatusCode >= 200 && resp.StatusCode < 300
+	var reader io.Reader = resp.Body
+	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+		decoder := upstreamGzipPool.Get().(*upstreamGzipDecoder)
+		decoder.buffer.Reset(resp.Body)
+		defer func() {
+			decoder.buffer.Reset(http.NoBody)
+			upstreamGzipPool.Put(decoder)
+		}()
+		if err = decoder.reader.Reset(decoder.buffer); err == nil {
+			defer decoder.reader.Close()
+			reader = &decoder.reader
+		}
+	}
+	if !success {
+		var payload []byte
+		if err == nil {
+			payload, _ = io.ReadAll(io.LimitReader(reader, maxUpstreamErrorBytes+1))
+			payload = payload[:min(len(payload), maxUpstreamErrorBytes)]
+		}
 		return nil, &upstreamHTTPStatusError{Method: method, Path: path, StatusCode: resp.StatusCode, Status: resp.Status, Body: strings.TrimSpace(string(payload))}
 	}
+	if err != nil {
+		return nil, err
+	}
+	raw, err := io.ReadAll(io.LimitReader(reader, maxUpstreamJSONBytes+1))
+	if len(raw) > maxUpstreamJSONBytes {
+		return nil, fmt.Errorf("upstream JSON exceeds the %d-byte limit", maxUpstreamJSONBytes)
+	}
+	if err != nil {
+		return nil, err
+	}
 	var decoded any
-	decoder := json.NewDecoder(resp.Body)
-	decoder.UseNumber()
-	if err := decoder.Decode(&decoded); err != nil {
+	if err := unmarshalJSONWithNumbers(raw, &decoded); err != nil {
 		return nil, err
 	}
 	return decoded, nil

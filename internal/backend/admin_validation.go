@@ -2,10 +2,12 @@ package backend
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -13,17 +15,96 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	publicfs "emby-in-one/public"
 )
 
 func (a *App) adminFileServer() http.Handler {
-	sub, _ := fs.Sub(publicfs.Assets, ".")
-	handler := http.FileServer(http.FS(sub))
+	embeddedAdminOnce.Do(func() {
+		_ = fs.WalkDir(publicfs.Assets, ".", func(name string, entry fs.DirEntry, err error) error {
+			if err == nil && !entry.IsDir() {
+				if data, readErr := publicfs.Assets.ReadFile(name); readErr == nil {
+					embeddedAdminETags[name] = adminAssetETag(data)
+				}
+			}
+			return err
+		})
+	})
+	handler := adminAssetValidators(http.FileServer(http.FS(publicfs.Assets)), func(name string) string {
+		return embeddedAdminETags[name]
+	})
 	if dir := detectPublicDir(); dir != "" {
 		handler = preferDiskFileServer(dir, handler)
 	}
 	return http.StripPrefix("/admin/", handler)
+}
+
+var (
+	embeddedAdminOnce  sync.Once
+	embeddedAdminETags = map[string]string{}
+)
+
+func adminAssetETag(data []byte) string {
+	return fmt.Sprintf("W/\"%x\"", sha256.Sum256(data))
+}
+
+func adminAssetValidators(next http.Handler, tagFor func(string) string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+			if strings.HasSuffix(r.URL.Path, "/") {
+				name = path.Join(name, "index.html")
+			}
+			// FileServer redirects explicit /index.html URLs.
+			if !strings.HasSuffix(r.URL.Path, "/index.html") {
+				if tag := tagFor(name); tag != "" {
+					w.Header().Set("Cache-Control", "no-cache")
+					w.Header().Set("ETag", tag)
+					if compressibleContentType(mime.TypeByExtension(path.Ext(name))) {
+						addVaryHeader(w.Header(), "Accept-Encoding")
+					}
+					if match := strings.Join(r.Header.Values("If-None-Match"), ","); match != "" {
+						if adminETagMatches(match, tag) {
+							w.WriteHeader(http.StatusNotModified)
+							return
+						}
+						r = r.Clone(r.Context())
+						r.Header.Del("If-None-Match")
+						r.Header.Del("If-Modified-Since")
+					}
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func adminETagMatches(values, tag string) bool {
+	if strings.TrimSpace(values) == "*" {
+		return true
+	}
+	tag = strings.TrimPrefix(tag, "W/")
+	for values != "" {
+		values = strings.TrimLeft(values, " \t,")
+		values = strings.TrimPrefix(values, "W/")
+		if !strings.HasPrefix(values, "\"") {
+			return false
+		}
+		end := strings.IndexByte(values[1:], '"') + 2
+		if end == 1 {
+			return false
+		}
+		next := strings.TrimLeft(values[end:], " \t")
+		if next != "" && next[0] != ',' {
+			return false
+		}
+		if values[:end] == tag {
+			return true
+		}
+		values = next
+	}
+	return false
 }
 
 // handleAdminPanel answers /admin/ with the panel markup instead of the directory
@@ -62,7 +143,13 @@ func (a *App) handleAdminPanel(w http.ResponseWriter, r *http.Request) {
 // This only ever narrows what reaches http.Dir: a path that used to be served from
 // disk still is, and everything else goes to the embedded FS.
 func preferDiskFileServer(dir string, embedded http.Handler) http.Handler {
-	disk := http.FileServer(http.Dir(dir))
+	disk := adminAssetValidators(http.FileServer(http.Dir(dir)), func(name string) string {
+		data, err := fs.ReadFile(os.DirFS(dir), name)
+		if err != nil {
+			return ""
+		}
+		return adminAssetETag(data)
+	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if hasDiskFile(dir, r.URL.Path) {
 			disk.ServeHTTP(w, r)
