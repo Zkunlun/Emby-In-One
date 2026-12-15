@@ -37,10 +37,17 @@ type playbackWatchSnapshot struct {
 	Sequence uint64
 }
 
+type playbackWatchSeriesHidden struct {
+	Sequence uint64
+	Seen     time.Time
+}
+
 type playbackWatchCache struct {
-	mu      sync.Mutex
-	entries map[playbackWatchCacheKey]*playbackWatchCacheEntry
-	shared  map[playbackWatchSharedKey]*playbackWatchSharedState
+	mu            sync.Mutex
+	entries       map[playbackWatchCacheKey]*playbackWatchCacheEntry
+	shared        map[playbackWatchSharedKey]*playbackWatchSharedState
+	seriesHidden  map[playbackWatchSharedKey]playbackWatchSeriesHidden
+	visibilitySeq uint64
 }
 
 func (cache *playbackWatchCache) prune(now time.Time) {
@@ -48,6 +55,11 @@ func (cache *playbackWatchCache) prune(now time.Time) {
 	for key, entry := range cache.entries {
 		if now.Sub(entry.Seen) > activeStreamTTL {
 			delete(cache.entries, key)
+		}
+	}
+	for key, entry := range cache.seriesHidden {
+		if now.Sub(entry.Seen) > activeStreamTTL {
+			delete(cache.seriesHidden, key)
 		}
 	}
 }
@@ -250,13 +262,90 @@ func (cache *playbackWatchCache) mutate(userID, virtualItemID string, reset bool
 }
 
 func (cache *playbackWatchCache) setResumeVisibility(userID, itemID string, hide bool, write func() error) error {
+	return cache.setResumeVisibilityWithScope(userID, itemID, hide, nil, func() ([]string, error) {
+		return nil, write()
+	})
+}
+
+func (cache *playbackWatchCache) recordSeriesHidden(userID, seriesID string, seq uint64, now time.Time) {
+	if seriesID == "" {
+		return
+	}
+	if cache.seriesHidden == nil {
+		cache.seriesHidden = make(map[playbackWatchSharedKey]playbackWatchSeriesHidden)
+	}
+	key := playbackWatchSharedKey{UserID: userID, ItemID: seriesID}
+	if _, exists := cache.seriesHidden[key]; !exists && len(cache.seriesHidden) >= playbackWatchCacheLimit {
+		var oldestKey playbackWatchSharedKey
+		var oldestSeen time.Time
+		for candidate, entry := range cache.seriesHidden {
+			if oldestSeen.IsZero() || entry.Seen.Before(oldestSeen) {
+				oldestKey, oldestSeen = candidate, entry.Seen
+			}
+		}
+		delete(cache.seriesHidden, oldestKey)
+	}
+	cache.seriesHidden[key] = playbackWatchSeriesHidden{Sequence: seq, Seen: now}
+}
+
+func (cache *playbackWatchCache) isSeriesHiddenBefore(userID, seriesID string, visibilitySeq uint64) bool {
+	if userID == "" || seriesID == "" || visibilitySeq == 0 {
+		return false
+	}
+	entry, ok := cache.seriesHidden[playbackWatchSharedKey{UserID: userID, ItemID: seriesID}]
+	return ok && visibilitySeq <= entry.Sequence
+}
+
+func (cache *playbackWatchCache) setResumeVisibilityWithScope(userID, itemID string, hide bool, canonical func(string) string, write func() ([]string, error)) error {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	if err := write(); err != nil {
+	affectedIDs, err := write()
+	if err != nil {
 		return err
 	}
-	if state := cache.shared[playbackWatchSharedKey{UserID: userID, ItemID: itemID}]; hide && state != nil {
-		state.ResumeHiddenThrough = state.NextSequence
+	now := time.Now()
+	cache.prune(now)
+	canon := func(id string) string {
+		if canonical != nil {
+			if resolved := canonical(id); resolved != "" {
+				return resolved
+			}
+		}
+		return id
+	}
+	targetSeries := canon(itemID)
+	if !hide {
+		delete(cache.seriesHidden, playbackWatchSharedKey{UserID: userID, ItemID: itemID})
+		delete(cache.seriesHidden, playbackWatchSharedKey{UserID: userID, ItemID: targetSeries})
+		return nil
+	}
+	cache.visibilitySeq++
+	cache.recordSeriesHidden(userID, itemID, cache.visibilitySeq, now)
+	if targetSeries != itemID {
+		cache.recordSeriesHidden(userID, targetSeries, cache.visibilitySeq, now)
+	}
+	hideShared := func(id string) {
+		if id == "" {
+			return
+		}
+		if state := cache.shared[playbackWatchSharedKey{UserID: userID, ItemID: id}]; state != nil {
+			state.ResumeHiddenThrough = state.NextSequence
+		}
+	}
+	hideShared(itemID)
+	hideShared(targetSeries)
+	for _, id := range affectedIDs {
+		hideShared(id)
+		hideShared(canon(id))
+	}
+	for key, entry := range cache.entries {
+		if key.Session.ProxyUserID != userID || entry == nil || entry.Metadata.SeriesVirtualID == "" {
+			continue
+		}
+		if entry.Metadata.SeriesVirtualID == itemID || canon(entry.Metadata.SeriesVirtualID) == targetSeries {
+			hideShared(key.VirtualItemID)
+			hideShared(canon(key.VirtualItemID))
+		}
 	}
 	return nil
 }

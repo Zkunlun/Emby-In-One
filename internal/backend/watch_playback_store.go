@@ -50,6 +50,7 @@ func (ws *WatchStore) recordPlaybackProgress(metadata *WatchProgress, event play
 	if insertPlayed {
 		insertPosition = 0
 	}
+	insertHidden := event.preserveResumeVisibility && !restoreResume
 	// All manual watch mutations use this lock too. SQLite also serializes this
 	// single upsert with writes from other stores on the shared connection.
 	ws.mu.Lock()
@@ -64,8 +65,8 @@ func (ws *WatchStore) recordPlaybackProgress(metadata *WatchProgress, event play
 			proxy_user_id, virtual_item_id, server_id, original_item_id,
 			item_type, series_virtual_id, series_original_id, series_name,
 			parent_index_number, index_number, name, production_year, provider_tmdb,
-			position_ticks, runtime_ticks, played, last_played, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			position_ticks, runtime_ticks, played, last_played, updated_at, hidden_from_resume
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(proxy_user_id, virtual_item_id) DO UPDATE SET
 			position_ticks = CASE
 				WHEN ? = 1 THEN 0
@@ -95,7 +96,7 @@ func (ws *WatchStore) recordPlaybackProgress(metadata *WatchProgress, event play
 		metadata.ProxyUserID, metadata.VirtualItemID, metadata.ServerID, metadata.OriginalItemID,
 		metadata.ItemType, metadata.SeriesVirtualID, metadata.SeriesOriginalID, metadata.SeriesName,
 		metadata.ParentIndexNumber, metadata.IndexNumber, metadata.Name, metadata.ProductionYear, metadata.ProviderTmdb,
-		insertPosition, runtime, boolToInt(insertPlayed), lastPlayed, now,
+		insertPosition, runtime, boolToInt(insertPlayed), lastPlayed, now, boolToInt(insertHidden),
 		boolToInt(candidate), boolToInt(hasPosition), position, boolToInt(candidate), boolToInt(restoreResume),
 	)
 }

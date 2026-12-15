@@ -252,15 +252,58 @@ func (ws *WatchStore) SetFavorite(proxyUserID, virtualItemID string, favorite bo
 // SetHiddenFromResume preserves the actual item/episode position and last-played
 // timestamp. Updating aliases also preserves the deterministic merged row winner.
 func (ws *WatchStore) SetHiddenFromResume(userID, itemID string, hide bool) error {
+	_, err := ws.SetHiddenFromResumeAffected(userID, itemID, hide)
+	return err
+}
+
+// SetHiddenFromResumeAffected updates hidden_from_resume for an item (and its
+// descendant episodes when itemID is a series) and returns every affected row's
+// virtual_item_id inside the same write transaction.
+func (ws *WatchStore) SetHiddenFromResumeAffected(userID, itemID string, hide bool) ([]string, error) {
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
-	return ws.db.writeParams(`
-		WITH targets(id) AS (
-			SELECT ? UNION ALL SELECT alias_id FROM media_merge_aliases WHERE virtual_id = ?
-		)
-		UPDATE user_watch_progress SET hidden_from_resume = ?
-		WHERE proxy_user_id = ? AND (virtual_item_id IN targets OR series_virtual_id IN targets)
-	`, itemID, itemID, boolToInt(hide), userID)
+	var affected []string
+	err := ws.db.withWriteTx(func() error {
+		stmt, err := ws.db.prepare(`
+			WITH targets(id) AS (
+				SELECT ? UNION ALL SELECT alias_id FROM media_merge_aliases WHERE virtual_id = ?
+			)
+			SELECT virtual_item_id FROM user_watch_progress
+			WHERE proxy_user_id = ? AND (virtual_item_id IN targets OR series_virtual_id IN targets)
+		`)
+		if err != nil {
+			return err
+		}
+		if err := stmt.bindAll(itemID, itemID, userID); err != nil {
+			stmt.finalize()
+			return err
+		}
+		for {
+			found, err := stmt.step()
+			if err != nil {
+				stmt.finalize()
+				return err
+			}
+			if !found {
+				break
+			}
+			if id := stmt.columnText(0); id != "" {
+				affected = append(affected, id)
+			}
+		}
+		stmt.finalize()
+		return ws.db.execParams(`
+			WITH targets(id) AS (
+				SELECT ? UNION ALL SELECT alias_id FROM media_merge_aliases WHERE virtual_id = ?
+			)
+			UPDATE user_watch_progress SET hidden_from_resume = ?
+			WHERE proxy_user_id = ? AND (virtual_item_id IN targets OR series_virtual_id IN targets)
+		`, itemID, itemID, boolToInt(hide), userID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return affected, nil
 }
 
 // GetResumeItems returns items with a saved position, including previously played

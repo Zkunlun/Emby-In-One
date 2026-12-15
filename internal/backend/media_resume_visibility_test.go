@@ -111,3 +111,78 @@ func TestNativeResumeVisibilitySurvivesPreviouslyAdmittedProgress(t *testing.T) 
 		t.Fatalf("newer event must restore visibility and keep its position: %+v", row)
 	}
 }
+
+func TestNativeSeriesHideFromResumeSurvivesInFlightEpisodeProgress(t *testing.T) {
+	store := newTestWatchStore(t)
+	cache := &playbackWatchCache{}
+	userID := "viewer"
+	seriesID := "series-1"
+
+	// Case 1: Episode already had a started row in SQLite with SeriesVirtualID=series-1,
+	// and an in-flight progress event was admitted before HideFromResume(series-1).
+	src1 := playbackWatchSource{ServerID: "source", OriginalItemID: "ep-1", MediaSourceID: "v1"}
+	sess1 := playbackWatchSession{ProxyUserID: userID, PlaybackDeviceID: "device", PlaySessionID: "s1", Source: src1}
+	key1 := playbackWatchCacheKey{Session: sess1, VirtualItemID: "ep-1"}
+	meta1 := WatchProgress{
+		ProxyUserID: userID, VirtualItemID: "ep-1", ServerID: src1.ServerID, OriginalItemID: src1.OriginalItemID,
+		ItemType: "Episode", SeriesVirtualID: seriesID,
+	}
+	if err := cache.commitAdmitted(cache.admit(key1, playbackWatchStarted), meta1, playbackWatchEvent{Kind: playbackWatchStarted, Source: src1, Position: validPlaybackTicks(100)}, sess1, func() error {
+		return store.RecordPlaybackProgress(&meta1, playbackWatchEvent{Kind: playbackWatchStarted, Source: src1, Position: validPlaybackTicks(100)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	inFlightEp1 := cache.admit(key1, playbackWatchProgress)
+	if inFlightEp1 == nil {
+		t.Fatal("failed to admit ep1 progress")
+	}
+
+	// Case 2: Second episode ep-2 was admitted before its metadata finished fetching,
+	// so neither SQLite nor cache entry knew SeriesVirtualID at the moment of series HideFromResume.
+	src2 := playbackWatchSource{ServerID: "source", OriginalItemID: "ep-2", MediaSourceID: "v2"}
+	sess2 := playbackWatchSession{ProxyUserID: userID, PlaybackDeviceID: "device2", PlaySessionID: "s2", Source: src2}
+	key2 := playbackWatchCacheKey{Session: sess2, VirtualItemID: "ep-2"}
+	meta2 := WatchProgress{
+		ProxyUserID: userID, VirtualItemID: "ep-2", ServerID: src2.ServerID, OriginalItemID: src2.OriginalItemID,
+		ItemType: "Episode", SeriesVirtualID: seriesID,
+	}
+	inFlightEp2 := cache.admit(key2, playbackWatchStarted)
+	if inFlightEp2 == nil {
+		t.Fatal("failed to admit ep2 start")
+	}
+
+	if err := cache.setResumeVisibilityWithScope(userID, seriesID, true, nil, func() ([]string, error) {
+		return store.SetHiddenFromResumeAffected(userID, seriesID, true)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cache.commitAdmitted(inFlightEp1, meta1, playbackWatchEvent{Kind: playbackWatchProgress, Source: src1, Position: validPlaybackTicks(200)}, sess1, func() error {
+		return store.RecordPlaybackProgress(&meta1, inFlightEp1.eventForStorage(playbackWatchEvent{Kind: playbackWatchProgress, Source: src1, Position: validPlaybackTicks(200)}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if row := store.GetProgress(userID, "ep-1"); row == nil || !row.HiddenFromResume || row.PositionTicks != 200 {
+		t.Fatalf("ep-1 series hide clobbered by in-flight progress: %+v", row)
+	}
+
+	if err := cache.commitAdmitted(inFlightEp2, meta2, playbackWatchEvent{Kind: playbackWatchStarted, Source: src2, Position: validPlaybackTicks(50)}, sess2, func() error {
+		return store.RecordPlaybackProgress(&meta2, inFlightEp2.eventForStorage(playbackWatchEvent{Kind: playbackWatchStarted, Source: src2, Position: validPlaybackTicks(50)}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if row := store.GetProgress(userID, "ep-2"); row == nil || !row.HiddenFromResume || row.PositionTicks != 50 {
+		t.Fatalf("ep-2 series hide clobbered by in-flight start: %+v", row)
+	}
+
+	// A newer progress admitted AFTER the series hide must restore visibility.
+	afterHide := cache.admit(key1, playbackWatchProgress)
+	if err := cache.commitAdmitted(afterHide, meta1, playbackWatchEvent{Kind: playbackWatchProgress, Source: src1, Position: validPlaybackTicks(300)}, sess1, func() error {
+		return store.RecordPlaybackProgress(&meta1, afterHide.eventForStorage(playbackWatchEvent{Kind: playbackWatchProgress, Source: src1, Position: validPlaybackTicks(300)}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if row := store.GetProgress(userID, "ep-1"); row == nil || row.HiddenFromResume || row.PositionTicks != 300 {
+		t.Fatalf("newer progress after series hide must restore visibility: %+v", row)
+	}
+}

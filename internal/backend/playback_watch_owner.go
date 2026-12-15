@@ -40,17 +40,19 @@ type playbackWatchAdmission struct {
 	Generation           uint64
 	ConfirmedGeneration  uint64
 	Sequence             uint64
+	VisibilitySeq        uint64
 	Kind                 playbackWatchEventKind
 	Session              playbackWatchSession
 	Snapshot             playbackWatchSnapshot
 	UserRevision         int64
 	Token                string
 	RestartedSameContext bool
+	seriesResumeHidden   bool
 }
 
 // Call from an admitted commit callback, with the playback cache locked.
 func (a *playbackWatchAdmission) eventForStorage(event playbackWatchEvent) playbackWatchEvent {
-	event.preserveResumeVisibility = a.Sequence <= a.State.ResumeHiddenThrough
+	event.preserveResumeVisibility = a.Sequence <= a.State.ResumeHiddenThrough || a.seriesResumeHidden
 	return event
 }
 
@@ -162,12 +164,13 @@ func (cache *playbackWatchCache) admit(key playbackWatchCacheKey, kind playbackW
 	entry.NextSequence++
 	state.Seen = now
 	state.NextSequence++
+	cache.visibilitySeq++
 	if kind == playbackWatchStopped {
 		state.PendingStopped = true
 	}
 	return &playbackWatchAdmission{
 		SharedKey: sharedKey, State: state, ResetRevision: state.ResetRevision,
-		Generation: state.Generation, Sequence: state.NextSequence, Kind: kind, Session: session,
+		Generation: state.Generation, Sequence: state.NextSequence, VisibilitySeq: cache.visibilitySeq, Kind: kind, Session: session,
 		RestartedSameContext: kind == playbackWatchStarted && state.Active && samePlaybackWatchIdentity(session, state.Session),
 		Snapshot:             playbackWatchSnapshot{Key: key, Entry: entry, Value: value, Sequence: entry.NextSequence},
 	}
@@ -206,6 +209,7 @@ func (cache *playbackWatchCache) commitAdmitted(admission *playbackWatchAdmissio
 	state.Seen = time.Now()
 	stale := admission.Sequence < state.LastCommitted ||
 		(event.Kind != playbackWatchStarted && admission.Sequence == state.LastCommitted)
+	admission.seriesResumeHidden = cache.isSeriesHiddenBefore(admission.SharedKey.UserID, metadata.SeriesVirtualID, admission.VisibilitySeq)
 	var err error
 	if !stale {
 		err = write()
