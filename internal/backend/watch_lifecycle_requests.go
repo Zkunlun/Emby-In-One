@@ -39,7 +39,7 @@ func (a *App) rememberMediaMembership(reqCtx *RequestContext, sourceID, itemID, 
 func (a *App) publishPlaybackInfoLease(reqCtx *RequestContext, lease *playbackInfoLeaseReservation, itemID, serverID, sessionID string) bool {
 	committed := false
 	a.publishPlaybackState(reqCtx, serverID, func() {
-		committed = a.commitPlaybackInfoLease(lease, itemID, serverID, sessionID)
+		committed = a.commitPlaybackInfoLease(reqCtx, lease, itemID, serverID, sessionID)
 	})
 	return committed
 }

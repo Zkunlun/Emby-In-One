@@ -431,6 +431,7 @@ func (a *App) switchPlaybackLease(w http.ResponseWriter, r *http.Request, target
 			writePlaybackDeviceLimit(w)
 			return false
 		}
+		a.notePlaybackClientMeta(reqCtx, targetID)
 		if previousID != "" && previousID != targetID {
 			a.PlaybackLimiter.Stop(limiterUserID, previousID, deviceID, previousPlaySessionID)
 		}

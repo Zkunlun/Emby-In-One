@@ -50,6 +50,23 @@ type playbackWatchCache struct {
 	visibilitySeq uint64
 }
 
+func (cache *playbackWatchCache) leaseMetadata(lease PlaybackLeaseSnapshot) WatchProgress {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	var metadata WatchProgress
+	var seen time.Time
+	for key, entry := range cache.entries {
+		session := key.Session
+		if key.VirtualItemID == lease.ItemID && session.ProxyUserID == lease.UserID &&
+			session.Source.ServerID == lease.ServerID && session.PlaybackDeviceID == lease.DeviceID &&
+			session.PlaySessionID == lease.PlaySessionID && entry.Seen.After(seen) &&
+			(entry.Metadata.Name != "" || entry.Metadata.ItemType != "") {
+			metadata, seen = entry.Metadata, entry.Seen
+		}
+	}
+	return metadata
+}
+
 func (cache *playbackWatchCache) prune(now time.Time) {
 	cache.pruneShared(now)
 	for key, entry := range cache.entries {

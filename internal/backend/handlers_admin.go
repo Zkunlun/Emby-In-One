@@ -85,6 +85,68 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type adminPlaybackSession struct {
+	UserID        string    `json:"userId"`
+	Username      string    `json:"username"`
+	ServerID      string    `json:"serverId"`
+	ServerName    string    `json:"serverName"`
+	DeviceID      string    `json:"deviceId"`
+	DeviceName    string    `json:"deviceName"`
+	Client        string    `json:"client"`
+	ItemID        string    `json:"itemId"`
+	ItemTitle     string    `json:"itemTitle"`
+	ItemType      string    `json:"itemType"`
+	PlaySessionID string    `json:"playSessionId"`
+	Provisional   bool      `json:"provisional"`
+	StartedAt     time.Time `json:"startedAt"`
+	LastSeenAt    time.Time `json:"lastSeenAt"`
+	ExpiresAt     time.Time `json:"expiresAt"`
+}
+
+func (a *App) handleAdminPlaybackActive(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	a.watchLifecycleMu.RLock()
+	defer a.watchLifecycleMu.RUnlock()
+
+	serverNames := make(map[string]string)
+	for _, source := range a.ConfigStore.Snapshot().Upstream {
+		serverNames[source.ID] = source.Name
+	}
+	sessions := make([]adminPlaybackSession, 0)
+	for _, lease := range a.PlaybackLimiter.Snapshot() {
+		session := adminPlaybackSession{
+			UserID: lease.UserID, ServerID: lease.ServerID, ServerName: serverNames[lease.ServerID],
+			DeviceID: lease.DeviceID, DeviceName: lease.DeviceName, Client: lease.Client, ItemID: lease.ItemID,
+			Provisional: lease.PlaySessionID == "", StartedAt: lease.StartedAt, LastSeenAt: lease.LastSeenAt, ExpiresAt: lease.ExpiresAt,
+		}
+		if a.UserStore != nil {
+			if user := a.UserStore.Get(lease.UserID); user != nil {
+				session.Username = user.Username
+			}
+		}
+		if lease.PlaySessionID != "" {
+			session.PlaySessionID = a.IDStore.LookupVirtualID(lease.PlaySessionID, lease.ServerID)
+		}
+		metadata := a.watchPlayback.leaseMetadata(lease)
+		session.ItemTitle, session.ItemType = metadata.Name, metadata.ItemType
+		if a.WatchStore != nil && (session.ItemTitle == "" || session.ItemType == "") {
+			if row := a.WatchStore.GetProgress(lease.UserID, a.IDStore.CanonicalMergeID(lease.ItemID)); row != nil {
+				if session.ItemTitle == "" {
+					session.ItemTitle = row.Name
+				}
+				if session.ItemType == "" {
+					session.ItemType = row.ItemType
+				}
+			}
+		}
+		sessions = append(sessions, session)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"timeoutSeconds": int(playbackHeartbeatTimeout / time.Second),
+		"adminExempt":    true, "count": len(sessions), "sessions": sessions,
+	})
+}
+
 func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	cfg := a.ConfigStore.Snapshot()

@@ -14,6 +14,7 @@ createApp({
         {id:'logs', name:'运行日志', icon:'terminal'}
       ],
       stats: { upstreamCount: 0, upstreamOnline: 0, idMappings: { mappingCount: 0, persistent: true }, upstream: [] },
+      activePlayback: [],
       upstreamList: [], proxyList: [],
       settings: { serverName: '', playbackMode: 'proxy', adminUsername: '', adminPassword: '', currentPassword: '', timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 } },
       adminUsernameOriginal: '',   // 服务端当前的管理员用户名，用于判断这次保存是否真的改了用户名
@@ -44,13 +45,14 @@ createApp({
     }
   },
   watch: {
-    currentPage(v) { if(this._refreshTimer) clearTimeout(this._refreshTimer); this._refreshTimer = setTimeout(()=>{this.refresh(); this.$nextTick(() => lucide.createIcons());}, 50); },
+    currentPage(v) { if(v !== 'dashboard') this.cancelActivePlaybackPolling(); if(this._refreshTimer) clearTimeout(this._refreshTimer); this._refreshTimer = setTimeout(()=>{this.refresh(); this.$nextTick(() => lucide.createIcons());}, 50); },
     'serverForm.playbackMode'(v) { if(v === 'redirect' && this.serverForm) this.serverForm.proxyId = null; }
   },
   mounted() { const t = localStorage.getItem('eio_token'); if(t) this.checkAuth(t); this.$nextTick(() => lucide.createIcons()); },
   methods: {
     navigateTo(id) {
       if (id !== this.currentPage) { this.readFailures = {}; this.readError = ''; }
+      if (id !== 'dashboard') this.cancelActivePlaybackPolling();
       this.currentPage = id; this.showSidebar = false;
     },
     invalidateReads() {
@@ -83,6 +85,8 @@ createApp({
     },
     endSession() {
       this.isLoggedIn = false;
+      this.cancelActivePlaybackPolling();
+      this.activePlayback = [];
       localStorage.removeItem('eio_token');
       this.invalidateReads();
       this.readFailures = {}; this.readError = '';
@@ -140,7 +144,10 @@ createApp({
       try { await navigator.clipboard.writeText(this.clientInfo.userAgent); alert('UA 已复制到剪贴板'); } catch(e) {}
     },
     refresh() {
-      if(this.currentPage === 'dashboard') this.refreshDashboard();
+      if(this.currentPage === 'dashboard') {
+        this.refreshDashboard();
+        this.refreshActivePlayback();
+      }
       if(this.currentPage === 'servers') this.refreshServers();
       if(this.currentPage === 'users') this.refreshUsers();
       if(this.currentPage === 'proxies') this.refreshProxies();
@@ -150,6 +157,23 @@ createApp({
     async refreshDashboard() {
       await this.readLatest('status','/admin/api/status', s => { this.stats = s; });
       this.refreshClientInfo(); this.$nextTick(()=>lucide.createIcons());
+    },
+    cancelActivePlaybackPolling() {
+      clearTimeout(this._activePlaybackTimer);
+      this._activePlaybackTimer = null;
+      this._activePlaybackRun = (this._activePlaybackRun || 0) + 1;
+      if (this.refreshVersions['active-playback']) this.refreshVersions['active-playback']++;
+    },
+    async refreshActivePlayback() {
+      this.cancelActivePlaybackPolling();
+      if (!this.isLoggedIn || this.currentPage !== 'dashboard') return;
+      const run = this._activePlaybackRun;
+      if (typeof document === 'undefined' || !document.hidden) {
+        await this.readLatest('active-playback', '/admin/api/playback/active', data => { this.activePlayback = data.sessions; });
+      }
+      if (this._activePlaybackRun === run && this.isLoggedIn && this.currentPage === 'dashboard') {
+        this._activePlaybackTimer = setTimeout(() => this.refreshActivePlayback(), 5000);
+      }
     },
     async refreshClientInfo() {
       await this.readLatest('client-info','/admin/api/client-info', s => { this.clientInfo = s; });

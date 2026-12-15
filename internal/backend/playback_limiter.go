@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"sort"
 	"sync"
 	"time"
 )
@@ -16,8 +17,65 @@ type streamEntry struct {
 	DeviceID      string
 	ItemID        string
 	PlaySessionID string
+	StartedAt     time.Time
+	Client        string
+	DeviceName    string
 	LastHeartbeat time.Time
 	Revision      uint64
+}
+
+// PlaybackLeaseSnapshot describes a live lease without exposing mutable limiter state.
+type PlaybackLeaseSnapshot struct {
+	UserID        string
+	ServerID      string
+	DeviceID      string
+	DeviceName    string
+	Client        string
+	ItemID        string
+	PlaySessionID string
+	StartedAt     time.Time
+	LastSeenAt    time.Time
+	ExpiresAt     time.Time
+}
+
+func (l *PlaybackLimiter) NoteClientMeta(userID, serverID, deviceID, clientName, deviceName string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry := l.streams[streamKey{UserID: userID, ServerID: serverID}]
+	if entry == nil || entry.DeviceID != deviceID {
+		return
+	}
+	if clientName != "" {
+		entry.Client = clientName
+	}
+	if deviceName != "" {
+		entry.DeviceName = deviceName
+	}
+}
+
+func (l *PlaybackLimiter) Snapshot() []PlaybackLeaseSnapshot {
+	l.mu.Lock()
+	l.pruneExpiredLocked(time.Now())
+	snapshot := make([]PlaybackLeaseSnapshot, 0, len(l.streams))
+	for key, entry := range l.streams {
+		snapshot = append(snapshot, PlaybackLeaseSnapshot{
+			UserID: key.UserID, ServerID: key.ServerID, DeviceID: entry.DeviceID, DeviceName: entry.DeviceName,
+			Client: entry.Client, ItemID: entry.ItemID, PlaySessionID: entry.PlaySessionID, StartedAt: entry.StartedAt,
+			LastSeenAt: entry.LastHeartbeat, ExpiresAt: entry.LastHeartbeat.Add(playbackHeartbeatTimeout),
+		})
+	}
+	l.mu.Unlock()
+	sort.Slice(snapshot, func(i, j int) bool {
+		left, right := snapshot[i], snapshot[j]
+		if !left.LastSeenAt.Equal(right.LastSeenAt) {
+			return left.LastSeenAt.After(right.LastSeenAt)
+		}
+		if left.ServerID != right.ServerID {
+			return left.ServerID < right.ServerID
+		}
+		return left.UserID < right.UserID
+	})
+	return snapshot
 }
 
 // Record expired leases before discarding them, for deferred local settlement.
@@ -128,6 +186,9 @@ func (l *PlaybackLimiter) Reserve(userID string, serverID string, deviceID strin
 			// failed retry cannot overwrite the currently committed item/session. Once
 			// the caller has an explicit PlaySessionID, commit the new playback state.
 			if playSessionID != "" {
+				if existing.PlaySessionID != playSessionID || existing.ItemID != itemID {
+					existing.StartedAt = now
+				}
 				existing.ItemID = itemID
 				existing.PlaySessionID = playSessionID
 			}
@@ -142,6 +203,7 @@ func (l *PlaybackLimiter) Reserve(userID string, serverID string, deviceID strin
 		DeviceID:      deviceID,
 		ItemID:        itemID,
 		PlaySessionID: playSessionID,
+		StartedAt:     now,
 		LastHeartbeat: now,
 		Revision:      revision,
 	}

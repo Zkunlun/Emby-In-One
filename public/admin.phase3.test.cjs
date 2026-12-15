@@ -43,6 +43,30 @@ test('aggregation toggle patches only the server switch and refreshes both lists
   assert.deepEqual(requests, [['/admin/api/upstream/source/aggregation', 'PATCH', {aggregationDisabled:true}], 'servers', 'dashboard']);
 });
 
+test('dashboard playback polling pauses in a hidden tab and cancels on navigation and logout', async () => {
+  const { ui, ctx } = fixture();
+  let reads = 0;
+  const timers = new Map();
+  let nextTimer = 0;
+  ctx.setTimeout = (fn, ms) => { assert.equal(ms, 5000); timers.set(++nextTimer, fn); return nextTimer; };
+  ctx.clearTimeout = (id) => timers.delete(id);
+  ctx.document = { hidden: true };
+  ui.isLoggedIn = true;
+  ui.api = async (url) => { assert.equal(url, '/admin/api/playback/active'); reads++; return {sessions:[]}; };
+  await ui.refreshActivePlayback();
+  assert.equal(reads, 0);
+  assert.equal(timers.size, 1);
+  ctx.document.hidden = false;
+  await Array.from(timers.values())[0]();
+  assert.equal(reads, 1);
+  ui.navigateTo('servers');
+  assert.equal(timers.size, 0);
+  ui.currentPage = 'dashboard';
+  await ui.refreshActivePlayback();
+  ui.endSession();
+  assert.equal(timers.size, 0);
+});
+
 test('one in-flight server save issues only one HTTP write', async () => {
   const { ui } = fixture();
   const d = deferred();

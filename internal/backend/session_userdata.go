@@ -372,7 +372,19 @@ func (a *App) heartbeatPlaybackLease(reqCtx *RequestContext, serverID string) bo
 	if deviceID == "" {
 		return false
 	}
-	return a.PlaybackLimiter.Heartbeat(limiterUserID, serverID, deviceID)
+	refreshed := a.PlaybackLimiter.Heartbeat(limiterUserID, serverID, deviceID)
+	if refreshed {
+		a.notePlaybackClientMeta(reqCtx, serverID)
+	}
+	return refreshed
+}
+
+func (a *App) notePlaybackClientMeta(reqCtx *RequestContext, serverID string) {
+	if reqCtx == nil || reqCtx.ProxyUser == nil || a.PlaybackLimiter == nil {
+		return
+	}
+	headers := normalizeCapturedHeaders(reqCtx.Headers)
+	a.PlaybackLimiter.NoteClientMeta(reqCtx.ProxyUser.UserID, serverID, playbackDeviceID(reqCtx), headers.Get("X-Emby-Client"), headers.Get("X-Emby-Device-Name"))
 }
 
 // stopPlaybackLease releases only the lease owned by the resolved lifecycle

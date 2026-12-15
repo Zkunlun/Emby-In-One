@@ -215,6 +215,12 @@ func compositeKey(originalID, serverID string) string {
 	return fmt.Sprintf("%s:%s", originalID, serverID)
 }
 
+func (s *IDStore) LookupVirtualID(originalID, serverID string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.originalToVirtual[compositeKey(originalID, serverID)]
+}
+
 func (s *IDStore) GetOrCreateVirtualID(originalID, serverID string) string {
 	if originalID == "" {
 		return originalID

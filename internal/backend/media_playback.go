@@ -74,7 +74,7 @@ type playbackInfoLeaseReservation struct {
 // the lease that will own the playback. If PlaybackInfo fell back to another
 // upstream, reserve that target first and only retire a source provisional lease
 // when this request created it and still owns its exact revision.
-func (a *App) commitPlaybackInfoLease(lease *playbackInfoLeaseReservation, itemID, serverID, playSessionID string) bool {
+func (a *App) commitPlaybackInfoLease(reqCtx *RequestContext, lease *playbackInfoLeaseReservation, itemID, serverID, playSessionID string) bool {
 	if lease == nil || !lease.Applies {
 		return true
 	}
@@ -91,6 +91,7 @@ func (a *App) commitPlaybackInfoLease(lease *playbackInfoLeaseReservation, itemI
 		}
 		lease.ServerID = serverID
 		lease.Result = target
+		a.notePlaybackClientMeta(reqCtx, serverID)
 	}
 
 	if playSessionID != "" {
@@ -105,6 +106,7 @@ func (a *App) commitPlaybackInfoLease(lease *playbackInfoLeaseReservation, itemI
 			return false
 		}
 		lease.Result = committed
+		a.notePlaybackClientMeta(reqCtx, lease.ServerID)
 	}
 
 	if sourceServerID != lease.ServerID && sourceResult.Created {
@@ -174,6 +176,9 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		lease.DeviceID = deviceID
 		if !a.publishPlaybackState(reqCtx, lease.ServerID, func() {
 			lease.Result = a.PlaybackLimiter.Reserve(lease.UserID, lease.ServerID, lease.DeviceID, r.PathValue("itemId"), "")
+			if lease.Result.Allowed {
+				a.notePlaybackClientMeta(reqCtx, lease.ServerID)
+			}
 		}) {
 			writeMediaSelectionError(w, errMediaAccessDenied)
 			return

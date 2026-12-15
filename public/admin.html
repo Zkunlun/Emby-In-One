@@ -133,6 +133,28 @@
       </div>
     </div>
 
+    <section v-if="currentPage === 'dashboard'" class="card p-4 md:p-6 space-y-4">
+      <div class="flex items-center justify-between">
+        <h2 class="text-lg font-bold">活跃播放会话</h2>
+        <button @click="refreshActivePlayback" class="px-3 py-2 rounded-lg border text-sm hover:bg-slate-50">刷新</button>
+      </div>
+      <p v-if="!activePlayback.length" class="text-sm text-slate-500">暂无活跃播放会话</p>
+      <div v-else class="overflow-x-auto">
+        <table class="w-full min-w-[600px] text-left text-sm">
+          <thead class="text-slate-500"><tr><th class="px-3 py-2">用户</th><th class="px-3 py-2">上游</th><th class="px-3 py-2">设备</th><th class="px-3 py-2">媒体</th><th class="px-3 py-2">最近活动</th></tr></thead>
+          <tbody class="divide-y divide-slate-100">
+            <tr v-for="session in activePlayback" :key="session.userId + '/' + session.serverId">
+              <td class="px-3 py-2">{{ session.username || session.userId }}</td>
+              <td class="px-3 py-2">{{ session.serverName || session.serverId }}</td>
+              <td class="px-3 py-2">{{ session.deviceName || session.deviceId }}<div v-if="session.client" class="text-xs text-slate-500">{{ session.client }}</div></td>
+              <td class="px-3 py-2">{{ session.itemTitle || session.itemId }} <span v-if="session.provisional" class="text-xs text-slate-500">等待确认</span></td>
+              <td class="px-3 py-2 whitespace-nowrap">{{ new Date(session.lastSeenAt).toLocaleString() }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <!-- Servers -->
     <div v-if="currentPage === 'servers'" class="card overflow-x-auto">
       <table class="w-full min-w-[700px] text-left border-collapse">
