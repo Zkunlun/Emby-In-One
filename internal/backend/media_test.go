@@ -496,3 +496,104 @@ func TestPlaybackInfoSubtitleDeliveryURLDoesNotCorruptNestedMediaSourceID(t *tes
 		}
 	})
 }
+
+func TestPlaybackInfoStripsCaseVariantIDsAndUpstreamQueryCredsForAdmin(t *testing.T) {
+	const (
+		originalItemID = "15511"
+		originalMSID   = "mediasource_15511"
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"AccessToken": "upstream-token",
+				"User":        map[string]any{"Id": "user-a"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/Items/"+originalItemID+"/PlaybackInfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"PlaySessionId": "upstream-ps-1",
+				"MediaSources": []map[string]any{{
+					"Id":             originalMSID,
+					"ItemId":         originalItemID,
+					"Protocol":       "Http",
+					"TranscodingUrl": "/Videos/" + originalItemID + "/main.m3u8?mediaSourceId=" + originalMSID + "&playSessionId=upstream-ps-1&X-Emby-Token=upstream-token&API_KEY=upstream-token",
+					"MediaStreams": []map[string]any{{
+						"Type":           "Subtitle",
+						"Codec":          "srt",
+						"IsExternal":     true,
+						"DeliveryMethod": "External",
+						"DeliveryUrl":    "https://cdn.example.test/Videos/" + originalItemID + "/" + originalMSID + "/Subtitles/2/0/Stream.srt?X-Emby-Token=upstream-token&API_KEY=upstream-token&mediaSourceId=" + originalMSID,
+					}},
+				}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/Videos/"+originalItemID+"/main.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-ENDLIST\n"))
+		case r.Method == http.MethodGet && r.URL.Path == "/Videos/"+originalItemID+"/"+originalMSID+"/Subtitles/2/0/Stream.srt":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("1\n00:00:00,000 --> 00:00:01,000\nsubtitle\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(upstream.URL), func(app *App, handler http.Handler) {
+		adminToken := loginToken(t, handler, "secret")
+		virtualItemID := app.IDStore.GetOrCreateVirtualID(originalItemID, app.Upstream.Clients()[0].ID)
+
+		rr := doJSONRequest(t, handler, http.MethodGet, "/Items/"+virtualItemID+"/PlaybackInfo", nil, adminToken)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("playback info status = %d body=%s", rr.Code, rr.Body.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		ms := payload["MediaSources"].([]any)[0].(map[string]any)
+		virtualMSID, _ := ms["Id"].(string)
+		transcodingURL, _ := ms["TranscodingUrl"].(string)
+		parsedT, err := url.Parse(transcodingURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parsedT.Query().Get("MediaSourceId") != virtualMSID || parsedT.Query().Has("mediaSourceId") || parsedT.Query().Has("playSessionId") {
+			t.Fatalf("TranscodingUrl retained case-variant ids: %q", transcodingURL)
+		}
+		if parsedT.Query().Has("X-Emby-Token") || parsedT.Query().Has("API_KEY") || strings.Contains(transcodingURL, "upstream-token") {
+			t.Fatalf("TranscodingUrl leaked upstream credential query keys: %q", transcodingURL)
+		}
+		trRR := httptest.NewRecorder()
+		handler.ServeHTTP(trRR, httptest.NewRequest(http.MethodGet, transcodingURL, nil))
+		if trRR.Code != http.StatusOK {
+			t.Fatalf("admin transcoding request status = %d body=%s", trRR.Code, trRR.Body.String())
+		}
+
+		deliveryURL, _ := ms["MediaStreams"].([]any)[0].(map[string]any)["DeliveryUrl"].(string)
+		parsedD, err := url.Parse(deliveryURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parsedD.Query().Has("X-Emby-Token") || parsedD.Query().Has("API_KEY") || strings.Contains(deliveryURL, "upstream-token") {
+			t.Fatalf("DeliveryUrl leaked upstream credential query keys for admin: %q", deliveryURL)
+		}
+		subRR := httptest.NewRecorder()
+		handler.ServeHTTP(subRR, httptest.NewRequest(http.MethodGet, deliveryURL, nil))
+		if subRR.Code != http.StatusOK {
+			t.Fatalf("admin subtitle request status = %d body=%s", subRR.Code, subRR.Body.String())
+		}
+	})
+}
+
+func TestRewriteMediaPathIDsHandlesEqualItemAndMediaSourceID(t *testing.T) {
+	got := rewriteMediaPathIDs("https://cdn.example.test/Videos/15511/15511/Subtitles/2/0/Stream.srt", "15511", "v-item", "15511", "v-ms")
+	want := "https://cdn.example.test/Videos/v-item/v-ms/Subtitles/2/0/Stream.srt"
+	if got != want {
+		t.Fatalf("rewriteMediaPathIDs() = %q, want %q", got, want)
+	}
+	gotRel := rewriteMediaPathIDs("/Audio/15511/15511/Subtitles/0/0/Stream.vtt", "15511", "v-item", "15511", "v-ms")
+	wantRel := "/Audio/v-item/v-ms/Subtitles/0/0/Stream.vtt"
+	if gotRel != wantRel {
+		t.Fatalf("rewriteMediaPathIDs(relative) = %q, want %q", gotRel, wantRel)
+	}
+}

@@ -424,13 +424,12 @@ collectPlayback:
 					proxyURL.Path = strings.Replace(proxyURL.Path, "/Videos/"+inst.OriginalID+"/", "/Videos/"+r.PathValue("itemId")+"/", 1)
 					proxyURL.Path = strings.Replace(proxyURL.Path, "/Audio/"+inst.OriginalID+"/", "/Audio/"+r.PathValue("itemId")+"/", 1)
 					queryValues := parsed.Query()
-					queryValues.Del("api_key")
-					queryValues.Del("ApiKey")
-					if regularUser {
-						for key := range queryValues {
-							if redirectCredentialQueryKey(key) {
-								queryValues.Del(key)
-							}
+					for key := range queryValues {
+						switch {
+						case redirectCredentialQueryKey(key),
+							strings.EqualFold(key, "MediaSourceId"),
+							strings.EqualFold(key, "PlaySessionId"):
+							queryValues.Del(key)
 						}
 					}
 					if originalMSID != "" {
@@ -474,13 +473,9 @@ collectPlayback:
 								if hadSource && virtualMSID != "" {
 									queryValues.Set("MediaSourceId", virtualMSID)
 								}
-								queryValues.Del("api_key")
-								queryValues.Del("ApiKey")
-								if regularUser {
-									for key := range queryValues {
-										if redirectCredentialQueryKey(key) {
-											queryValues.Del(key)
-										}
+								for key := range queryValues {
+									if redirectCredentialQueryKey(key) {
+										queryValues.Del(key)
 									}
 								}
 								if virtualPlaySessionID != "" {
@@ -595,6 +590,10 @@ func rewriteMediaPathIDs(raw, originalItemID, virtualItemID, originalMSID, virtu
 	changed := false
 	for i, segment := range segments {
 		switch {
+		case originalItemID != "" && virtualItemID != "" && segment == originalItemID &&
+			i > 0 && (strings.EqualFold(segments[i-1], "Videos") || strings.EqualFold(segments[i-1], "Audio") || strings.EqualFold(segments[i-1], "Items")):
+			segments[i] = virtualItemID
+			changed = true
 		case originalMSID != "" && virtualMSID != "" && segment == originalMSID:
 			segments[i] = virtualMSID
 			changed = true
