@@ -22,11 +22,11 @@ type watchCleanupOperation struct {
 }
 
 func (a *App) lifecycleDB() (*sqliteDB, error) {
-	if a.IDStore == nil || a.UserStore == nil || a.WatchStore == nil || a.HiddenLibraries == nil {
+	if a.IDStore == nil || a.UserStore == nil || a.WatchStore == nil || a.HiddenLibraries == nil || a.ActivityStore == nil {
 		return nil, fmt.Errorf("persistent lifecycle stores are unavailable")
 	}
 	db := a.IDStore.db
-	if db == nil || a.UserStore.db != db || a.WatchStore.db != db || a.HiddenLibraries.db != db {
+	if db == nil || a.UserStore.db != db || a.WatchStore.db != db || a.HiddenLibraries.db != db || a.ActivityStore.db != db {
 		return nil, fmt.Errorf("lifecycle stores do not share a persistent database")
 	}
 	return db, nil
@@ -50,7 +50,9 @@ func (a *App) lockLifecycleStores() func() {
 	a.IDStore.mu.Lock()
 	a.WatchStore.mu.Lock()
 	a.HiddenLibraries.writeMu.Lock()
+	a.ActivityStore.mu.Lock()
 	return func() {
+		a.ActivityStore.mu.Unlock()
 		a.HiddenLibraries.writeMu.Unlock()
 		a.WatchStore.mu.Unlock()
 		a.IDStore.mu.Unlock()
@@ -131,7 +133,10 @@ func (a *App) reloadLifecycleStoresLocked(reloadMappings bool) error {
 			return err
 		}
 	}
-	return a.HiddenLibraries.load()
+	if err := a.HiddenLibraries.load(); err != nil {
+		return err
+	}
+	return a.ActivityStore.reloadLocked()
 }
 
 type serverCleanupMemoryPlan struct {
@@ -247,6 +252,7 @@ func (a *App) applyServerCleanupSQL(db *sqliteDB, op watchCleanupOperation) (*se
 		`DELETE FROM user_servers WHERE server_id = ?`,
 		`DELETE FROM id_additional_instances WHERE server_id = ?`,
 		`DELETE FROM user_hidden_libraries WHERE server_id = ?`,
+		`DELETE FROM upstream_watch_activity WHERE server_id = ?`,
 	} {
 		if err := db.execParams(query, op.Target); err != nil {
 			return nil, err

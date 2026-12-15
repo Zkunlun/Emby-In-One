@@ -11,14 +11,15 @@ import (
 )
 
 type Config struct {
-	Path     string
-	DataDir  string
-	Server   ServerConfig
-	Admin    AdminConfig
-	Playback PlaybackConfig
-	Timeouts TimeoutsConfig
-	Proxies  []ProxyConfig
-	Upstream []UpstreamConfig
+	Path      string
+	DataDir   string
+	Server    ServerConfig
+	Admin     AdminConfig
+	Playback  PlaybackConfig
+	Keepalive KeepaliveConfig
+	Timeouts  TimeoutsConfig
+	Proxies   []ProxyConfig
+	Upstream  []UpstreamConfig
 }
 
 type ServerConfig struct {
@@ -35,6 +36,21 @@ type AdminConfig struct {
 
 type PlaybackConfig struct {
 	Mode string
+}
+
+type KeepaliveConfig struct {
+	Enabled       bool `json:"enabled"`
+	ThresholdDays int  `json:"thresholdDays"`
+}
+
+func (c *KeepaliveConfig) normalize() error {
+	if c.ThresholdDays == 0 {
+		c.ThresholdDays = 7
+	}
+	if c.ThresholdDays < 1 || c.ThresholdDays > 365 {
+		return errors.New("keepalive.thresholdDays must be between 1 and 365")
+	}
+	return nil
 }
 
 type TimeoutsConfig struct {
@@ -266,6 +282,12 @@ func (s *ConfigStore) Snapshot() Config {
 	return clone
 }
 
+func (s *ConfigStore) keepaliveSettings() KeepaliveConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.config.Keepalive
+}
+
 func (s *ConfigStore) Mutate(fn func(cfg *Config) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -322,7 +344,7 @@ func parseConfigYAML(raw string) (*Config, error) {
 				val = strings.TrimSpace(parts[1])
 			}
 			switch key {
-			case "server", "admin", "playback", "timeouts":
+			case "server", "admin", "playback", "keepalive", "timeouts":
 				section = key
 			case "proxies", "upstream":
 				section = key
@@ -357,7 +379,18 @@ func parseConfigYAML(raw string) (*Config, error) {
 			assignListField(cfg, listName, currentIndex, key, value)
 			continue
 		}
+		if section == "keepalive" && key == "thresholdDays" {
+			days, err := strconv.Atoi(parseStringValue(value))
+			if err != nil {
+				return nil, errors.New("keepalive.thresholdDays must be an integer")
+			}
+			cfg.Keepalive.ThresholdDays = days
+			continue
+		}
 		assignSectionField(cfg, section, key, value)
+	}
+	if err := cfg.Keepalive.normalize(); err != nil {
+		return nil, err
 	}
 	return cfg, nil
 }
@@ -477,6 +510,10 @@ func assignSectionField(cfg *Config, section, key, value string) {
 		if key == "mode" {
 			cfg.Playback.Mode = parseStringValue(value)
 		}
+	case "keepalive":
+		if key == "enabled" {
+			cfg.Keepalive.Enabled = parseBoolValue(value)
+		}
 	case "timeouts":
 		switch key {
 		case "api":
@@ -593,6 +630,10 @@ func renderConfigYAML(cfg *Config) string {
 
 	b.WriteString("playback:\n")
 	fmt.Fprintf(&b, "  mode: %s\n\n", yamlStr(cfg.Playback.Mode))
+
+	keepalive := cfg.Keepalive
+	_ = keepalive.normalize()
+	fmt.Fprintf(&b, "keepalive:\n  enabled: %t\n  thresholdDays: %d\n\n", keepalive.Enabled, keepalive.ThresholdDays)
 
 	b.WriteString("timeouts:\n")
 	fmt.Fprintf(&b, "  api: %d\n", cfg.Timeouts.API)

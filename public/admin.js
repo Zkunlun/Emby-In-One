@@ -15,8 +15,9 @@ createApp({
       ],
       stats: { upstreamCount: 0, upstreamOnline: 0, idMappings: { mappingCount: 0, persistent: true }, upstream: [] },
       activePlayback: [],
+      upstreamActivity: { enabled: false, items: [] },
       upstreamList: [], proxyList: [],
-      settings: { serverName: '', playbackMode: 'proxy', adminUsername: '', adminPassword: '', currentPassword: '', timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 } },
+      settings: { serverName: '', playbackMode: 'proxy', adminUsername: '', adminPassword: '', currentPassword: '', keepalive: { enabled: false, thresholdDays: 7 }, timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 } },
       adminUsernameOriginal: '',   // 服务端当前的管理员用户名，用于判断这次保存是否真的改了用户名
       logs: [], isLoadingLogs: false, downloadingLogs: false, saveSuccess: false,
       mutationPending: false, deletingServerId: null, refreshVersions: {}, readFailures: {}, readError: '', loginPending: false,
@@ -182,6 +183,9 @@ createApp({
     async refreshServers() {
       await Promise.all([
         this.readLatest('upstream','/admin/api/upstream', s => { this.upstreamList = s; }),
+        this.readLatest('upstream-activity', '/admin/api/upstream-activity', data => {
+          if (Array.isArray(data?.items)) this.upstreamActivity = data;
+        }),
         this.refreshProxies()
       ]);
       this.$nextTick(()=>lucide.createIcons());
@@ -190,13 +194,22 @@ createApp({
       await this.readLatest('proxies','/admin/api/proxies', p => { this.proxyList = p; });
       this.$nextTick(()=>lucide.createIcons());
     },
+    upstreamActivityLabel(serverId) {
+      if (!this.upstreamActivity.enabled) return '';
+      const status = this.upstreamActivity.items.find(item => item.serverId === serverId)?.status;
+      return { unknown: '暂无观影记录', healthy: '近期有观影', due: '待观影' }[status] || '';
+    },
     async refreshSettings() {
       await this.readLatest('settings','/admin/api/settings', s => {
-        this.settings = { ...this.settings, ...s, adminPassword: '', currentPassword: '', timeouts: s.timeouts || this.settings.timeouts };
+        this.settings = { ...this.settings, ...s, adminPassword: '', currentPassword: '', timeouts: s.timeouts || this.settings.timeouts, keepalive: s.keepalive || this.settings.keepalive };
         this.adminUsernameOriginal = s.adminUsername || '';
       });
     },
     async saveSettings() { return this.runMutation(async () => {
+      const threshold = this.settings.keepalive?.thresholdDays;
+      if (threshold !== undefined && (!Number.isInteger(threshold) || threshold < 1 || threshold > 365)) {
+        alert('观影提醒阈值必须为 1 至 365 天的整数'); return;
+      }
       const nextUsername = (this.settings.adminUsername || '').trim();
       const usernameChanged = !!nextUsername && nextUsername !== this.adminUsernameOriginal;
       const passwordChanged = !!this.settings.adminPassword;

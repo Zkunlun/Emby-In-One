@@ -505,6 +505,7 @@ func (a *App) handleSessionPlaying(w http.ResponseWriter, r *http.Request) {
 	// Local watch state and the lease heartbeat commit only after the upstream
 	// has confirmed the Playing event with a 2xx response.
 	a.recordSessionWatchEvent(r, virtualItemID, body, serverID, playbackWatchStarted)
+	a.notePassiveUpstreamActivity(requestContextFrom(r.Context()), serverID, "playing")
 	a.heartbeatPlaybackLease(requestContextFrom(r.Context()), serverID)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -565,6 +566,7 @@ func (a *App) handleSessionPlayingProgress(w http.ResponseWriter, r *http.Reques
 	// Local watch state and the lease heartbeat commit only after the upstream
 	// has confirmed the Progress event with a 2xx response.
 	a.recordSessionWatchEvent(r, virtualItemID, body, serverID, playbackWatchProgress)
+	a.notePassiveUpstreamActivity(requestContextFrom(r.Context()), serverID, "progress")
 	a.heartbeatPlaybackLease(requestContextFrom(r.Context()), serverID)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -795,6 +797,9 @@ func (a *App) handleUserPlayingItem(w http.ResponseWriter, r *http.Request, meth
 	err := a.forwardNoContent(r, resolved.Client, method, path, query, nil)
 	if err == nil || kind == playbackWatchStopped {
 		a.recordLegacyWatchEvent(r, resolved.ServerID, query, kind)
+	}
+	if err == nil && kind == playbackWatchStarted {
+		a.notePassiveUpstreamActivity(requestContextFrom(r.Context()), resolved.ServerID, "playing")
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

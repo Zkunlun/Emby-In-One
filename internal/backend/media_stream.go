@@ -158,11 +158,19 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 		if a.Logger != nil {
 			a.Logger.Debugf("%s redirect: %s/%s/%s -> 302 %s", route.label, route.pathPrefix, virtualItemID, rest, formatOutboundURLForLog(redirectURL))
 		}
+		if pathSourceID == "" && isPassivePlaybackStream(r, upstreamPath) {
+			a.notePassiveUpstreamActivity(reqCtx, client.ID, "redirect")
+		}
 		http.Redirect(w, r, redirectURL, http.StatusFound)
 		return
 	}
 
 	a.forwardStream(w, r, client, upstreamPath, query, rest, virtualItemID)
+}
+
+func isPassivePlaybackStream(r *http.Request, upstreamPath string) bool {
+	path := strings.ToLower(upstreamPath)
+	return r.Method == http.MethodGet && !strings.Contains(path, "/subtitles/") && !strings.Contains(path, "/attachments/")
 }
 
 // forwardStream performs the upstream request and copies the response back,
@@ -219,6 +227,10 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 		copyStreamResponseHeaders(w, resp)
 		w.WriteHeader(resp.StatusCode)
 		return
+	}
+
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && isPassivePlaybackStream(r, upstreamPath) {
+		a.notePassiveUpstreamActivity(reqCtx, client.ID, "stream")
 	}
 
 	var bodyReader io.Reader = resp.Body

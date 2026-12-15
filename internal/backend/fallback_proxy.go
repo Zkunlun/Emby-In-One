@@ -106,6 +106,10 @@ func (a *App) handleFallbackProxyWithWatchEvent(w http.ResponseWriter, r *http.R
 		writeMediaSelectionError(w, errMediaAccessDenied)
 		return
 	}
+	if watchKind != nil && *watchKind == playbackWatchProgress &&
+		resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		a.notePassiveUpstreamActivity(reqCtx, serverID, "progress")
+	}
 
 	// Content-Length is deliberately not copied here. Every buffered path below
 	// re-serializes the payload (JSON is re-encoded after ID rewriting, HTML errors are

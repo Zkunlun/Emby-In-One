@@ -320,6 +320,27 @@ check('bundled stylesheet supports capacity layout and disabled save feedback', 
 check('real Vue template compiles without errors', () => {
   assert.deepEqual(compileErrors, []); assert.equal(typeof render, 'function');
 });
+check('server rows display activity only when passive reminders are enabled', () => {
+  const h = panel();
+  h.app.isLoggedIn = true;
+  h.app.currentPage = 'servers';
+  h.app.upstreamList = [{ ...servers()[0], aggregationDisabled: true }];
+  h.app.upstreamActivity = { enabled: false, items: [{ serverId: 'a', status: 'due' }] };
+  let text = textOf(render(h.app, []));
+  assert.match(text, /已暂停聚合/);
+  assert.doesNotMatch(text, /待观影/);
+  h.app.upstreamActivity.enabled = true;
+  text = textOf(render(h.app, []));
+  assert.match(text, /待观影/);
+});
+check('dashboard renders the live playback rows', () => {
+  const h = panel();
+  h.app.isLoggedIn = true;
+  h.app.activePlayback = [{ userId: 'u', username: 'alice', serverId: 'a', serverName: 'Alpha', itemTitle: 'A movie', deviceName: 'Living room', lastSeenAt: 0 }];
+  const text = textOf(render(h.app, []));
+  assert.match(text, /活跃播放会话/);
+  assert.match(text, /alice.*Alpha.*Living room.*A movie/);
+});
 check('rendered server page displays assigned/unlimited capacities and chosen label', () => {
   const h = panel(); h.app.isLoggedIn = true; h.app.currentPage = 'servers'; h.app.upstreamList = servers(2);
   const text = textOf(render(h.app, []));

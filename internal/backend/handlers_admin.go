@@ -35,12 +35,13 @@ type adminUpstreamInput struct {
 }
 
 type adminSettingsInput struct {
-	ServerName      *string        `json:"serverName"`
-	PlaybackMode    *string        `json:"playbackMode"`
-	AdminUsername   *string        `json:"adminUsername"`
-	AdminPassword   *string        `json:"adminPassword"`
-	CurrentPassword *string        `json:"currentPassword"`
-	Timeouts        map[string]any `json:"timeouts"`
+	ServerName      *string              `json:"serverName"`
+	PlaybackMode    *string              `json:"playbackMode"`
+	AdminUsername   *string              `json:"adminUsername"`
+	AdminPassword   *string              `json:"adminPassword"`
+	CurrentPassword *string              `json:"currentPassword"`
+	Timeouts        map[string]any       `json:"timeouts"`
+	Keepalive       *adminKeepaliveInput `json:"keepalive"`
 }
 
 type adminProxyInput struct {
@@ -597,6 +598,7 @@ func (a *App) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		"port":          cfg.Server.Port,
 		"playbackMode":  cfg.Playback.Mode,
 		"adminUsername": cfg.Admin.Username,
+		"keepalive":     cfg.Keepalive,
 		"timeouts": map[string]any{
 			"api":                 cfg.Timeouts.API,
 			"global":              cfg.Timeouts.Global,
@@ -623,6 +625,12 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 	cfg := a.ConfigStore.Snapshot()
 	nextCfg := cfg
 
+	if body.Keepalive != nil {
+		if err := body.Keepalive.apply(&nextCfg.Keepalive); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+	}
 	if body.ServerName != nil {
 		name := strings.TrimSpace(*body.ServerName)
 		if err := validateRequiredLength("serverName", name, 1, 100); err != nil {

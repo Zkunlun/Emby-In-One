@@ -23,6 +23,7 @@ type App struct {
 	UserStore         *UserStore
 	WatchStore        *WatchStore
 	HiddenLibraries   *HiddenLibraryStore
+	ActivityStore     *UpstreamActivityStore
 	clientPreferences *clientPreferencesStore
 	libraryCache      *upstreamLibraryCache
 	sourceProbeCache  detailProbeCache
@@ -72,6 +73,7 @@ func NewApp() (*App, error) {
 	var users *UserStore
 	var watch *WatchStore
 	var hidden *HiddenLibraryStore
+	var activity *UpstreamActivityStore
 	var prefs *clientPreferencesStore
 	if db := idStore.DB(); db != nil {
 		users, err = NewUserStore(db, logger)
@@ -83,6 +85,10 @@ func NewApp() (*App, error) {
 			return nil, err
 		}
 		hidden, err = NewHiddenLibraryStore(db, logger)
+		if err != nil {
+			return nil, err
+		}
+		activity, err = newUpstreamActivityStore(db)
 		if err != nil {
 			return nil, err
 		}
@@ -98,7 +104,7 @@ func NewApp() (*App, error) {
 	}
 	app := &App{ConfigStore: configStore, Logger: logger, IDStore: idStore,
 		Identity: identity, Auth: auth, UserStore: users, WatchStore: watch,
-		HiddenLibraries: hidden, clientPreferences: prefs, libraryCache: newUpstreamLibraryCache(),
+		HiddenLibraries: hidden, ActivityStore: activity, clientPreferences: prefs, libraryCache: newUpstreamLibraryCache(),
 		PlaybackLimiter: NewPlaybackLimiter(), playbackRoutes: newPlaybackRouteStore()}
 	app.watchLifecycleMu.Lock()
 	app.publishConfiguredSourcesLocked(configStore.Snapshot())

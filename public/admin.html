@@ -170,7 +170,7 @@
             <td class="px-6 py-4 text-sm">{{ getProxyName(s.proxyId) }}</td>
             <td class="px-6 py-4"><span v-if="s.priorityMetadata" class="px-2 py-0.5 bg-purple-100 text-purple-700 rounded text-xs font-bold">元数据优先</span></td>
             <td class="px-6 py-4 text-sm whitespace-nowrap" title="普通用户授权数量 / 授权容量；管理员不占名额">{{ capacityUsage(s) }}</td>
-            <td class="px-6 py-4 whitespace-nowrap"><span :class="s.online ? 'bg-green-50 text-green-600' : 'bg-red-50 text-red-600'" class="px-2 py-1 rounded-full text-xs font-bold border">{{ s.online ? '在线' : '离线' }}</span> <button @click="toggleServerAggregation(s)" :disabled="mutationPending" :aria-pressed="!!s.aggregationDisabled" :class="s.aggregationDisabled ? 'bg-amber-50 text-amber-600' : 'bg-slate-100 text-slate-600'" class="px-2 py-1 rounded-full text-xs border disabled:opacity-50">{{ s.aggregationDisabled ? '已暂停聚合' : '参与聚合' }}</button></td>
+            <td class="px-6 py-4 whitespace-nowrap"><span :class="s.online ? 'bg-green-50 text-green-600' : 'bg-red-50 text-red-600'" class="px-2 py-1 rounded-full text-xs font-bold border">{{ s.online ? '在线' : '离线' }}</span> <button @click="toggleServerAggregation(s)" :disabled="mutationPending" :aria-pressed="!!s.aggregationDisabled" :class="s.aggregationDisabled ? 'bg-amber-50 text-amber-600' : 'bg-slate-100 text-slate-600'" class="px-2 py-1 rounded-full text-xs border disabled:opacity-50">{{ s.aggregationDisabled ? '已暂停聚合' : '参与聚合' }}</button> <span v-if="upstreamActivityLabel(s.id)" class="px-2 py-1 rounded-full text-xs bg-slate-100 text-slate-600">{{ upstreamActivityLabel(s.id) }}</span></td>
             <td class="px-6 py-4"><div class="flex space-x-2"><button @click="editServer(s)" :disabled="mutationPending" class="p-2 text-slate-400 hover:text-blue-600"><i data-lucide="edit-3" class="w-4 h-4"></i></button><button @click="reconnectServer(s.id || s.index)" :disabled="mutationPending" class="p-2 text-slate-400 hover:text-green-600"><i data-lucide="refresh-cw" class="w-4 h-4"></i></button><button @click="deleteServer(s.id || s.index)" :disabled="mutationPending" class="p-2 text-slate-400 hover:text-red-600"><span v-if="deletingServerId === (s.id || s.index)" class="text-xs text-red-600 whitespace-nowrap">删除中...</span><i v-else data-lucide="trash-2" class="w-4 h-4"></i></button></div></td>
           </tr>
         </tbody>
@@ -216,6 +216,11 @@
           <div><label class="block text-sm font-medium mb-1">元数据获取宽恕期 (ms) <span class="text-slate-400 font-normal">0=禁用</span></label><input type="number" v-model.number="settings.timeouts.metadataGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
           <div><label class="block text-sm font-medium mb-1">最新添加宽恕期 (ms) <span class="text-slate-400 font-normal">0=禁用</span></label><input type="number" v-model.number="settings.timeouts.latestGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
         </div>
+      </div>
+      <div class="space-y-3">
+        <label class="flex items-center space-x-2 text-sm font-medium"><input type="checkbox" v-model="settings.keepalive.enabled" class="w-4 h-4 rounded border-slate-300 text-blue-600"><span>被动观影保活提醒（默认关闭）</span></label>
+        <p class="text-xs text-slate-500">仅记录真实观影活动并在上游节点显示提醒。开启后，系统仍由观影请求触发记录。</p>
+        <label class="block text-sm font-medium">提醒阈值（天） <input type="number" v-model.number="settings.keepalive.thresholdDays" min="1" max="365" step="1" class="w-24 px-3 py-2 border rounded-lg"></label>
       </div>
       <div class="pt-4 flex items-center space-x-4"><button @click="saveSettings" :disabled="mutationPending" class="btn-primary px-8 py-2.5 rounded-xl font-bold">保存修改</button><span v-if="saveSuccess" class="text-green-600 text-sm flex items-center space-x-1"><i data-lucide="check-circle" class="w-4 h-4"></i><span>保存成功！</span></span></div>
     </div>
