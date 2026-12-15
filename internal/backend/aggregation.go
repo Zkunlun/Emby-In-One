@@ -8,9 +8,10 @@ import (
 
 // aggregationConfig controls the behavior of parallel upstream aggregation.
 type aggregationConfig struct {
-	gracePeriod     time.Duration // 0 = wait for all
-	globalTimeout   time.Duration // hard deadline for background goroutines and the caller
-	graceAfterItems bool          // only start grace after a non-empty success (Shows)
+	gracePeriod        time.Duration // 0 = wait for all
+	globalTimeout      time.Duration // hard deadline for background goroutines and the caller
+	graceAfterItems    bool          // only start grace after a non-empty success (Shows)
+	cancelOnParentDone bool          // cancel upstream tasks immediately when caller cancels
 }
 
 // indexedResult pairs a server index with its upstream fetch result.
@@ -33,7 +34,11 @@ func (a *App) aggregateUpstreams(parentCtx context.Context, cfg aggregationConfi
 	if bgTimeout <= 0 {
 		bgTimeout = 15 * time.Second
 	}
-	bgCtx, bgCancel := context.WithTimeout(context.Background(), bgTimeout)
+	bgParent := context.Background()
+	if cfg.cancelOnParentDone {
+		bgParent = parentCtx
+	}
+	bgCtx, bgCancel := context.WithTimeout(bgParent, bgTimeout)
 
 	resultCh := make(chan indexedResult, len(tasks))
 
@@ -79,6 +84,10 @@ func (a *App) aggregateUpstreams(parentCtx context.Context, cfg aggregationConfi
 			a.drainBackgroundResults(bgCtx, bgCancel, resultCh, len(tasks)-received)
 			return collected
 		case <-parentCtx.Done():
+			if cfg.cancelOnParentDone {
+				bgCancel()
+				return collected
+			}
 			a.drainBackgroundResults(bgCtx, bgCancel, resultCh, len(tasks)-received)
 			return collected
 		}

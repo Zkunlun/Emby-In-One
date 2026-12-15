@@ -105,6 +105,8 @@ func (a *App) requestBatchItems(ctx context.Context, reqCtx *RequestContext, cli
 	detailCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	items := make([]map[string]any, 0, len(ids))
+	succeeded, notFound := 0, 0
+	var lastBadRequest error
 	for _, id := range ids {
 		if err := detailCtx.Err(); err != nil {
 			return nil, false, err
@@ -113,16 +115,24 @@ func (a *App) requestBatchItems(ctx context.Context, reqCtx *RequestContext, cli
 			return nil, false, errMediaAccessDenied
 		}
 		value, err := fetch(detailCtx, userPath+"/"+url.PathEscape(id), detailQuery)
-		if upstreamStatusIs(err, http.StatusNotFound) || upstreamStatusIs(err, http.StatusBadRequest) {
+		switch {
+		case upstreamStatusIs(err, http.StatusNotFound):
+			notFound++
 			continue
-		}
-		if err != nil {
+		case upstreamStatusIs(err, http.StatusBadRequest):
+			lastBadRequest = err
+			continue
+		case err != nil:
 			return nil, false, err
 		}
+		succeeded++
 		item, ok := value.(map[string]any)
 		if ok && mergeWireItemID(item) == id && batchDetailTypeMatches(query, itemText(item, "Type")) {
 			items = append(items, item)
 		}
+	}
+	if succeeded == 0 && notFound == 0 && lastBadRequest != nil {
+		return nil, false, lastBadRequest
 	}
 	sortItemMetadata(items, query, true)
 	return paginateItems(items, query), true, nil

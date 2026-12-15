@@ -283,3 +283,192 @@ func TestTranslateBatchIDQuery_AcceptsWithinLimit(t *testing.T) {
 		t.Error("expected batch within limit to be accepted")
 	}
 }
+
+func TestBatchQueryWithParentIDDeduplicatesBeforePaging(t *testing.T) {
+	var sawBatchQuery atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		items := []map[string]any{
+			{"Id": "item-1a", "Type": "Movie", "Name": "Merged Movie", "ProductionYear": 2024},
+			{"Id": "item-1b", "Type": "Movie", "Name": "Merged Movie", "ProductionYear": 2024},
+			{"Id": "item-2", "Type": "Movie", "Name": "Second Movie", "ProductionYear": 2023},
+		}
+		switch r.URL.Path {
+		case "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "token-a", "User": map[string]any{"Id": "user-a"}})
+		case "/Items", "/Users/user-a/Items":
+			if r.URL.Query().Has("IncludeItemTypes") {
+				sawBatchQuery.Store(true)
+				if r.URL.Query().Get("ParentId") != "lib-1" || r.URL.Query().Get("StartIndex") != "0" || r.URL.Query().Get("Limit") == "1" {
+					t.Errorf("upstream parent batch received unexpected query: %v", r.URL.Query())
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": items, "TotalRecordCount": len(items), "StartIndex": 0})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(upstream.URL), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		srvID := app.Upstream.Clients()[0].ID
+		parent := app.IDStore.GetOrCreateVirtualID("lib-1", srvID)
+		v1 := app.IDStore.GetOrCreateVirtualID("item-1a", srvID)
+		app.IDStore.AssociateAdditionalInstance(v1, "item-1b", srvID)
+		v2 := app.IDStore.GetOrCreateVirtualID("item-2", srvID)
+
+		rr := doJSONRequest(t, handler, http.MethodGet, "/Users/me/Items?ParentId="+parent+"&Ids="+v1+","+v2+"&IncludeItemTypes=Movie&StartIndex=1&Limit=1", nil, token)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("parent batch status = %d body=%s", rr.Code, rr.Body.String())
+		}
+		if !sawBatchQuery.Load() {
+			t.Fatal("expected upstream batch query with ParentId")
+		}
+		page := decodeItemsResponse(t, rr.Body.Bytes())
+		items := asItems(page)
+		if itemTotal(t, rr.Body.Bytes()) != 2 || len(items) != 1 || page["StartIndex"] != float64(1) || items[0]["Id"] != v2 {
+			t.Fatalf("unexpected deduped parent page: %s", rr.Body.String())
+		}
+	})
+}
+
+func TestBatchQueryDropsHiddenLibraryViews(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "token-a", "User": map[string]any{"Id": "user-a"}})
+		case "/Items", "/Users/user-a/Items":
+			items := []map[string]any{
+				{"Id": "lib-hidden", "Type": "UserView", "Name": "Hidden Library"},
+				{"Id": "mov-visible", "Type": "Movie", "Name": "Visible Movie"},
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": items, "TotalRecordCount": len(items), "StartIndex": 0})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(upstream.URL), func(app *App, handler http.Handler) {
+		token := createRegularUser(t, handler)
+		userID := app.Auth.ValidateToken(token).UserID
+		srvID := app.Upstream.Clients()[0].ID
+		folder := app.IDStore.GetOrCreateVirtualID("folder-root", srvID)
+		hidden := app.IDStore.GetOrCreateVirtualID("lib-hidden", srvID)
+		visible := app.IDStore.GetOrCreateVirtualID("mov-visible", srvID)
+		if err := app.HiddenLibraries.SetServerHidden(userID, srvID, []string{"lib-hidden"}); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, endpoint := range []string{
+			"/Items?Ids=" + hidden + "," + visible,
+			"/Users/me/Items?ParentId=" + folder + "&Ids=" + hidden + "," + visible,
+		} {
+			rr := doJSONRequest(t, handler, http.MethodGet, endpoint, nil, token)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("%s status = %d body=%s", endpoint, rr.Code, rr.Body.String())
+			}
+			items := asItems(decodeItemsResponse(t, rr.Body.Bytes()))
+			if itemTotal(t, rr.Body.Bytes()) != 1 || len(items) != 1 || items[0]["Id"] != visible {
+				t.Fatalf("%s leaked hidden library view: %s", endpoint, rr.Body.String())
+			}
+		}
+	})
+}
+
+func TestBatchQueryStopsDetailFallbackOnClientCancel(t *testing.T) {
+	var detailCalls atomic.Int32
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "token-a", "User": map[string]any{"Id": "user-a"}})
+		case r.URL.Path == "/Items" || r.URL.Path == "/Users/user-a/Items":
+			http.Error(w, "batch unsupported", http.StatusBadRequest)
+		case strings.HasPrefix(r.URL.Path, "/Users/user-a/Items/"):
+			if detailCalls.Add(1) == 1 {
+				close(firstEntered)
+				<-releaseFirst
+			}
+			id := strings.TrimPrefix(r.URL.Path, "/Users/user-a/Items/")
+			_ = json.NewEncoder(w).Encode(map[string]any{"Id": id, "Type": "Movie", "Name": id})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer func() {
+		select {
+		case <-releaseFirst:
+		default:
+			close(releaseFirst)
+		}
+		upstream.Close()
+	}()
+
+	withTempAppConfig(t, singleUpstreamConfig(upstream.URL), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		srvID := app.Upstream.Clients()[0].ID
+		id1 := app.IDStore.GetOrCreateVirtualID("m-1", srvID)
+		id2 := app.IDStore.GetOrCreateVirtualID("m-2", srvID)
+		id3 := app.IDStore.GetOrCreateVirtualID("m-3", srvID)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest(http.MethodGet, "/Items?Ids="+id1+","+id2+","+id3, nil).WithContext(ctx)
+		req.Header.Set("X-Emby-Token", token)
+		rr := httptest.NewRecorder()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handler.ServeHTTP(rr, req)
+		}()
+
+		<-firstEntered
+		cancel()
+		close(releaseFirst)
+		<-done
+
+		if calls := detailCalls.Load(); calls != 1 {
+			t.Fatalf("expected detail fallback to stop after cancel, got %d detail calls", calls)
+		}
+	})
+}
+
+func TestBatchQueryDetailFallbackFailsWhenAllRequestsReturn400(t *testing.T) {
+	var detailStatus atomic.Int32
+	detailStatus.Store(http.StatusBadRequest)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "token-a", "User": map[string]any{"Id": "user-a"}})
+		case r.URL.Path == "/Items" || r.URL.Path == "/Users/user-a/Items":
+			http.Error(w, "batch unsupported", http.StatusBadRequest)
+		case strings.HasPrefix(r.URL.Path, "/Users/user-a/Items/"):
+			http.Error(w, "detail rejected", int(detailStatus.Load()))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(upstream.URL), func(app *App, handler http.Handler) {
+		token := loginToken(t, handler, "secret")
+		srvID := app.Upstream.Clients()[0].ID
+		id1 := app.IDStore.GetOrCreateVirtualID("bad-1", srvID)
+		id2 := app.IDStore.GetOrCreateVirtualID("bad-2", srvID)
+
+		rr := doJSONRequest(t, handler, http.MethodGet, "/Items?Ids="+id1+","+id2, nil, token)
+		if rr.Code != http.StatusBadGateway {
+			t.Fatalf("all-400 detail fallback status = %d body=%s, want 502", rr.Code, rr.Body.String())
+		}
+
+		detailStatus.Store(http.StatusNotFound)
+		rr = doJSONRequest(t, handler, http.MethodGet, "/Items?Ids="+id1+","+id2, nil, token)
+		if rr.Code != http.StatusOK || itemTotal(t, rr.Body.Bytes()) != 0 {
+			t.Fatalf("all-404 detail fallback status = %d body=%s, want 200 empty", rr.Code, rr.Body.String())
+		}
+	})
+}

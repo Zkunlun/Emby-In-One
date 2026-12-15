@@ -118,7 +118,8 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	}
 
 	collected := a.aggregateUpstreams(r.Context(), aggregationConfig{
-		globalTimeout: globalTimeout,
+		globalTimeout:      globalTimeout,
+		cancelOnParentDone: hasBatchItemIDs(query),
 	}, tasks)
 	if len(collected) == 0 {
 		if r.Context().Err() == nil {
@@ -127,6 +128,9 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	collected = a.hydrateMergeResults(r, collected)
+	if hidden := a.hiddenLibrariesFor(reqCtx); len(hidden) > 0 {
+		dropHiddenLibraryViews(collected, hidden)
+	}
 	merged := a.mergedItemsPayload(collected, a.clientFacingUserIDFor(r), reqCtx)
 	items := a.filterRequestedMergeItems(query, asItems(merged))
 	if localFilter {
@@ -163,13 +167,20 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		// scopes the query to the requested container, but it no longer decides which
 		// of that container's items the user sees.
 		filter, localFilter := a.prepareLocalUserFilter(w, r, query)
+		isBatch := hasBatchItemIDs(query)
+		if isBatch && !localFilter {
+			requestMergedCandidateSet(query)
+			if hasNativeItemSort(r.URL.Query()) {
+				prepareNativeItemSort(query)
+			}
+		}
 		fullSources := requestMergeFields(query)
 		removePathScopedItemsUserQuery(query)
 		reqCtx := requestContextFrom(r.Context())
 		var payload any
 		var err error
 		var budget *batchItemBudget
-		if hasBatchItemIDs(query) {
+		if isBatch {
 			translated, ok := translateBatchIDQueryForServer(query, resolved.ServerID, a.IDStore)
 			if !ok {
 				a.writePagedUserItems(w, r, nil)
@@ -189,7 +200,18 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		if !a.requireServerAccess(w, r, resolved) {
 			return
 		}
-		items := a.rewriteMergeResponseItems(r, asItems(payload), resolved.ServerID, fullSources, budget)
+		rawItems := asItems(payload)
+		if isBatch {
+			if hidden := a.hiddenLibrariesFor(reqCtx); len(hidden) > 0 {
+				filteredResults := []upstreamItemsResult{{ServerID: resolved.ServerID, Items: rawItems}}
+				dropHiddenLibraryViews(filteredResults, hidden)
+				rawItems = filteredResults[0].Items
+			}
+		}
+		items := a.rewriteMergeResponseItems(r, rawItems, resolved.ServerID, fullSources, budget)
+		if isBatch {
+			items = a.filterRequestedMergeItems(query, items)
+		}
 		if block, ok := payload.(map[string]any); ok {
 			block["Items"] = toAnySlice(items)
 		}
@@ -200,6 +222,13 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.overlayLocalUserDataItems(r, items)
+		if isBatch {
+			if hasNativeItemSort(r.URL.Query()) {
+				sortItemMetadata(items, r.URL.Query(), true)
+			}
+			a.writePagedUserItems(w, r, items)
+			return
+		}
 		writeJSON(w, http.StatusOK, payload)
 		return
 	}
