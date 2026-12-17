@@ -1,18 +1,32 @@
 const { createApp } = Vue;
+
+function renderIcon(element, { value, oldValue }) {
+  if (typeof document === 'undefined' || typeof lucide === 'undefined' || !lucide.icons || typeof lucide.createElement !== 'function' || value === oldValue) return;
+  const icon = lucide.icons[value];
+  if (icon) element.replaceChildren(lucide.createElement(icon, { width: '1em', height: '1em' }));
+}
+
 createApp({
+  directives: { icon: { mounted: renderIcon, updated: renderIcon } },
   data() {
     return {
       isLoggedIn: false, loginForm: { user: '', pass: '' }, loginError: '',
       showSidebar: false,
       clientInfo: null,
-      currentPage: 'dashboard', pages: [
-        {id:'dashboard', name:'系统概览', icon:'layout-dashboard'},
-        {id:'servers', name:'上游节点', icon:'server'},
-        {id:'ua-library', name:'常驻 UA 库', icon:'fingerprint'},
-        {id:'users', name:'用户管理', icon:'users'},
-        {id:'proxies', name:'网络代理', icon:'shield'},
-        {id:'settings', name:'全局设置', icon:'settings'},
-        {id:'logs', name:'运行日志', icon:'terminal'}
+      currentPage: 'dashboard', pageGroups: [
+        { name: '运行监控', pages: [
+          { id:'dashboard', name:'系统概览', icon:'LayoutDashboard', description:'查看上游连接、映射存储和实时播放情况。' },
+          { id:'logs', name:'运行日志', icon:'Terminal', description:'按级别或关键词筛选服务端日志。' }
+        ] },
+        { name: '资源配置', pages: [
+          { id:'servers', name:'上游节点', icon:'Server', description:'管理 Emby 连接、聚合顺序和播放路由。' },
+          { id:'ua-library', name:'常驻 UA 库', icon:'Fingerprint', description:'保存客户端标识，供多个上游节点复用。' },
+          { id:'proxies', name:'网络代理', icon:'Network', description:'管理上游使用的 HTTP 代理并测试连通性。' }
+        ] },
+        { name: '系统与权限', pages: [
+          { id:'users', name:'用户管理', icon:'Users', description:'管理用户账户、上游访问范围和首页媒体库。' },
+          { id:'settings', name:'全局设置', icon:'Settings', description:'配置系统默认行为、管理员账户与请求时限。' }
+        ] }
       ],
       stats: { upstreamCount: 0, upstreamOnline: 0, idMappings: { mappingCount: 0, persistent: true }, upstream: [] },
       activePlayback: [],
@@ -23,40 +37,184 @@ createApp({
       adminUsernameOriginal: '',   // 服务端当前的管理员用户名，用于判断这次保存是否真的改了用户名
       logs: [], isLoadingLogs: false, downloadingLogs: false, saveSuccess: false,
       mutationPending: false, deletingServerId: null, refreshVersions: {}, readFailures: {}, readError: '', loginPending: false,
-      logLevelFilter: 'ALL', logSearch: '',
-      showModal: false, editIndex: null, serverForm: {},
+      logLevelFilter: 'ALL', logSearch: '', logWrap: true,
+      showModal: false, editID: null, editIndex: null, serverForm: {},
       showProxyModal: false, proxyForm: { name: '', url: '' },
       proxyTestState: { loading: false, result: null },
+      proxyResults: {},
+      toasts: [], toastSequence: 0, confirmDialog: null,
       userList: [], showUserModal: false, editUserId: null, userForm: { username: '', password: '', enabled: true, allowedServers: [] },
       userLibraryGroups: [], adminHomeOpen: false, adminLibraryGroups: [], libraryGroupsLoading: false,
       adminLibraryGroupsLoading: false, userLibraryDirty: false, userPasswordMode: 'keep'
     };
   },
-  computed: { pageTitle() { return this.pages.find(p => p.id === this.currentPage)?.name || '管理面板'; },
+  computed: {
+    pageInfo() { return this.pageGroups.flatMap(group => group.pages).find(page => page.id === this.currentPage); },
+    activeDialog() {
+      if (this.confirmDialog) return 'confirmDialog';
+      return ['showModal', 'showUserModal', 'adminHomeOpen', 'showUAProfileModal', 'showProxyModal'].find(key => this[key]);
+    },
+    versionLabel() {
+      const version = this.stats.version;
+      return version && (/^\d/.test(version) ? 'v' + version : version);
+    },
     dashStats() { return [
-      {label:'上游服务器', val:this.stats.upstreamCount, icon:'server', bg:'bg-blue-50 text-blue-600'},
-      {label:'在线节点', val:this.stats.upstreamOnline, icon:'activity', bg:'bg-green-50 text-green-600'},
-      {label:'ID 映射数', val:this.stats.idMappings.mappingCount, icon:'link', bg:'bg-purple-50 text-purple-600'},
-      {label:'存储引擎', val:this.stats.idMappings.persistent?'SQLite':'Memory', icon:'database', bg:'bg-orange-50 text-orange-600'}
+      { label:'上游服务器', val:this.stats.upstreamCount, icon:'Server', detail:'已配置节点' },
+      { label:'在线节点', val:this.stats.upstreamOnline, icon:'Activity', detail:this.stats.upstreamCount ? `${this.stats.upstreamOnline} / ${this.stats.upstreamCount} 个节点可用` : '暂无节点' },
+      { label:'ID 映射数', val:this.stats.idMappings.mappingCount, icon:'Link2', detail:'已登记的媒体标识' },
+      { label:'存储引擎', val:this.stats.idMappings.persistent ? 'SQLite' : 'Memory', icon:'Database', detail:this.stats.idMappings.persistent ? '持久化存储' : '内存存储' }
     ];},
     filteredLogs() {
+      const query = this.logSearch.trim().toLowerCase();
       return this.logs.filter(l => {
         if (this.logLevelFilter !== 'ALL' && l.level.toUpperCase() !== this.logLevelFilter) return false;
-        if (this.logSearch && !l.message.toLowerCase().includes(this.logSearch.toLowerCase())) return false;
+        if (query && !l.message.toLowerCase().includes(query)) return false;
         return true;
       });
     }
   },
   watch: {
-    currentPage(v) { if(v !== 'dashboard') this.cancelActivePlaybackPolling(); if(this._refreshTimer) clearTimeout(this._refreshTimer); this._refreshTimer = setTimeout(()=>{this.refresh(); this.$nextTick(() => lucide.createIcons());}, 50); },
+    currentPage(v) { if(v !== 'dashboard') this.cancelActivePlaybackPolling(); if(this._refreshTimer) clearTimeout(this._refreshTimer); this._refreshTimer = setTimeout(() => this.refresh(), 50); },
+    activeDialog(next, previous) {
+      if (typeof document === 'undefined') return;
+      if (next) {
+        if (!previous) this._dialogTrigger = document.activeElement;
+        this.$nextTick(() => this.$refs.dialog?.focus());
+      } else if (!this.mutationPending) {
+        this.$nextTick(this.restoreDialogFocus);
+      }
+    },
     'serverForm.playbackMode'(v) { if(v === 'redirect' && this.serverForm) this.serverForm.proxyId = null; }
   },
-  mounted() { const t = localStorage.getItem('eio_token'); if(t) this.checkAuth(t); this.$nextTick(() => lucide.createIcons()); },
+  mounted() {
+    if (typeof window !== 'undefined') window.addEventListener('keydown', this.handleKeydown);
+    const token = localStorage.getItem('eio_token');
+    if (token) this.checkAuth();
+  },
+  beforeUnmount() {
+    if (typeof window !== 'undefined') window.removeEventListener('keydown', this.handleKeydown);
+    clearTimeout(this._refreshTimer);
+    clearTimeout(this._settingsSuccessTimer);
+    this.cancelActivePlaybackPolling();
+    this.clearToasts();
+    this.finishConfirm(false);
+  },
   methods: {
+    restoreDialogFocus() {
+      const trigger = this._dialogTrigger;
+      if (!trigger || this.activeDialog || this.mutationPending) return;
+      this._dialogTrigger = null;
+      if (trigger.isConnected && !trigger.disabled) trigger.focus();
+      else this.$refs.pageHeading?.focus({ preventScroll: true });
+    },
+    handleKeydown(event) {
+      const drawer = this.showSidebar && this.$refs.drawerClose?.getClientRects().length;
+      if (event.key === 'Escape') {
+        if (this.confirmDialog) this.finishConfirm(false);
+        else if (this.activeDialog) this.closeDialog(this.activeDialog);
+        else if (drawer) this.closeSidebar();
+        else return;
+        event.preventDefault();
+      }
+      const dialog = this.$refs.dialog || (drawer ? this.$refs.sidebar : null);
+      if (event.key !== 'Tab' || !dialog || typeof document === 'undefined') return;
+      const controls = [...dialog.querySelectorAll('button, input, select, textarea, summary, a[href]')]
+        .filter(control => !control.disabled && control.getClientRects().length);
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      const current = document.activeElement;
+      if (!controls.includes(current) || (event.shiftKey ? current === first : current === last)) {
+        event.preventDefault();
+        (event.shiftKey ? last || dialog : first || dialog).focus();
+      }
+    },
+    openSidebar() {
+      this.showSidebar = true;
+      this.$nextTick(() => this.$refs.drawerClose?.focus());
+    },
+    closeSidebar() {
+      this.showSidebar = false;
+      this.$nextTick(() => this.$refs.menuButton?.focus());
+    },
+    closeDialog(key) {
+      if (!this.mutationPending) this[key] = false;
+    },
+    notify(message, type = 'info') {
+      const icon = { success:'CircleCheck', info:'Info', warning:'TriangleAlert', error:'CircleAlert' }[type] || 'Info';
+      while (this.toasts.length >= 5) this.dismissToast(this.toasts[0].id);
+      const toast = { id: ++this.toastSequence, message, type, icon };
+      if (typeof window !== 'undefined') {
+        toast.timer = window.setTimeout(() => this.dismissToast(toast.id), type === 'error' ? 7000 : 4500);
+      }
+      this.toasts.push(toast);
+    },
+    notifyError(message) {
+      this.notify(message, 'error');
+      if (typeof window === 'undefined') alert(message);
+    },
+    notifyWarning(message) {
+      this.notify(message, 'warning');
+      if (typeof window === 'undefined') alert(message);
+    },
+    dismissToast(id) {
+      const index = this.toasts.findIndex(toast => toast.id === id);
+      if (index < 0) return;
+      clearTimeout(this.toasts[index].timer);
+      this.toasts.splice(index, 1);
+    },
+    clearToasts() {
+      for (const toast of this.toasts) clearTimeout(toast.timer);
+      this.toasts = [];
+    },
+    requestConfirm(title, message, confirmLabel = '删除') {
+      if (typeof window === 'undefined') return confirm(message);
+      return new Promise(resolve => {
+        this.confirmDialog = { title, message, confirmLabel, resolve };
+      });
+    },
+    finishConfirm(accepted) {
+      const dialog = this.confirmDialog;
+      if (!dialog) return;
+      this.confirmDialog = null;
+      dialog.resolve(accepted);
+    },
+    confirmMutation(title, message, task, confirmLabel) {
+      if (this.mutationPending || this.confirmDialog) return;
+      const confirmed = this.requestConfirm(title, message, confirmLabel);
+      // Synchronous confirmation must acquire the mutation lock before returning.
+      if (typeof confirmed === 'boolean') return confirmed ? this.runMutation(task) : undefined;
+      return confirmed.then(accepted => accepted ? this.runMutation(task) : undefined);
+    },
+    async copyText(value, label = 'UA') {
+      if (!value) return;
+      try {
+        if (typeof navigator === 'undefined' || !navigator.clipboard) throw new Error('Clipboard unavailable');
+        await navigator.clipboard.writeText(value);
+        this.notify(label + ' 已复制到剪贴板', 'success');
+      } catch {
+        this.notifyError('无法访问剪贴板，请手动复制。');
+      }
+    },
+    formatTimestamp(value) {
+      if (value == null || value === '') return '—';
+      const date = new Date(value);
+      return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString();
+    },
+    playbackModeLabel(mode) {
+      return { proxy:'代理模式', redirect:'直连模式' }[mode] || '全局默认';
+    },
     navigateTo(id) {
-      if (id !== this.currentPage) { this.readFailures = {}; this.readError = ''; }
+      if (id !== this.currentPage) {
+        this.readFailures = {};
+        this.readError = '';
+        if (typeof window !== 'undefined') window.scrollTo(0, 0);
+      }
       if (id !== 'dashboard') this.cancelActivePlaybackPolling();
-      this.currentPage = id; this.showSidebar = false;
+      this.currentPage = id;
+      if (this.showSidebar) {
+        this.showSidebar = false;
+        this.$nextTick(() => this.$refs.pageHeading?.focus({ preventScroll: true }));
+      }
     },
     invalidateReads() {
       for (const key of Object.keys(this.refreshVersions)) this.refreshVersions[key]++;
@@ -84,12 +242,35 @@ createApp({
       this.mutationPending = true;
       this.invalidateReads();
       try { return await task(); }
-      finally { this.mutationPending = false; }
+      finally {
+        this.mutationPending = false;
+        if (this._dialogTrigger && !this.activeDialog) this.$nextTick(this.restoreDialogFocus);
+      }
     },
     endSession() {
       this.isLoggedIn = false;
+      this.loginForm.pass = '';
+      clearTimeout(this._refreshTimer);
+      this._refreshTimer = null;
+      this.showSidebar = false;
+      this.showModal = this.showUserModal = this.adminHomeOpen = this.showUAProfileModal = this.showProxyModal = false;
+      this.finishConfirm(false);
+      this.clearToasts();
+      this.proxyResults = {};
       this.cancelActivePlaybackPolling();
       this.activePlayback = [];
+      this.upstreamList = [];
+      this.proxyList = [];
+      this.userList = [];
+      this.uaProfiles = [];
+      this.logs = [];
+      this.clientInfo = null;
+      this.serverForm = {};
+      this.userForm = { username: '', password: '', enabled: true, allowedServers: [] };
+      this.userLibraryGroups = [];
+      this.adminLibraryGroups = [];
+      this.settings.adminPassword = '';
+      this.settings.currentPassword = '';
       localStorage.removeItem('eio_token');
       this.invalidateReads();
       this.readFailures = {}; this.readError = '';
@@ -114,6 +295,7 @@ createApp({
       try {
         const s = await this.api('/admin/api/status');
         if (!s || s.error) { this.endSession(); return; }
+        this.stats = s;
         this.isLoggedIn = true; this.refresh(); this.refreshClientInfo();
       } catch (e) {
         if (e.message === 'Unauthorized') this.endSession();
@@ -128,8 +310,9 @@ createApp({
         if(!r.ok) throw new Error();
         const data = await r.json();
         localStorage.setItem('eio_token', data.AccessToken);
-        try { await this.api('/admin/api/status'); }
+        try { this.stats = await this.api('/admin/api/status'); }
         catch(e) { localStorage.removeItem('eio_token'); this.loginError = '需要管理员权限'; return; }
+        this.loginForm.pass = '';
         this.isLoggedIn = true; this.loginError = '';
         this.refresh(); this.refreshClientInfo();
       } catch(e) { this.loginError = '用户名或密码错误'; }
@@ -143,10 +326,10 @@ createApp({
       await request;
     },
     async copyClientUA() {
-      if (!this.clientInfo || !this.clientInfo.userAgent) return;
-      try { await navigator.clipboard.writeText(this.clientInfo.userAgent); alert('UA 已复制到剪贴板'); } catch(e) {}
+      await this.copyText(this.clientInfo?.userAgent);
     },
     refresh() {
+      if (!this.isLoggedIn) return;
       if(this.currentPage === 'dashboard') {
         this.refreshDashboard();
         this.refreshActivePlayback();
@@ -154,13 +337,16 @@ createApp({
       if(this.currentPage === 'servers') this.refreshServers();
       if(this.currentPage === 'ua-library') this.refreshUAProfiles();
       if(this.currentPage === 'users') this.refreshUsers();
-      if(this.currentPage === 'proxies') this.refreshProxies();
+      if(this.currentPage === 'proxies') {
+        this.refreshProxies();
+        this.readLatest('upstream','/admin/api/upstream', s => { this.upstreamList = s; });
+      }
       if(this.currentPage === 'settings') this.refreshSettings();
       if(this.currentPage === 'logs') this.refreshLogs();
     },
     async refreshDashboard() {
       await this.readLatest('status','/admin/api/status', s => { this.stats = s; });
-      this.refreshClientInfo(); this.$nextTick(()=>lucide.createIcons());
+      this.refreshClientInfo();
     },
     cancelActivePlaybackPolling() {
       clearTimeout(this._activePlaybackTimer);
@@ -181,7 +367,6 @@ createApp({
     },
     async refreshClientInfo() {
       await this.readLatest('client-info','/admin/api/client-info', s => { this.clientInfo = s; });
-      this.$nextTick(()=>lucide.createIcons());
     },
     async refreshServers() {
       await Promise.all([
@@ -192,11 +377,9 @@ createApp({
         this.refreshUAProfiles(),
         this.refreshProxies()
       ]);
-      this.$nextTick(()=>lucide.createIcons());
     },
     async refreshProxies() {
       await this.readLatest('proxies','/admin/api/proxies', p => { this.proxyList = p; });
-      this.$nextTick(()=>lucide.createIcons());
     },
     upstreamActivityLabel(serverId) {
       if (!this.upstreamActivity.enabled) return '';
@@ -222,7 +405,7 @@ createApp({
     },
     async saveUAProfile() { return this.runMutation(async () => {
       if (Object.values(this.uaProfileForm).some(value => !value.trim())) {
-        alert('请填写常驻 UA 配置的全部字段'); return;
+        this.notifyError('请填写常驻 UA 配置的全部字段'); return;
       }
       const id = this.editUAProfileId;
       try {
@@ -230,18 +413,22 @@ createApp({
           method: id ? 'PUT' : 'POST', body: JSON.stringify(this.uaProfileForm)
         });
         this.showUAProfileModal = false;
+        this.notify('常驻 UA 配置已保存', 'success');
         await this.refreshUAProfiles();
-      } catch(e) { alert(e.message); }
+      } catch(e) { this.notifyError(e.message); }
     }); },
-    async deleteUAProfile(profile) { return this.runMutation(async () => {
-      if (profile.usedBy?.length || !confirm('删除常驻 UA 配置「' + profile.name + '」？')) return;
-      try {
-        await this.api('/admin/api/ua-library/' + encodeURIComponent(profile.id), { method:'DELETE' });
-        await this.refreshUAProfiles();
-      } catch(e) {
-        alert(e.code === 'UA_PROFILE_IN_USE' ? '仍有上游使用此常驻 UA 配置' : e.message);
-      }
-    }); },
+    async deleteUAProfile(profile) {
+      if (profile.usedBy?.length) return;
+      return this.confirmMutation('删除常驻 UA 配置', '删除常驻 UA 配置「' + profile.name + '」？', async () => {
+        try {
+          await this.api('/admin/api/ua-library/' + encodeURIComponent(profile.id), { method:'DELETE' });
+          this.notify('常驻 UA 配置已删除', 'success');
+          await this.refreshUAProfiles();
+        } catch(e) {
+          this.notifyError(e.code === 'UA_PROFILE_IN_USE' ? '仍有上游使用此常驻 UA 配置' : e.message);
+        }
+      });
+    },
     async refreshSettings() {
       await this.readLatest('settings','/admin/api/settings', s => {
         this.settings = { ...this.settings, ...s, adminPassword: '', currentPassword: '', timeouts: s.timeouts || this.settings.timeouts, keepalive: s.keepalive || this.settings.keepalive };
@@ -251,32 +438,33 @@ createApp({
     async saveSettings() { return this.runMutation(async () => {
       const threshold = this.settings.keepalive?.thresholdDays;
       if (threshold !== undefined && (!Number.isInteger(threshold) || threshold < 1 || threshold > 365)) {
-        alert('观影提醒阈值必须为 1 至 365 天的整数'); return;
+        this.notifyError('观影提醒阈值必须为 1 至 365 天的整数'); return;
       }
       const nextUsername = (this.settings.adminUsername || '').trim();
       const usernameChanged = !!nextUsername && nextUsername !== this.adminUsernameOriginal;
       const passwordChanged = !!this.settings.adminPassword;
-      if ((usernameChanged || passwordChanged) && !this.settings.currentPassword) { alert('修改管理员用户名或密码时，必须输入当前密码'); return; }
-      if (passwordChanged && (this.settings.adminPassword.length < 8 || this.settings.adminPassword.length > 128)) { alert('密码长度必须介于 8 和 128 之间'); return; }
+      if ((usernameChanged || passwordChanged) && !this.settings.currentPassword) { this.notifyError('修改管理员用户名或密码时，必须输入当前密码'); return; }
+      if (passwordChanged && (this.settings.adminPassword.length < 8 || this.settings.adminPassword.length > 128)) { this.notifyError('密码长度必须介于 8 和 128 之间'); return; }
       try {
         await this.api('/admin/api/settings', { method:'PUT', body:JSON.stringify(this.settings) });
         this.saveSuccess = true;
         this.adminUsernameOriginal = this.settings.adminUsername || this.adminUsernameOriginal;
         this.settings.adminPassword = ''; this.settings.currentPassword = '';
-        setTimeout(()=>this.saveSuccess=false,3000);
-      } catch(e) { alert('保存失败：' + (e.message || '未知错误')); }
+        clearTimeout(this._settingsSuccessTimer);
+        this._settingsSuccessTimer = setTimeout(() => this.saveSuccess = false, 3000);
+      } catch(e) { this.notifyError('保存失败：' + (e.message || '未知错误')); }
     }); },
     async refreshLogs() {
       const request = this._logsLoadingRequest = (this._logsLoadingRequest || 0) + 1;
       this.isLoadingLogs = true;
       await this.readLatest('logs','/admin/api/logs?limit=500', entries => {
         this.logs = entries;
-        this.$nextTick(() => { const b=this.$refs.logBox; if(b) b.scrollTop=b.scrollHeight; lucide.createIcons(); });
+        this.$nextTick(() => { const b=this.$refs.logBox; if(b) b.scrollTop=b.scrollHeight; });
       });
       if (request === this._logsLoadingRequest) this.isLoadingLogs = false;
     },
     async downloadLogs() {
-      if (this.downloadingLogs) return;
+      if (this.downloadingLogs || typeof document === 'undefined') return;
       this.downloadingLogs = true;
       let objectUrl;
       try {
@@ -290,10 +478,25 @@ createApp({
         a.href = objectUrl;
         a.download = 'emby-in-one.log';
         a.click();
-      } catch(e) { alert('下载失败：' + (e.message || '网络异常')); }
-      finally { if (objectUrl) URL.revokeObjectURL(objectUrl); this.downloadingLogs = false; }
+      } catch(e) { this.notifyError('下载失败：' + (e.message || '网络异常')); }
+      finally {
+        if (objectUrl) {
+          if (typeof window === 'undefined') URL.revokeObjectURL(objectUrl);
+          else { const urlToRevoke = objectUrl; window.setTimeout(() => URL.revokeObjectURL(urlToRevoke), 1000); }
+        }
+        this.downloadingLogs = false;
+      }
     },
-    async clearLogs() { if(!confirm('确认清空所有日志？')) return; return this.runMutation(async () => { try { await this.api('/admin/api/logs', { method:'DELETE' }); this.invalidateReads(); this.logs = []; } catch(e) { alert('清空失败：' + (e.message || '未知错误')); } }); },
+    async clearLogs() {
+      return this.confirmMutation('清空日志', '确认清空所有日志？此操作无法撤销。', async () => {
+        try {
+          await this.api('/admin/api/logs', { method:'DELETE' });
+          this.invalidateReads();
+          this.logs = [];
+          this.notify('日志已清空', 'success');
+        } catch(e) { this.notifyError('清空失败：' + (e.message || '未知错误')); }
+      }, '清空日志');
+    },
     getProxyName(id) { const p = this.proxyList.find(x => x.id === id); return p ? p.name : '不使用'; },
     capacityUsage(s) {
       const assigned = Number.isInteger(s.assignedUsers) && s.assignedUsers >= 0 ? s.assignedUsers : '未知';
@@ -322,14 +525,14 @@ createApp({
           method:'PATCH', body:JSON.stringify({aggregationDisabled: !server.aggregationDisabled})
         });
         await Promise.all([this.refreshServers(), this.refreshDashboard()]);
-      } catch(e) { alert(e.message); }
+      } catch(e) { this.notifyError(e.message); }
     }); },
     openAddServer() { this.editID = null; this.editIndex = null; this.serverForm = { name:'', url:'', streamingUrlsText:'', authType:'password', spoofClient:'none', residentProfileId:'', followRedirects:true, aggregationDisabled:false, proxyId:null, priorityMetadata:false, maxConcurrent:0, customUserAgent:'', customClient:'', customClientVersion:'', customDeviceName:'', customDeviceId:'' }; this.showModal = true; },
     editServer(s) { this.editID = s.id || s.index; this.editIndex = s.index; this.serverForm = { ...s, residentProfileId: s.residentProfileId || '', maxConcurrent: s.maxConcurrent || 0, streamingUrlsText: (s.streamingUrls && s.streamingUrls.length ? s.streamingUrls : (s.streamingUrl ? [s.streamingUrl] : [])).join('\n'), customUserAgent: s.customUserAgent || '', customClient: s.customClient || '', customClientVersion: s.customClientVersion || '', customDeviceName: s.customDeviceName || '', customDeviceId: s.customDeviceId || '' }; this.showModal = true; },
     async saveServer() { return this.runMutation(async () => {
-      if(!Number.isSafeInteger(this.serverForm.maxConcurrent) || this.serverForm.maxConcurrent < 0) { alert('同播数量限制必须为非负整数，0 表示不限'); return; }
+      if(!Number.isSafeInteger(this.serverForm.maxConcurrent) || this.serverForm.maxConcurrent < 0) { this.notifyError('同播数量限制必须为非负整数，0 表示不限'); return; }
       if (this.serverForm.spoofClient === 'resident' && !this.uaProfiles.some(profile => profile.id === this.serverForm.residentProfileId)) {
-        alert('请选择有效的常驻 UA 配置'); return;
+        this.notifyError('请选择有效的常驻 UA 配置'); return;
       }
       const target = this.editID !== null && this.editID !== undefined ? this.editID : this.editIndex;
       const m = target === null || target === undefined ? 'POST' : 'PUT';
@@ -338,26 +541,28 @@ createApp({
       delete payload.assignedUsers;
       try {
         const res = await this.api('/admin/api/upstream' + (target===null||target===undefined?'':'/'+target), { method:m, body:JSON.stringify(payload) });
-        if (res.warning) { alert('提示：' + res.warning); }
+        if (res.warning) this.notifyWarning('提示：' + res.warning);
+        else this.notify('上游节点已保存', 'success');
         this.showModal = false;
         await Promise.all([this.refreshServers(), this.refreshDashboard()]);
       } catch (e) {
         if(this.isCapacityConflict(e)) await this.refreshCapacity();
-        alert('保存失败：' + this.capacityErrorMessage(e));
+        this.notifyError('保存失败：' + this.capacityErrorMessage(e));
       }
     }); },
-    async deleteServer(id) { if(this.mutationPending || !confirm('删除服务器？')) return; return this.runMutation(async () => {
+    async deleteServer(id) { return this.confirmMutation('删除上游节点', '删除服务器？此操作无法撤销。', async () => {
       this.deletingServerId = id;
       try {
         await this.api('/admin/api/upstream/'+id, { method:'DELETE' });
         this.upstreamList = this.upstreamList.filter(s => (s.id || s.index) !== id);
+        this.notify('上游节点已删除', 'success');
         await Promise.all([this.refreshServers(),this.refreshDashboard()]);
-      } catch(e) { alert('删除失败：' + (e.message || '未知错误')); }
+      } catch(e) { this.notifyError('删除失败：' + (e.message || '未知错误')); }
       finally { this.deletingServerId = null; }
     }); },
     async reconnectServer(id) { return this.runMutation(async () => {
-      try { await this.api('/admin/api/upstream/'+id+'/reconnect', { method:'POST' }); await this.refreshServers(); }
-      catch(e) { alert('重连失败：' + (e.message || '未知错误')); }
+      try { await this.api('/admin/api/upstream/'+id+'/reconnect', { method:'POST' }); this.notify('已触发节点重连', 'success'); await this.refreshServers(); }
+      catch(e) { this.notifyError('重连失败：' + (e.message || '未知错误')); }
     }); },
     async reorder(from, to) { return this.runMutation(async () => {
       try {
@@ -367,7 +572,7 @@ createApp({
           list.splice(to,0,list.splice(from,1)[0]); this.upstreamList = list;
         }
         await this.refreshServers();
-      } catch(e) { alert('排序失败：' + (e.message || '未知错误')); }
+      } catch(e) { this.notifyError('排序失败：' + (e.message || '未知错误')); }
     }); },
     openAddProxy() { this.proxyForm = { name:'', url:'' }; this.proxyTestState = { loading: false, result: null }; this.showProxyModal = true; },
     async testProxy(proxyUrl, targetUrl) {
@@ -388,42 +593,60 @@ createApp({
     },
     async testProxyModal() {
       if(this.proxyTestState.loading) return;
-      if (!this.proxyForm.url) { alert('请先填写代理 URL'); return; }
-      this.proxyTestState.loading = true;
-      this.proxyTestState.result = null;
-      try { this.proxyTestState.result = await this.testProxy(this.proxyForm.url, 'https://www.google.com'); }
-      finally { this.proxyTestState.loading = false; }
+      if (!this.proxyForm.url) { this.notifyError('请先填写代理 URL'); return; }
+      const state = this.proxyTestState;
+      const url = this.proxyForm.url;
+      state.loading = true;
+      state.result = null;
+      try {
+        const result = await this.testProxy(url, 'https://www.google.com');
+        if (this.proxyForm.url === url) state.result = result;
+      } finally { state.loading = false; }
     },
     async testProxyCard(p) {
-      if(p.testing) return;
+      if(p.testing || this.proxyResults[p.id]?.loading) return;
       p.testing = true;
-      try {
-      const r1 = await this.testProxyById(p.id, 'https://www.google.com');
+      this.proxyResults[p.id] = { loading: true, checks: [] };
+      const state = this.proxyResults[p.id];
       const bound = this.upstreamList.find(s => s.proxyId === p.id);
-      let msg = r1.success ? `谷歌连通: ✓ ${r1.latency}ms` : `谷歌连通: ✗ ${r1.error || 'HTTP '+r1.statusCode}`;
-      if (bound) {
-        const r2 = await this.testProxyById(p.id, bound.url);
-        msg += '\n' + (r2.success ? `${bound.name}: ✓ ${r2.latency}ms` : `${bound.name}: ✗ ${r2.error || 'HTTP '+r2.statusCode}`);
+      try {
+        const external = await this.testProxyById(p.id, 'https://www.google.com');
+        state.checks.push({ label:'Google', ...external });
+        if (bound) {
+          const upstream = await this.testProxyById(p.id, bound.url);
+          state.checks.push({ label:bound.name, ...upstream });
+        }
+      } finally {
+        state.loading = false;
+        p.testing = false;
       }
-        alert(msg);
-      } finally { p.testing = false; }
     },
     async saveProxy() { return this.runMutation(async () => {
-      try { await this.api('/admin/api/proxies', { method:'POST', body:JSON.stringify(this.proxyForm) }); this.showProxyModal = false; await this.refreshProxies(); }
-      catch(e) { alert('添加失败：' + (e.message || '未知错误')); }
+      try {
+        await this.api('/admin/api/proxies', { method:'POST', body:JSON.stringify(this.proxyForm) });
+        this.showProxyModal = false;
+        this.notify('网络代理已添加', 'success');
+        await this.refreshProxies();
+      }
+      catch(e) { this.notifyError('添加失败：' + (e.message || '未知错误')); }
     }); },
-    async deleteProxy(id) { if(this.mutationPending || !confirm('删除代理？')) return; return this.runMutation(async () => {
-      try { await this.api('/admin/api/proxies/'+id, { method:'DELETE' }); this.proxyList = this.proxyList.filter(p => p.id!==id); await this.refreshProxies(); }
-      catch(e) { alert('删除失败：' + (e.message || '未知错误')); }
+    async deleteProxy(id) { return this.confirmMutation('删除网络代理', '删除代理？请确认绑定的上游仍可连接。', async () => {
+      try {
+        await this.api('/admin/api/proxies/'+id, { method:'DELETE' });
+        this.proxyList = this.proxyList.filter(p => p.id !== id);
+        delete this.proxyResults[id];
+        this.notify('网络代理已删除', 'success');
+        await this.refreshProxies();
+      }
+      catch(e) { this.notifyError('删除失败：' + (e.message || '未知错误')); }
     }); },
     async refreshUsers() {
       await Promise.all([
         this.readLatest('users','/admin/api/users', u => { this.userList = u; }),
         this.readLatest('upstream','/admin/api/upstream', s => { this.upstreamList = s; })
       ]);
-      this.$nextTick(()=>lucide.createIcons());
     },
-    openAddUser() { this._userLibraryRequest = (this._userLibraryRequest || 0) + 1; this._userHiddenLibraries = {}; this.editUserId = null; this.userPasswordMode = 'set'; this.userLibraryDirty = false; this.userForm = { username:'', password:'', enabled:true, allowedServers:[] }; this.userLibraryGroups = []; this.libraryGroupsLoading = false; this.showUserModal = true; this.$nextTick(()=>lucide.createIcons()); },
+    openAddUser() { this._userLibraryRequest = (this._userLibraryRequest || 0) + 1; this._userHiddenLibraries = {}; this.editUserId = null; this.userPasswordMode = 'set'; this.userLibraryDirty = false; this.userForm = { username:'', password:'', enabled:true, allowedServers:[] }; this.userLibraryGroups = []; this.libraryGroupsLoading = false; this.showUserModal = true; },
     async editUser(u) {
       this.editUserId = u.id;
       this.userForm = { username:u.username, password:'', enabled:u.enabled, allowedServers: u.allowedServers ? [...u.allowedServers] : [] };
@@ -450,12 +673,11 @@ createApp({
         if(valid()) this.userLibraryGroups = groups;
       } finally {
         if(request === this._userLibraryRequest) this.libraryGroupsLoading = false;
-        this.$nextTick(()=>lucide.createIcons());
       }
     },
     async saveUser() { return this.runMutation(async () => {
       if(this.editUserId && this.libraryGroupsLoading && this.userLibraryDirty) {
-        alert('媒体库显示设置仍在加载，请等待完成后保存，避免丢失勾选修改');
+        this.notifyError('媒体库显示设置仍在加载，请等待完成后保存，避免丢失勾选修改');
         return;
       }
       try {
@@ -463,7 +685,7 @@ createApp({
           const body = {};
           if (this.userForm.username) body.username = this.userForm.username;
           if (this.userPasswordMode === 'set') {
-            if (this.userForm.password.length < 8 || this.userForm.password.length > 128) { alert('密码长度必须介于 8 和 128 之间'); return; }
+            if (this.userForm.password.length < 8 || this.userForm.password.length > 128) { this.notifyError('密码长度必须介于 8 和 128 之间'); return; }
             body.password = this.userForm.password;
           } else if (this.userPasswordMode === 'clear') {
             body.password = '';
@@ -476,16 +698,18 @@ createApp({
           }
           await this.api('/admin/api/users/' + this.editUserId, { method:'PUT', body:JSON.stringify(body) });
         } else {
-          if (!this.userForm.username) { alert('用户名不能为空'); return; }
-          if (this.userForm.password !== '' && (this.userForm.password.length < 8 || this.userForm.password.length > 128)) { alert('密码长度必须介于 8 和 128 之间'); return; }
+          if (!this.userForm.username) { this.notifyError('用户名不能为空'); return; }
+          if (this.userForm.password !== '' && (this.userForm.password.length < 8 || this.userForm.password.length > 128)) { this.notifyError('密码长度必须介于 8 和 128 之间'); return; }
           const body = { username:this.userForm.username, password:this.userForm.password, allowedServers: [...this.userForm.allowedServers] };
           await this.api('/admin/api/users', { method:'POST', body:JSON.stringify(body) });
         }
         this._userLibraryRequest = (this._userLibraryRequest || 0) + 1;
-        this.showUserModal = false; await this.refreshUsers();
+        this.showUserModal = false;
+        this.notify('用户已保存', 'success');
+        await this.refreshUsers();
       } catch(e) {
         if(this.isCapacityConflict(e)) await this.refreshCapacity();
-        alert('保存失败：' + this.capacityErrorMessage(e));
+        this.notifyError('保存失败：' + this.capacityErrorMessage(e));
       }
     }); },
     async loadLibraryGroups(servers, hidden, onPartial) {
@@ -530,10 +754,9 @@ createApp({
         });
         if (valid()) this.adminLibraryGroups = groups;
       } catch(e) {
-        if (this.adminHomeOpen && request === this._adminHomeRequest) alert('读取首页媒体库失败：' + e.message);
+        if (this.adminHomeOpen && request === this._adminHomeRequest) this.notifyError('读取首页媒体库失败：' + e.message);
       } finally {
         if (request === this._adminHomeRequest) this.adminLibraryGroupsLoading = false;
-        this.$nextTick(()=>lucide.createIcons());
       }
     },
     async saveAdminHome() { if(this.adminLibraryGroupsLoading) return;
@@ -542,16 +765,22 @@ createApp({
           await this.api('/admin/api/home-libraries', { method:'PUT', body:JSON.stringify({ hidden: this.groupHiddenPayload(this.adminLibraryGroups) }) });
           this._adminHomeRequest = (this._adminHomeRequest || 0) + 1;
           this.adminHomeOpen = false;
-        } catch(e) { alert('保存失败：' + (e.message || '未知错误')); }
+          this.notify('首页媒体库设置已保存', 'success');
+        } catch(e) { this.notifyError('保存失败：' + (e.message || '未知错误')); }
       });
     },
     async toggleUser(u) { return this.runMutation(async () => {
       try { const enabled = !u.enabled; await this.api('/admin/api/users/' + u.id, { method:'PUT', body:JSON.stringify({enabled}) }); u.enabled = enabled; await this.refreshUsers(); }
-      catch(e) { alert('操作失败：' + (e.message || '未知错误')); }
+      catch(e) { this.notifyError('操作失败：' + (e.message || '未知错误')); }
     }); },
-    async deleteUser(id) { if(this.mutationPending || !confirm('删除用户？该操作不可撤销。')) return; return this.runMutation(async () => {
-      try { await this.api('/admin/api/users/' + id, { method:'DELETE' }); this.userList = this.userList.filter(u => u.id!==id); await this.refreshUsers(); }
-      catch(e) { alert('删除失败：' + (e.message || '未知错误')); }
+    async deleteUser(id) { return this.confirmMutation('删除用户', '删除用户？该操作不可撤销。', async () => {
+      try {
+        await this.api('/admin/api/users/' + id, { method:'DELETE' });
+        this.userList = this.userList.filter(u => u.id !== id);
+        this.notify('用户已删除', 'success');
+        await this.refreshUsers();
+      }
+      catch(e) { this.notifyError('删除失败：' + (e.message || '未知错误')); }
     }); }
   }
 }).mount('#app');
