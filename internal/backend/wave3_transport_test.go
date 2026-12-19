@@ -18,7 +18,7 @@ import (
 
 func TestWave3AdminAssetGzipAndValidator(t *testing.T) {
 	withEmbeddedPanel(t, func(h http.Handler) {
-		const target = "/admin/vendor/tailwind.css"
+		const target = "/admin/admin.js"
 		plain := fetchAdminPath(t, h, target)
 		for _, tc := range []struct {
 			coding, byteRange, wantEncoding string

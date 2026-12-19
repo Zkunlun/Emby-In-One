@@ -112,6 +112,11 @@ func redactURLInError(err error) string {
 		return ""
 	}
 	message := err.Error()
+	// net/http includes the whole malformed Location, which may be relative
+	// and therefore invisible to the absolute URL scanner below.
+	if strings.Contains(message, "failed to parse Location header") {
+		return "failed to parse upstream redirect location"
+	}
 	var builder strings.Builder
 	rest := message
 	for {

@@ -18,6 +18,7 @@ func (a *App) gzipResponseMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead || r.Method == http.MethodOptions ||
 			r.Header.Get("Range") != "" || r.Header.Get("Upgrade") != "" ||
+			r.URL.Path == adminLogsStreamPath ||
 			isCountsRoutePath(r.URL.Path) || strings.HasPrefix(r.URL.Path, "/Videos/") ||
 			strings.HasPrefix(r.URL.Path, "/Audio/") ||
 			!acceptsGzipEncoding(r.Header.Values("Accept-Encoding")) {

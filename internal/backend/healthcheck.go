@@ -2,10 +2,156 @@ package backend
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+type upstreamHealthSample struct {
+	latencyMs   int64
+	lastCheckAt time.Time
+	lastError   string
+}
+
+type adminStreamURLState struct {
+	URL   string `json:"url"`
+	State string `json:"state"`
+}
+
+type upstreamHealthSnapshot struct {
+	online             bool
+	latencyMs          *int64
+	lastCheckAt        *time.Time
+	lastError          string
+	streamingURLStates []adminStreamURLState
+}
+
+// healthSnapshot accepts the stream addresses from the config snapshot being
+// rendered, which can briefly precede publication of the matching client.
+func (c *UpstreamClient) healthSnapshot(streamingURLs []string) upstreamHealthSnapshot {
+	var snapshot upstreamHealthSnapshot
+	if c != nil {
+		c.mu.RLock()
+		defer c.mu.RUnlock()
+		snapshot.online = c.Online && c.AccessToken != "" && c.UserID != ""
+		sample := c.healthSample
+		if !sample.lastCheckAt.IsZero() {
+			snapshot.latencyMs = &sample.latencyMs
+			snapshot.lastCheckAt = &sample.lastCheckAt
+			snapshot.lastError = sample.lastError
+		}
+	}
+	snapshot.streamingURLStates = make([]adminStreamURLState, 0, len(streamingURLs))
+	for _, base := range streamingURLs {
+		state := "unknown"
+		if c != nil {
+			switch c.streamHealth[base].state {
+			case streamBaseAlive:
+				state = "alive"
+			case streamBaseDead:
+				state = "dead"
+			}
+		}
+		u := healthDisplayURL(base)
+		address := ""
+		if u != nil {
+			address = u.String()
+		}
+		snapshot.streamingURLStates = append(snapshot.streamingURLStates, adminStreamURLState{URL: address, State: state})
+	}
+	return snapshot
+}
+
+// healthDisplayURL discards credential carriers and rejects malformed input.
+func healthDisplayURL(raw string) *url.URL {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil
+	}
+	u.User = nil
+	u.RawQuery, u.ForceQuery = "", false
+	u.Fragment, u.RawFragment = "", ""
+	return u
+}
+
+func (c *UpstreamClient) recordHealthCheck(ctx context.Context, started time.Time, err error) {
+	finished := time.Now()
+	lastError := redactURLInError(err)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ctx.Err() != nil || c.retired || finished.Before(c.healthSample.lastCheckAt) {
+		return
+	}
+	c.healthSample = upstreamHealthSample{
+		latencyMs:   finished.Sub(started).Milliseconds(),
+		lastCheckAt: finished.UTC(),
+		lastError:   lastError,
+	}
+}
+
+// checkOnlineAPI measures the primary API, independently of the optional
+// streaming addresses. Its observation is diagnostic and cannot change routing.
+func (c *UpstreamClient) checkOnlineAPI(ctx context.Context) {
+	started := time.Now()
+	c.recordHealthCheck(ctx, started, c.probeOnlineAPI(ctx))
+}
+
+func (c *UpstreamClient) healthProbeUserAgent() string {
+	if identity, ok := c.configuredOutboundIdentity(); ok {
+		if ua := strings.TrimSpace(identity.UserAgent); ua != "" {
+			return ua
+		}
+	}
+	return "Emby-In-One-Health/1.0"
+}
+
+func (c *UpstreamClient) probeOnlineAPI(ctx context.Context) error {
+	target := healthDisplayURL(c.BaseURL)
+	if target == nil {
+		return errors.New("invalid upstream health-check URL")
+	}
+	target = target.JoinPath("System", "Info", "Public")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", c.healthProbeUserAgent())
+	client := &http.Client{
+		Transport:     c.transport,
+		Timeout:       c.healthCheckTimeout(),
+		CheckRedirect: redirectPolicy(c.Config.FollowRedirects),
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return withoutRedirectLocation(resp, err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("upstream health check: HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// retryHealthLogin uses the same admission and authentication path as Login.
+// Keep admission until the diagnostic has sampled the outcome of this attempt.
+func (c *UpstreamClient) retryHealthLogin(ctx context.Context, identity *ClientIdentityService) {
+	if !c.beginAuthAttempt(c.loginRetryNow()) {
+		return
+	}
+	defer c.endAuthAttempt()
+	started := time.Now()
+	probeCtx, cancel := context.WithTimeout(ctx, c.healthCheckTimeout())
+	defer cancel()
+	err := c.runAuthAttempt(probeCtx, nil, identity, nil)
+	c.recordHealthCheck(ctx, started, err)
+}
 
 // liveHealthCheckRunners counts the health-check goroutines that are currently running.
 // restartHealthChecks supersedes a runner by cancelling it, and the only way to tell a
@@ -131,7 +277,7 @@ func (p *UpstreamPool) runHealthCheckCycle(ctx context.Context) {
 	p.mu.RUnlock()
 	identity := p.identityService()
 	offline := 0
-	var streamProbeWG sync.WaitGroup
+	var onlineChecks sync.WaitGroup
 	for _, client := range clients {
 		if client == nil {
 			continue
@@ -141,10 +287,14 @@ func (p *UpstreamPool) runHealthCheckCycle(ctx context.Context) {
 		// for them. Probing offline upstreams' lines would mark them dead on a
 		// server that is merely logged out.
 		if client.IsOnline() {
-			streamProbeWG.Add(1)
+			onlineChecks.Add(2)
 			go func(client *UpstreamClient) {
-				defer streamProbeWG.Done()
+				defer onlineChecks.Done()
 				client.probeStreamBases(ctx)
+			}(client)
+			go func(client *UpstreamClient) {
+				defer onlineChecks.Done()
+				client.checkOnlineAPI(ctx)
 			}(client)
 			continue
 		}
@@ -165,15 +315,13 @@ func (p *UpstreamPool) runHealthCheckCycle(ctx context.Context) {
 			logger.Debugf("[%s] Health check: offline, attempting re-login...", client.Name)
 		}
 		wasBefore := client.IsOnline()
-		probeCtx, cancelProbe := context.WithTimeout(ctx, client.healthCheckTimeout())
-		client.Login(probeCtx, nil, identity)
-		cancelProbe()
+		client.retryHealthLogin(ctx, identity)
 		isNow := client.IsOnline()
 		if !wasBefore && isNow && logger != nil {
 			logger.Infof("[%s] Health status changed: OFFLINE → ONLINE", client.Name)
 		}
 	}
-	streamProbeWG.Wait()
+	onlineChecks.Wait()
 	if logger != nil && offline > 0 {
 		logger.Debugf("Health check cycle: %d/%d servers offline, retried", offline, len(clients))
 	}

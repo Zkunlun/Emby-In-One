@@ -1,391 +1,313 @@
-// Run from the repository root: node phase8-admin-ui-contract.test.cjs
-// Uses actual panel methods and the bundled Vue compiler with isolated API mocks.
-// No network, backend process, Go command, deployment, or browser DOM is used.
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const vm = require('node:vm');
-const source = fs.readFileSync('public/admin.js', 'utf8');
-const html = fs.readFileSync('public/admin.html', 'utf8');
-const checks = [];
-const check = (name, run) => checks.push({ name, run });
-const plain = value => JSON.parse(JSON.stringify(value));
+const { readFileSync } = require('node:fs');
+const { createRequire, Module } = require('node:module');
+const { join } = require('node:path');
+const { test } = require('node:test');
 
-function panel() {
-  let options;
-  const alerts = [];
-  const store = new Map([['eio_token', 'mock-admin-token']]);
-  const context = {
-    Vue: { createApp(config) { options = config; return { mount() {} }; } },
-    alert: text => alerts.push(text), confirm: () => true,
-    lucide: { createIcons() {} },
-    localStorage: {
-      getItem: key => store.get(key) || null,
-      setItem: (key, value) => store.set(key, value),
-      removeItem: key => store.delete(key),
-    },
-    fetch: async () => { throw new Error('Unexpected unmocked fetch'); },
-    setTimeout: () => 1, clearTimeout() {},
-  };
-  vm.runInNewContext(source, context, { filename: 'public/admin.js' });
-  const app = options.data();
-  app.$nextTick = callback => callback?.();
-  for (const [key, method] of Object.entries(options.methods)) app[key] = method.bind(app);
-  for (const [key, getter] of Object.entries(options.computed)) {
-    Object.defineProperty(app, key, { get: getter.bind(app) });
-  }
-  return { app, context, alerts, store };
-}
+const web = join(__dirname, 'web');
+const webRequire = createRequire(join(web, 'package.json'));
+const { buildSync } = webRequire('esbuild');
+const React = webRequire('react');
+const { renderToStaticMarkup } = webRequire('react-dom/server');
+const [{ text }] = buildSync({
+  stdin: {
+    contents: [
+      'export * from "./src/api";', 'export * from "./src/model";', 'export * from "./src/state";',
+      'export * from "./src/log-stream";', 'export * from "./src/upstreams";', 'export * from "./src/network";',
+      'export * from "./src/users";', 'export * from "./src/overview";', 'export * from "./src/settings";'
+    ].join('\n'),
+    resolveDir: web
+  },
+  jsx: 'automatic', bundle: true, packages: 'external', platform: 'node', format: 'cjs', write: false
+}).outputFiles;
+const modulePath = join(web, 'panel-contracts.cjs');
+const fixtureModule = new Module(modulePath);
+fixtureModule.filename = modulePath;
+fixtureModule.paths = Module._nodeModulePaths(web);
+fixtureModule._compile(text, modulePath);
+const {
+  createSession, tokenKey, capacityUsage, upstreamForm, upstreamPayload, withPlayback, proxyDisabled, redirectProxyHelp,
+  userForm, userPayload, followRedirectsLabel, parseHash, hiddenPatch, loadLibraryGroups, capacityError,
+  createLatestReads, createOperationLock, parseLogFrames, reconnectDelay, streamPath,
+  PanelContext, Upstreams, Network, Overview, Users, Settings, Credentials, uaForm
+} = fixtureModule.exports;
 
-function response(status, data, length = null, invalidJSON = false) {
-  return {
-    status, ok: status >= 200 && status < 300,
-    headers: { get: () => length },
-    async json() {
-      if (invalidJSON) throw new SyntaxError('Non-JSON response');
-      return data;
-    },
-  };
+const node = { id: 'a', name: 'Alpha', index: 0, url: 'https://alpha.example', username: 'test', online: true, assignedUsers: 2, maxConcurrent: 3 };
+const secondNode = { ...node, id: 'b', name: 'Beta', index: 1, online: false, assignedUsers: 0, maxConcurrent: 0 };
+const user = { id: 'u', username: 'alice', password: 'unused-fixture-password', enabled: true, allowedServers: [] };
+const log = { timestamp: '2026-01-01 12:00:00', message: 'fixture', level: 'warn' };
+const settings = { serverName: 'Emby-In-One', adminUsername: 'admin', playbackMode: 'proxy', keepalive: { enabled: true, thresholdDays: 7 },
+  timeouts: { api: 30000, global: 15000, searchGracePeriod: 0, streamIdle: 90000 } };
+const identity = { name: 'Fixture', userAgent: 'Fixture/1', deviceId: 'demo', deviceName: 'Living room', client: 'Client', clientVersion: '1' };
+function session(fetcher, onReset = () => {}) {
+  const storage = new Map([[tokenKey, 'fixture-session']]);
+  const adapter = { getItem: key => storage.get(key) ?? null, setItem: storage.set.bind(storage), removeItem: storage.delete.bind(storage) };
+  return { storage, client: createSession(adapter, onReset, fetcher) };
 }
-function capacityError(code = 'UPSTREAM_CAPACITY_FULL') {
-  return Object.assign(new Error('capacity conflict'), {
-    status: 409, code, serverId: 'a', limit: 2, assigned: 3,
-  });
-}
-function servers(assigned = 1) {
-  return [
-    { id: 'a', name: 'Server A', assignedUsers: assigned, maxConcurrent: 3, online: true },
-    { id: 'b', name: 'Server B', assignedUsers: 0, maxConcurrent: 0, online: false },
-  ];
-}
-function editingUser(h, allowed = ['a']) {
-  h.app.editUserId = 'user-1';
-  h.app.userForm = { username: 'alice', password: '', enabled: true, allowedServers: allowed };
-  h.app.showUserModal = true;
-  h.app.upstreamList = servers();
-}
-function noRefresh(h) {
-  h.app.refreshServers = async () => {};
-  h.app.refreshDashboard = async () => {};
-  h.app.refreshUsers = async () => {};
+function render(Component, props, data) {
+  return renderToStaticMarkup(React.createElement(PanelContext.Provider, {
+    value: { data, busy: false, notify() {} }
+  }, React.createElement(Component, props)));
 }
 
-check('finite capacity uses assigned grants', () => {
-  assert.equal(panel().app.capacityUsage({ assignedUsers: 2, maxConcurrent: 3 }), '2 / 3');
+test('capacity renders finite, unlimited and missing observations', () => {
+  assert.equal(capacityUsage(node), '2 / 3');
+  assert.equal(capacityUsage(secondNode), '0 / 不限');
+  assert.equal(capacityUsage({ maxConcurrent: 3 }), '未知 / 3');
+  assert.equal(capacityUsage({ assignedUsers: 5 }), '5 / 未知');
 });
-check('unlimited capacity still displays assigned grants', () => {
-  assert.equal(panel().app.capacityUsage({ assignedUsers: 5, maxConcurrent: 0 }), '5 / 不限');
-});
-check('missing assigned count is not invented as zero', () => {
-  assert.equal(panel().app.capacityUsage({ maxConcurrent: 3 }), '未知 / 3');
-});
-check('server modal uses refreshed count without overwriting pending limit', () => {
-  const h = panel(); h.app.upstreamList = servers(3); h.app.editServer(servers(1)[0]);
-  h.app.serverForm.maxConcurrent = 2;
-  assert.equal(h.app.serverAssignedUsers(), 3);
-  assert.equal(h.app.serverForm.maxConcurrent, 2);
-});
-check('new server has no assigned users', () => {
-  const h = panel(); h.app.openAddServer();
-  assert.equal(h.app.serverAssignedUsers(), 0);
-});
-
 for (const code of ['UPSTREAM_CAPACITY_FULL', 'UPSTREAM_CAPACITY_BELOW_ASSIGNED']) {
-  check('API retains structured ' + code, async () => {
-    const h = panel();
-    h.context.fetch = async () => response(409, { code, message: 'conflict', serverId: 'a', limit: 2, assigned: 3 });
-    await assert.rejects(h.app.api('/mock'), e =>
-      e.status === 409 && e.code === code && e.serverId === 'a' && e.limit === 2 && e.assigned === 3);
+  test('API preserves structured ' + code, async () => {
+    const { client } = session(async () => Response.json({ code, message: 'capacity conflict', serverId: 'a', limit: 2, assigned: 3 }, { status: 409 }));
+    await assert.rejects(client.api('upstream/a'), error => {
+      assert.equal(error.status, 409);
+      assert.deepEqual(error.details, { code, message: 'capacity conflict', serverId: 'a', limit: 2, assigned: 3 });
+      assert.match(capacityError(error, [node]), /Alpha.*已授权 3 人，上限 2 人/);
+      return true;
+    });
   });
 }
-check('empty HTTP failure cannot become false success', async () => {
-  const h = panel(); h.context.fetch = async () => response(500, null, '0', true);
-  await assert.rejects(h.app.api('/mock'), e => e.status === 500 && e.message === 'HTTP 500');
+test('API retains cleanupPending before presenting a failed mutation', async () => {
+  const { client } = session(async () => Response.json({ cleanupPending: true, error: 'fixture' }, { status: 503 }));
+  await assert.rejects(client.api('users/u', { method: 'DELETE' }), error => error.details.cleanupPending === true);
 });
-check('non-JSON error has stable HTTP fallback', async () => {
-  const h = panel(); h.context.fetch = async () => response(502, null, null, true);
-  await assert.rejects(h.app.api('/mock'), e => e.status === 502 && e.message === 'HTTP 502');
-});
-for (const status of [204, 200]) {
-  check('empty success ' + status, async () => {
-    const h = panel(); h.context.fetch = async () => response(status, null, '0', true);
-    assert.deepEqual(plain(await h.app.api('/mock')), { success: true });
+for (const [status, body] of [[500, null], [502, 'gateway timeout']]) {
+  test('empty or non-JSON error yields HTTP ' + status, async () => {
+    const { client } = session(async () => new Response(body, { status }));
+    await assert.rejects(client.api('status'), { message: 'HTTP ' + status, status });
   });
 }
-check('401 still logs out and removes admin token', async () => {
-  const h = panel(); h.app.isLoggedIn = true; h.context.fetch = async () => response(401, {});
-  await assert.rejects(h.app.api('/mock'), e => e.message === 'Unauthorized');
-  assert.equal(h.app.isLoggedIn, false); assert.equal(h.store.has('eio_token'), false);
-});
-check('API preserves successful arrays and auth header', async () => {
-  const h = panel(); let headers;
-  h.context.fetch = async (_, opts) => { headers = opts.headers; return response(200, servers()); };
-  assert.deepEqual(plain(await h.app.api('/mock')), servers());
-  assert.equal(headers['X-Emby-Token'], 'mock-admin-token');
-});
-
-for (const value of [-1, 1.5, '', null, Infinity, '3', Number.MAX_SAFE_INTEGER + 1]) {
-  check('invalid capacity blocked before request: ' + String(value), async () => {
-    const h = panel(); let writes = 0; h.app.openAddServer(); h.app.serverForm.maxConcurrent = value;
-    h.app.api = async () => { writes++; return {}; };
-    await h.app.saveServer();
-    assert.equal(writes, 0); assert.equal(h.app.showModal, true); assert.equal(h.alerts.length, 1);
+for (const status of [200, 204]) {
+  test('empty HTTP ' + status + ' succeeds without needing Content-Length', async () => {
+    const { client } = session(async () => new Response(null, { status }));
+    assert.deepEqual(await client.api('status'), { success: true });
   });
 }
-for (const limit of [0, 3]) {
-  check('server save submits capacity ' + limit + ' without observation field', async () => {
-    const h = panel(); noRefresh(h); h.app.editServer(servers()[0]);
-    h.app.serverForm.maxConcurrent = limit;
-    h.app.serverForm.streamingUrlsText = 'https://one.example\nhttps://two.example';
-    let payload, path, method;
-    h.app.api = async (p, opts) => { path = p; method = opts.method; payload = JSON.parse(opts.body); return {}; };
-    await h.app.saveServer();
-    assert.equal(path, '/admin/api/upstream/a'); assert.equal(method, 'PUT');
-    assert.equal(payload.maxConcurrent, limit); assert.equal('assignedUsers' in payload, false);
-    assert.deepEqual(payload.streamingUrls, ['https://one.example', 'https://two.example']);
-    assert.equal('streamingUrlsText' in payload, false); assert.equal(h.app.showModal, false);
+test('requests authenticate using a header and keep successful arrays and null values', async () => {
+  const { client } = session(async (path, options) => {
+    assert.match(path, /^\/admin\/api\//);
+    assert.equal(options.headers.get('X-Emby-Token'), 'fixture-session');
+    assert.ok(!path.includes('fixture-session'));
+    return Response.json(path.endsWith('client-info') ? null : [node]);
   });
-}
-check('new server uses POST', async () => {
-  const h = panel(); noRefresh(h); h.app.openAddServer(); let method;
-  h.app.api = async (_, opts) => { method = opts.method; return {}; };
-  await h.app.saveServer(); assert.equal(method, 'POST');
+  assert.deepEqual(await client.api('upstream'), [node]);
+  assert.equal(await client.api('client-info'), null);
 });
-check('capacity-down conflict preserves server form and refreshes assigned count', async () => {
-  const h = panel(); h.app.upstreamList = servers(1); h.app.editServer(servers(1)[0]);
-  h.app.serverForm.maxConcurrent = 2; h.app.serverForm.name = 'pending name';
-  h.app.api = async (_, opts) => {
-    if (opts) throw capacityError('UPSTREAM_CAPACITY_BELOW_ASSIGNED');
-    return servers(3);
-  };
-  await h.app.saveServer();
-  assert.equal(h.app.showModal, true); assert.equal(h.app.serverForm.name, 'pending name');
-  assert.equal(h.app.serverForm.maxConcurrent, 2); assert.equal(h.app.serverAssignedUsers(), 3);
-  assert.match(h.alerts[0], /Server A.*不能低于.*3.*2/);
+test('401 clears token, resets the panel and aborts active SSE and other requests', async () => {
+  let streamSignal;
+  let resets = 0;
+  const { storage, client } = session(async (path, { signal }) => {
+    if (path === streamPath) {
+      streamSignal = signal;
+      return new Response('stream', { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return new Response(null, { status: 401 });
+  }, () => resets++);
+  const active = client.active();
+  await client.raw(streamPath, { signal: new AbortController().signal });
+  await assert.rejects(client.api('upstream'), { status: 401, message: 'Unauthorized' });
+  assert.equal(resets, 1);
+  assert.equal(storage.has(tokenKey), false);
+  assert.equal(active.aborted, true);
+  assert.equal(streamSignal.aborted, true);
+  await assert.rejects(client.api('upstream'), { status: 401 });
+  assert.equal(resets, 1);
 });
-check('failed capacity refresh retains prior observation and pending form', async () => {
-  const h = panel(); h.app.upstreamList = servers(1); h.app.editServer(servers(1)[0]);
-  h.app.api = async (_, opts) => { throw opts ? capacityError() : new Error('refresh unavailable'); };
-  await h.app.saveServer();
-  assert.equal(h.app.showModal, true); assert.equal(h.app.upstreamList[0].assignedUsers, 1);
-  assert.match(h.alerts[0], /授权容量已满/);
+test('logout revokes the prior token and resets immediately even when network revocation fails', async () => {
+  let revocation;
+  let resets = 0;
+  const { storage, client } = session(async (path, options) => { revocation = { path, options }; throw new Error('offline'); }, () => resets++);
+  const pending = client.logout();
+  assert.equal(resets, 1);
+  assert.equal(storage.has(tokenKey), false);
+  await pending;
+  assert.equal(revocation.path, '/admin/api/logout');
+  assert.equal(revocation.options.method, 'POST');
+  assert.equal(revocation.options.headers['X-Emby-Token'], 'fixture-session');
 });
-check('ordinary save error is not reported as capacity conflict', async () => {
-  const h = panel(); h.app.openAddServer(); let reads = 0;
-  h.app.api = async (_, opts) => { if (!opts) reads++; throw new Error('network failure'); };
-  await h.app.saveServer(); assert.equal(reads, 0); assert.match(h.alerts[0], /network failure/);
+test('login sends an exact empty password to AuthenticateByName', async () => {
+  const { storage, client } = session(async (path, options) => {
+    assert.equal(path, '/Users/AuthenticateByName');
+    assert.deepEqual(JSON.parse(options.body), { Username: 'admin', Pw: '' });
+    return Response.json({ AccessToken: 'new-fixture-session' });
+  });
+  await client.login('admin', '');
+  assert.equal(storage.get(tokenKey), 'new-fixture-session');
 });
-check('user create sends explicit empty grants and true empty password', async () => {
-  const h = panel(); noRefresh(h); h.app.openAddUser(); h.app.userForm.username = 'alice'; let payload;
-  h.app.api = async (_, opts) => { payload = JSON.parse(opts.body); return {}; };
-  await h.app.saveUser();
-  assert.deepEqual(payload.allowedServers, []); assert.equal(payload.password, '');
-  assert.equal(h.app.showUserModal, false);
+test('network errors preserve the session for retry', async () => {
+  const { storage, client } = session(async () => { throw new TypeError('Network unavailable'); });
+  await assert.rejects(client.api('status'), /Network unavailable/);
+  assert.equal(storage.get(tokenKey), 'fixture-session');
 });
-check('user edit revokes all grants and omits revoked library keys', async () => {
-  const h = panel(); noRefresh(h); editingUser(h, []);
-  h.app.userLibraryGroups = [{ serverId: 'a', online: true, hiddenIds: ['old'] }]; let payload;
-  h.app.api = async (_, opts) => { payload = JSON.parse(opts.body); return {}; };
-  await h.app.saveUser();
-  assert.deepEqual(payload.allowedServers, []); assert.deepEqual(payload.hiddenLibraries, {});
-  assert.equal('password' in payload, false); // unchanged credentials must not revoke tokens
+test('redirect disables the proxy and sends an explicit empty binding to clear it', () => {
+  const form = upstreamForm({ ...node, proxyId: 'proxy1', playbackMode: 'proxy' });
+  const redirect = withPlayback(form, 'redirect');
+  assert.equal(proxyDisabled(redirect.playbackMode), true);
+  assert.equal(redirect.proxyId, null);
+  assert.equal(upstreamPayload(redirect, []).proxyId, '');
+  assert.equal(upstreamPayload({ ...form, playbackMode: 'redirect' }, []).proxyId, '');
+  assert.equal(withPlayback(redirect, 'proxy').proxyId, null);
+  assert.match(redirectProxyHelp, /直连模式下媒体流由客户端直接访问源服务器/);
 });
-check('edit preserves populated password and scopes online/offline library patch', async () => {
-  const h = panel(); noRefresh(h); editingUser(h, ['a', 'b']); h.app.userPasswordMode = 'set'; h.app.userForm.password = 'existing-password';
-  h.app.userLibraryGroups = [
-    { serverId: 'a', online: true, hiddenIds: [] },
-    { serverId: 'b', online: false, hiddenIds: ['offline-old'] },
-    { serverId: 'revoked', online: true, hiddenIds: ['must-not-send'] },
-  ];
-  let payload; h.app.api = async (_, opts) => { payload = JSON.parse(opts.body); return {}; };
-  await h.app.saveUser();
-  assert.deepEqual(payload.allowedServers, ['a', 'b']); assert.deepEqual(payload.hiddenLibraries, { a: [] });
-  assert.equal(payload.password, 'existing-password');
+test('upstream credentials refill verbatim, accept explicit blank and exclude the other auth mechanism', () => {
+  const form = upstreamForm({ ...node, password: ' fixture with spaces ', apiKey: 'fixture-key' });
+  assert.equal(form.password, ' fixture with spaces ');
+  assert.equal(upstreamPayload(form, []).password, ' fixture with spaces ');
+  assert.equal(upstreamPayload({ ...form, password: '' }, []).password, '');
+  assert.equal(upstreamPayload(form, []).apiKey, '');
+  assert.equal(upstreamPayload({ ...form, authType: 'apiKey' }, []).password, '');
+  assert.equal(upstreamPayload({ ...form, authType: 'apiKey' }, []).apiKey, 'fixture-key');
 });
-check('grant conflict preserves user fields and refreshes counts', async () => {
-  const h = panel(); editingUser(h, ['a']); h.app.userForm.password = 'pending-password';
-  h.app.api = async (_, opts) => { if (opts) throw capacityError(); return servers(3); };
-  await h.app.saveUser();
-  assert.equal(h.app.showUserModal, true); assert.equal(h.app.userForm.password, 'pending-password');
-  assert.deepEqual(plain(h.app.userForm.allowedServers), ['a']); assert.equal(h.app.upstreamList[0].assignedUsers, 3);
-  assert.match(h.alerts[0], /Server A.*授权容量已满.*3.*2/);
-});
-check('editing zero grants performs no library fetch', async () => {
-  const h = panel(); h.app.upstreamList = servers(); let reads = 0;
-  h.app.api = async () => { reads++; return []; };
-  await h.app.editUser({ id: 'u', username: 'alice', password: 'existing-password', enabled: true, allowedServers: [] });
-  assert.equal(reads, 0); assert.deepEqual(plain(h.app.userLibraryGroups), []);
-  assert.equal(h.app.userForm.password, '');
-});
-check('checkbox changes library scope while retaining unsaved per-server choices', async () => {
-  const h = panel(); h.app.upstreamList = servers(); const requests = [];
-  h.app.api = async path => {
-    requests.push(path);
-    return path.includes('/a/') ? [{ id: 'a1' }, { id: 'a2' }] : [{ id: 'b1' }];
-  };
-  await h.app.editUser({ id: 'u', username: 'alice', password: '', enabled: true, allowedServers: ['a'], hiddenLibraries: { a: ['a1'] } });
-  h.app.userLibraryGroups[0].hiddenIds = ['a2'];
-  h.app.userForm.allowedServers = ['b']; await h.app.refreshUserLibraryGroups();
-  assert.deepEqual(plain(h.app.userLibraryGroups.map(g => g.serverId)), ['b']);
-  h.app.userForm.allowedServers = ['a']; await h.app.refreshUserLibraryGroups();
-  assert.deepEqual(plain(h.app.userLibraryGroups[0].hiddenIds), ['a2']);
-  assert.deepEqual(requests, ['/admin/api/upstream/a/libraries', '/admin/api/upstream/b/libraries', '/admin/api/upstream/a/libraries']);
-});
-check('offline authorized server retains hidden IDs but is omitted from patch', async () => {
-  const h = panel(); h.app.upstreamList = servers(); h.app.api = async () => { throw new Error('offline'); };
-  await h.app.editUser({ id: 'u', username: 'alice', password: '', enabled: true, allowedServers: ['b'], hiddenLibraries: { b: ['old-library'] } });
-  assert.equal(h.app.userLibraryGroups[0].online, false);
-  assert.deepEqual(plain(h.app.userLibraryGroups[0].hiddenIds), ['old-library']);
-  assert.deepEqual(plain(h.app.groupHiddenPayload(h.app.userLibraryGroups)), {});
-});
-check('late old library response cannot restore revoked scope', async () => {
-  const h = panel(); h.app.upstreamList = servers(); let resolveOld;
-  h.app.loadLibraryGroups = async scope => scope.length ? new Promise(resolve => { resolveOld = resolve; }) : [];
-  const old = h.app.editUser({ id: 'u', username: 'alice', password: '', enabled: true, allowedServers: ['a'] });
-  h.app.userForm.allowedServers = []; await h.app.refreshUserLibraryGroups();
-  resolveOld([{ serverId: 'a', hiddenIds: [] }]); await old;
-  assert.deepEqual(plain(h.app.userLibraryGroups), []); assert.equal(h.app.libraryGroupsLoading, false);
-});
-check('opening new-user modal invalidates pending edit response', async () => {
-  const h = panel(); h.app.upstreamList = servers(); let resolveOld;
-  h.app.loadLibraryGroups = () => new Promise(resolve => { resolveOld = resolve; });
-  const old = h.app.editUser({ id: 'u', username: 'alice', password: '', enabled: true, allowedServers: ['a'] });
-  h.app.openAddUser(); resolveOld([{ serverId: 'a', hiddenIds: [] }]); await old;
-  assert.equal(h.app.editUserId, null); assert.equal(h.app.libraryGroupsLoading, false);
-  assert.deepEqual(plain(h.app.userLibraryGroups), []);
-});
-check('pending ordinary user save omits hidden library patch and proceeds', async () => {
-  const h = panel(); editingUser(h); h.app.libraryGroupsLoading = true; let payload;
-  noRefresh(h);
-  h.app.api = async (_, opts) => { payload = JSON.parse(opts.body); return {}; };
-  await h.app.saveUser();
-  assert.deepEqual(payload.allowedServers, ['a']);
-  assert.equal('hiddenLibraries' in payload, false);
-  assert.equal(h.app.showUserModal, false);
-});
-check('pending explicitly edited hidden selection still blocks save', async () => {
-  const h = panel(); editingUser(h); h.app.libraryGroupsLoading = true; h.app.userLibraryDirty = true; let writes = 0;
-  h.app.api = async () => { writes++; return {}; }; await h.app.saveUser();
-  assert.equal(writes, 0); assert.equal(h.app.showUserModal, true);
-});
-check('successful user save refreshes backend capacity observations', async () => {
-  const h = panel(); editingUser(h); h.app.upstreamList = servers(1);
-  h.app.api = async (path, opts) => opts ? {} : path.endsWith('/users') ? [] : servers(2);
-  await h.app.saveUser();
-  assert.equal(h.app.upstreamList[0].assignedUsers, 2); assert.equal(h.app.showUserModal, false);
-});
-check('user deletion refreshes capacity observations', async () => {
-  const h = panel(); h.app.upstreamList = servers(2);
-  h.app.api = async (path, opts) => opts ? {} : path.endsWith('/users') ? [] : servers(1);
-  await h.app.deleteUser('u'); assert.equal(h.app.upstreamList[0].assignedUsers, 1);
-});
-check('disabling user displays backend grant count without decrementing it locally', async () => {
-  const h = panel(); h.app.upstreamList = servers(2); let body;
-  h.app.api = async (path, opts) => {
-    if (opts) { body = JSON.parse(opts.body); return {}; }
-    return path.endsWith('/users') ? [] : servers(2);
-  };
-  await h.app.toggleUser({ id: 'u', enabled: true });
-  assert.equal(body.enabled, false); assert.equal(h.app.upstreamList[0].assignedUsers, 2);
-});
-
-// Compile the actual self-hosted template. A decoder replaces only browser DOM
-// entity decoding; compilation and VNode rendering use the bundled Vue runtime.
-const entities = { amp: '&', quot: '"', apos: "'", lt: '<', gt: '>', nbsp: '\u00a0' };
-const decodeEntities = text => text.replace(/&(#x[\da-f]+|#\d+|amp|quot|apos|lt|gt|nbsp);/gi, (_, key) =>
-  key[0] === '#' ? String.fromCodePoint(parseInt(key.slice(key[1].toLowerCase() === 'x' ? 2 : 1), key[1].toLowerCase() === 'x' ? 16 : 10)) : entities[key.toLowerCase()]);
-const runtime = { console: { warn() {}, error() {} }, setTimeout, clearTimeout };
-vm.runInNewContext(fs.readFileSync('public/vendor/vue.global.prod.js', 'utf8'), runtime);
-const start = html.indexOf('<div id="app"');
-const end = html.indexOf('<script src="vendor/vue.global.prod.js"');
-assert.ok(start >= 0 && end > start, 'panel template boundaries missing');
-const compileErrors = [];
-const render = runtime.Vue.compile(html.slice(start, end), {
-  decodeEntities, onError: error => compileErrors.push(error.message),
-});
-function nodes(node) {
-  if (!node || typeof node !== 'object') return [];
-  return [node, ...(Array.isArray(node.children) ? node.children.flatMap(nodes) : [])];
-}
-function textOf(node) {
-  if (!node || node.type === runtime.Vue.Comment) return '';
-  if (typeof node.children === 'string') return node.children;
-  return Array.isArray(node.children) ? node.children.map(textOf).join(' ') : '';
-}
-check('bundled stylesheet supports capacity layout and disabled save feedback', () => {
-  const css = fs.readFileSync('public/vendor/tailwind.css', 'utf8');
-  for (const selector of ['.whitespace-nowrap', '.disabled\\:opacity-50', '.disabled\\:cursor-not-allowed']) {
-    assert.ok(css.includes(selector), 'missing generated selector: ' + selector);
+test('upstream payload validates capacity and sends parsed stream URLs without observations', () => {
+  const form = upstreamForm(node);
+  for (const maxConcurrent of ['', '-1', '1.5', '9007199254740992', 'Infinity']) {
+    assert.throws(() => upstreamPayload({ ...form, maxConcurrent }, []), /非负整数/);
   }
+  const payload = upstreamPayload({ ...form, maxConcurrent: '0', streamingUrlsText: 'https://one.example\n https://two.example' }, []);
+  assert.equal(payload.maxConcurrent, 0);
+  assert.deepEqual(payload.streamingUrls, ['https://one.example', 'https://two.example']);
+  assert.ok(!('assignedUsers' in payload) && !('streamingUrlsText' in payload));
+  assert.throws(() => upstreamPayload({ ...form, spoofClient: 'resident', residentProfileId: 'missing' }, []), /常驻 UA/);
 });
-check('real Vue template compiles without errors', () => {
-  assert.deepEqual(compileErrors, []); assert.equal(typeof render, 'function');
+test('upstream redirect label identifies the initiator and direction', () => {
+  assert.match(followRedirectsLabel, /跟随.*上游/);
+  assert.doesNotMatch(followRedirectsLabel, /302/);
 });
-check('server rows display activity only when passive reminders are enabled', () => {
-  const h = panel();
-  h.app.isLoggedIn = true;
-  h.app.currentPage = 'servers';
-  h.app.upstreamList = [{ ...servers()[0], aggregationDisabled: true }];
-  h.app.upstreamActivity = { enabled: false, items: [{ serverId: 'a', status: 'due' }] };
-  let text = textOf(render(h.app, []));
-  assert.match(text, /已暂停聚合/);
-  assert.doesNotMatch(text, /待观影/);
-  h.app.upstreamActivity.enabled = true;
-  text = textOf(render(h.app, []));
-  assert.match(text, /待观影/);
+test('ordinary users start with blank passwords and explicit create/edit intents', () => {
+  const original = userForm(user);
+  assert.equal(original.password, '');
+  assert.deepEqual(userPayload(original, false, 'set'), { username: 'alice', password: '', allowedServers: [] });
+  assert.deepEqual(userPayload(original, true, 'keep'), { username: 'alice', enabled: true, allowedServers: [] });
+  assert.equal(userPayload(original, true, 'clear').password, '');
+  assert.equal(userPayload({ ...original, password: 'new-fixture-pass' }, true, 'set').password, 'new-fixture-pass');
+  assert.throws(() => userPayload(original, true, 'set'), /8 和 128/);
+  assert.throws(() => userPayload({ ...original, password: 'short' }, false, 'set'), /8 和 128/);
 });
-check('dashboard renders the live playback rows', () => {
-  const h = panel();
-  h.app.isLoggedIn = true;
-  h.app.activePlayback = [{ userId: 'u', username: 'alice', serverId: 'a', serverName: 'Alpha', itemTitle: 'A movie', deviceName: 'Living room', lastSeenAt: 0 }];
-  const text = textOf(render(h.app, []));
-  assert.match(text, /活跃播放会话/);
-  assert.match(text, /alice.*Alpha.*Living room.*A movie/);
+test('library patch omits offline and revoked scopes and can explicitly clear online IDs', () => {
+  assert.deepEqual(hiddenPatch([
+    { serverId: 'a', available: true, hiddenIds: [] },
+    { serverId: 'b', available: false, hiddenIds: ['old'] },
+    { serverId: 'revoked', available: true, hiddenIds: ['stale'] }
+  ], ['a', 'b']), { a: [] });
+  assert.ok(!('hiddenLibraries' in userPayload(userForm(user), true, 'keep')));
+  assert.deepEqual(userPayload(userForm(user), true, 'keep', {}).hiddenLibraries, {});
 });
-check('resident profile management renders usage and the server form profile selector', () => {
-  const h = panel();
-  h.app.isLoggedIn = true;
-  h.app.currentPage = 'ua-library';
-  h.app.uaProfiles = [{ id: 'p', name: 'Room identity', userAgent: 'Fixture/1', usedBy: [{serverId:'a', serverName:'Alpha'}] }];
-  const tree = render(h.app, []);
-  assert.match(textOf(tree), /常驻 UA 库.*Room identity.*Alpha/);
-  const remove = nodes(tree).find(node => node.type === 'button' && textOf(node).trim() === '删除');
-  assert.equal(remove.props.disabled, true);
-  h.app.currentPage = 'servers';
-  h.app.openAddServer();
-  h.app.serverForm.spoofClient = 'resident';
-  assert.match(textOf(render(h.app, [])), /选择常驻 UA 配置.*Room identity/);
+test('library groups publish fast results, retain unavailable hidden IDs and suppress outdated reads', async () => {
+  const controller = new AbortController();
+  const groups = [];
+  let complete;
+  const pending = loadLibraryGroups([node, secondNode], { a: ['current', 'stale'], b: ['keep'] },
+    path => path.endsWith('/a/libraries') ? Promise.resolve([{ id: 'current' }]) : new Promise(resolve => { complete = resolve; }),
+    group => groups.push(group), controller.signal);
+  await Promise.resolve();
+  assert.deepEqual(groups.map(group => group.hiddenIds), [['current']]);
+  controller.abort();
+  complete([{ id: 'keep' }]);
+  await pending;
+  assert.equal(groups.length, 1);
+  await loadLibraryGroups([secondNode], { b: ['keep'] }, async () => { throw new Error('offline'); }, group => groups.push(group), new AbortController().signal);
+  assert.equal(groups[1].available, false);
+  assert.deepEqual(groups[1].hiddenIds, ['keep']);
 });
-check('rendered server page displays assigned/unlimited capacities and chosen label', () => {
-  const h = panel(); h.app.isLoggedIn = true; h.app.currentPage = 'servers'; h.app.upstreamList = servers(2);
-  const text = textOf(render(h.app, []));
-  assert.match(text, /已授权 \/ 同播数量限制/); assert.match(text, /2 \/ 3/); assert.match(text, /0 \/ 不限/);
+test('overlapping reads invalidate stale results and unrelated reads remain independent', () => {
+  const reads = createLatestReads();
+  const firstUsers = reads.begin('users');
+  const upstream = reads.begin('upstream');
+  const currentUsers = reads.begin('users');
+  assert.equal(firstUsers(), false);
+  assert.equal(upstream(), true);
+  assert.equal(currentUsers(), true);
+  reads.invalidate();
+  assert.equal(currentUsers(), false);
+  assert.equal(upstream(), false);
 });
-check('rendered empty user grants show no access', () => {
-  const h = panel(); h.app.isLoggedIn = true; h.app.currentPage = 'users';
-  h.app.userList = [{ id: 'u', username: 'alice', allowedServers: [], enabled: true, createdAt: 0 }];
-  assert.match(textOf(render(h.app, [])), /无权限/);
+test('parallel mutation attempts share one synchronous lock', () => {
+  const lock = createOperationLock();
+  assert.equal(lock.acquire(), true);
+  assert.equal(lock.acquire(), false);
+  lock.release();
+  assert.equal(lock.acquire(), true);
 });
-check('rendered edit modal uses no-access library state and disabled pending save', () => {
-  const h = panel(); h.app.isLoggedIn = true; h.app.currentPage = 'users'; editingUser(h, []);
-  let tree = render(h.app, []);
-  assert.match(textOf(tree), /不勾选任何服务器表示无上游访问权限/);
-  assert.match(textOf(tree), /未授权任何服务器/);
-  h.app.libraryGroupsLoading = true; tree = render(h.app, []);
-  const save = nodes(tree).find(n => n.type === 'button' && textOf(n).trim() === '保存');
-  assert.ok(save); assert.equal(save.props.disabled, false);
-  h.app.userLibraryDirty = true;
-  const guarded = nodes(render(h.app, [])).find(n => n.type === 'button' && textOf(n).trim() === textOf(save).trim());
-  assert.ok(guarded); assert.equal(guarded.props.disabled, true);
-});
-
-(async () => {
-  for (const entry of checks) {
-    try { await entry.run(); }
-    catch (error) { console.error('FAIL: ' + entry.name + '\n' + error.stack); process.exitCode = 1; return; }
+test('hash routing recognizes all views and tabs with overview fallback', () => {
+  for (const page of ['overview', 'logs', 'upstreams', 'network', 'users', 'settings']) {
+    assert.equal(parseHash('#/' + page).page, page);
   }
-  console.log(JSON.stringify({
-    result: 'PASS', checks: checks.length, vue: runtime.Vue.version,
-    scope: 'isolated panel methods, API mocks, actual Vue template compile/VNode render',
-    goVerification: 'NOT RUN', deployment: 'NOT RUN', names: checks.map(c => c.name),
-  }));
-})().catch(error => { console.error(error.stack); process.exitCode = 1; });
+  assert.deepEqual(parseHash('#/network/proxies'), { page: 'network', tab: 'proxies' });
+  assert.deepEqual(parseHash('#/network/ua'), { page: 'network', tab: 'ua' });
+  for (const hash of ['', '#', '#/control-tower', '#/overview?token=abc', '#/logs//']) assert.equal(parseHash(hash).page, 'overview');
+});
+test('SSE handles split UTF-8 text frames, CRLF, heartbeats, snapshots and bounded retry', () => {
+  const updates = [];
+  const parse = parseLogFrames(value => updates.push(value));
+  parse(': ping\r\n\r\nevent: snapshot\r\ndata: [');
+  parse(JSON.stringify(log) + ']\r');
+  parse('\n\r\nevent: entry\ndata: ' + JSON.stringify({ ...log, message: '新日志' }) + '\n\n');
+  assert.deepEqual(updates, [[log], { ...log, message: '新日志' }]);
+  assert.equal(reconnectDelay(0), 1000);
+  assert.equal(reconnectDelay(99), 30000);
+});
+test('network capture prefill strips metadata and UA usage locks the delete action', () => {
+  const profile = { ...identity, id: 'p', usedBy: [{ serverId: 'a', serverName: 'Alpha' }] };
+  assert.deepEqual(uaForm(profile), identity);
+  const markup = render(Network, { tab: 'ua' }, { 'client-info': identity, 'ua-library': [profile] });
+  assert.match(markup, /存入 UA 库/);
+  assert.match(markup, /Fixture\/1/);
+  assert.match(markup, /Alpha/);
+  assert.match(markup, /<button[^>]*disabled=""[^>]*>删除<\/button>/);
+  assert.match(render(Network, { tab: 'proxies' }, { proxies: [] }), /尚未添加网络代理.*添加代理/);
+});
+test('rendered rows show health, capacity and keyboard reordering boundaries', () => {
+  const markup = render(Upstreams, { filter: '全部' }, {
+    upstream: [node, { ...secondNode, aggregationDisabled: true, streamingUrlStates: [{ url: 'fixture', state: 'dead' }] }],
+    'upstream-activity': { enabled: true, items: [{ serverId: 'b', status: 'due' }] }
+  });
+  assert.match(markup, /2 \/ 3/);
+  assert.match(markup, /0 \/ 不限/);
+  assert.match(markup, /不参与聚合/);
+  assert.match(markup, /待观影/);
+  assert.match(markup, /data-state="dead"/);
+  assert.match(markup, /<button[^>]*disabled=""[^>]*>上移<\/button>/);
+  assert.match(markup, /<button[^>]*disabled=""[^>]*>下移<\/button>/);
+});
+test('overview renders active playback and prioritizes offline nodes', () => {
+  const extras = ['Gamma', 'Delta', 'Epsilon'].map((name, i) => ({ ...node, id: 'n' + i, name, index: i + 2 }));
+  const markup = render(Overview, {}, { upstream: [node, secondNode, ...extras],
+    'playback/active': { count: 1, sessions: [{ userId: 'u', serverId: 'a', username: 'alice', serverName: 'Alpha', itemTitle: 'Film', deviceName: 'Living room' }] },
+    'logs?limit=500': [log], status: { idMappings: { mappingCount: 1234, persistent: true } } });
+  assert.ok(markup.indexOf('Beta') < markup.indexOf('Alpha'));
+  assert.doesNotMatch(markup, /Epsilon/);
+  assert.match(markup, /展开其余.*2.*个节点/);
+  assert.match(markup, /管理全部/);
+  assert.match(markup, /Film.*alice.*Living room/);
+  assert.match(markup, /SQLite/);
+  assert.match(markup, /fixture/);
+});
+test('user rows start with the administrator and do not display plaintext credentials', () => {
+  const markup = render(Users, {}, { users: [user], upstream: [node], settings });
+  assert.ok(markup.indexOf('管理员（我）') < markup.indexOf('alice'));
+  assert.match(markup, /无权限/);
+  assert.doesNotMatch(markup, /unused-fixture-password/);
+});
+test('settings renders stream idle and credentials are in their own dialog', () => {
+  const markup = render(Settings, {}, { settings });
+  assert.match(markup, /媒体流空闲超时/);
+  assert.match(markup, /全局超时短于 API 请求超时/);
+  assert.doesNotMatch(markup, /type="password"/);
+  const credentials = render(Credentials, { username: 'admin' }, {});
+  assert.match(credentials, /当前密码/);
+  assert.match(credentials, /current-password/);
+});
+test('committed HTML and production assets obey strict CSP and the local entry point', () => {
+  const read = path => readFileSync(join(__dirname, 'public', path), 'utf8');
+  const html = read('admin.html');
+  const js = read('admin.js');
+  const css = read('vendor/panel.css');
+  assert.match(html, /<title>Emby-In-One 管理面板<\/title>/);
+  assert.doesNotMatch(html, /<style\b|\sstyle\s*=|\son[a-z]+\s*=/i);
+  assert.deepEqual(html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi), ['<script src="admin.js" defer></script>']);
+  assert.deepEqual(Array.from(html.matchAll(/\s(?:href|src)="([^"]+)"/g), item => item[1]).sort(),
+    ['admin.js', 'vendor/favicon.svg', 'vendor/inter.css', 'vendor/panel.css']);
+  assert.doesNotMatch(html + css, /https?:\/\//i);
+  assert.doesNotMatch(js, /\beval\s*\(|\bnew\s+Function\s*\(|process\.env\.NODE_ENV|react(?:-dom-client)?\.development\.js/);
+  assert.ok(css.includes('[data-theme=light]') || css.includes('[data-theme="light"]'));
+});

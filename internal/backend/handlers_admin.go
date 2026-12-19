@@ -60,8 +60,8 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 	upstream := make([]map[string]any, 0, len(clients))
 	online := 0
 	for _, client := range clients {
-		isOnline := client.IsOnline()
-		if isOnline {
+		health := client.healthSnapshot(nil)
+		if health.online {
 			online++
 		}
 		upstream = append(upstream, map[string]any{
@@ -69,7 +69,10 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 			"index":               client.ServerIndex,
 			"name":                client.Name,
 			"url":                 sanitizeUpstreamURL(client.BaseURL),
-			"online":              isOnline,
+			"online":              health.online,
+			"latencyMs":           health.latencyMs,
+			"lastCheckAt":         health.lastCheckAt,
+			"lastError":           health.lastError,
 			"playbackMode":        client.Config.PlaybackMode,
 			"aggregationDisabled": client.Config.AggregationDisabled,
 			"residentProfileId":   client.Config.ResidentProfileID,
@@ -154,9 +157,9 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	cfg := a.ConfigStore.Snapshot()
 	clients := a.Upstream.Clients()
-	onlineByIndex := map[int]bool{}
+	clientsByIndex := make(map[int]*UpstreamClient, len(clients))
 	for _, client := range clients {
-		onlineByIndex[client.ServerIndex] = client.IsOnline()
+		clientsByIndex[client.ServerIndex] = client
 	}
 	assignedUsers := map[string]int{}
 	if a.UserStore != nil {
@@ -175,6 +178,15 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 			apiKey = upstream.APIKey
 		}
 		streamingURLs := append([]string(nil), upstream.StreamingURLs...)
+		client := clientsByIndex[index]
+		var health upstreamHealthSnapshot
+		if client != nil && client.ID != upstream.ID {
+			// Preserve the index-based online field while a reload publishes its pool.
+			health = (*UpstreamClient)(nil).healthSnapshot(streamingURLs)
+			health.online = client.IsOnline()
+		} else {
+			health = client.healthSnapshot(streamingURLs)
+		}
 		out = append(out, map[string]any{
 			"id":                  upstream.ID,
 			"index":               index,
@@ -184,7 +196,10 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 			"password":            password,
 			"apiKey":              apiKey,
 			"authType":            authType,
-			"online":              onlineByIndex[index],
+			"online":              health.online,
+			"latencyMs":           health.latencyMs,
+			"lastCheckAt":         health.lastCheckAt,
+			"lastError":           health.lastError,
 			"playbackMode":        upstream.PlaybackMode,
 			"spoofClient":         upstream.SpoofClient,
 			"residentProfileId":   upstream.ResidentProfileID,
@@ -201,6 +216,7 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 			"assignedUsers":       assignedUsers[upstream.ID],
 			"streamingUrl":        upstream.StreamingURL,
 			"streamingUrls":       streamingURLs,
+			"streamingUrlStates":  health.streamingURLStates,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)

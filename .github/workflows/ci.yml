@@ -43,18 +43,21 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: Admin panel contract tests
-        run: node phase8-admin-ui-contract.test.cjs
-      # public/vendor/tailwind.css is committed so a source install needs no Node at all.
-      # That only works while it matches the markup it was generated from, so regenerate it
-      # and fail when the committed copy is stale.
-      - name: Rebuild the panel stylesheet
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install frontend dependencies
+        run: npm --prefix web ci
+      - name: Build the panel
         run: npm run build:panel
-      - name: Check the committed stylesheet matches
+      - name: Typecheck
+        run: npm --prefix web run typecheck
+      - name: Admin panel contract tests
+        run: npm run test:panel
+      - name: Verify the committed panel assets
         run: |
-          if ! git diff --quiet -- public/vendor/tailwind.css; then
-            echo "public/vendor/tailwind.css is stale: run 'npm run build:panel' and commit the result." >&2
-            git diff --stat -- public/vendor/tailwind.css >&2
+          if ! git diff --quiet -- public/ || test -n "$(git ls-files --others --exclude-standard -- public/)"; then
+            echo "The committed panel assets are stale. Run npm run build:panel." >&2
+            git status --short -- public/ >&2
             exit 1
           fi
 

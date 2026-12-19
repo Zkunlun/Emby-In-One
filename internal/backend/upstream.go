@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -204,6 +205,7 @@ type UpstreamClient struct {
 	UserID            string
 	AccessToken       string
 	LastError         string
+	healthSample      upstreamHealthSample // Protected by mu.
 	Config            UpstreamConfig
 	serverKey         string
 	uaLibrary         *UALibrary
@@ -343,6 +345,7 @@ func (p *UpstreamPool) Reload(cfg Config) {
 			newClient.countsLoginConfig = old.countsLoginConfig
 			newClient.Online = old.Online
 			newClient.LastError = old.LastError
+			newClient.healthSample = old.healthSample
 			// Preserve explicit liveness only for stream bases that still exist in
 			// the rebuilt client. Removed lines must disappear, while newly added
 			// lines keep the unknown state initialized by newUpstreamClient.
@@ -760,7 +763,7 @@ func (p *UpstreamPool) ReconnectByID(id string) *UpstreamClient {
 		}
 		return client
 	}
-	client.Login(context.Background(), nil, identity)
+	client.loginAndRecordHealth(context.Background(), identity)
 	return client
 }
 
@@ -777,7 +780,7 @@ func (p *UpstreamPool) Reconnect(index int) *UpstreamClient {
 		}
 		return client
 	}
-	client.Login(context.Background(), nil, identity)
+	client.loginAndRecordHealth(context.Background(), identity)
 	return client
 }
 
@@ -877,6 +880,8 @@ func (c *UpstreamClient) snapshot() UpstreamClient {
 		UserID:           c.UserID,
 		AccessToken:      c.AccessToken,
 		LastError:        c.LastError,
+		healthSample:     c.healthSample,
+		streamHealth:     maps.Clone(c.streamHealth),
 		Config:           c.Config,
 		serverKey:        c.serverKey,
 		httpClient:       c.httpClient,
@@ -899,6 +904,16 @@ func (c *UpstreamClient) Login(ctx context.Context, reqCtx *RequestContext, iden
 	c.loginWithHeaders(ctx, reqCtx, identity, nil)
 }
 
+func (c *UpstreamClient) loginAndRecordHealth(ctx context.Context, identity *ClientIdentityService) {
+	if !c.beginAuthAttempt(c.loginRetryNow()) {
+		return
+	}
+	defer c.endAuthAttempt()
+	started := time.Now()
+	err := c.runAuthAttempt(ctx, nil, identity, nil)
+	c.recordHealthCheck(ctx, started, err)
+}
+
 func (c *UpstreamClient) loginWithHeaders(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, override http.Header) {
 	if !c.beginAuthAttempt(c.loginRetryNow()) {
 		return
@@ -907,9 +922,9 @@ func (c *UpstreamClient) loginWithHeaders(ctx context.Context, reqCtx *RequestCo
 	c.runAuthAttempt(ctx, reqCtx, identity, override)
 }
 
-func (c *UpstreamClient) runAuthAttempt(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, override http.Header) {
+func (c *UpstreamClient) runAuthAttempt(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, override http.Header) error {
 	if !c.beginAPIStateObservation() {
-		return
+		return context.Canceled
 	}
 	defer c.endAPIStateObservation()
 	identityEpoch := identity.captureEpoch()
@@ -930,12 +945,11 @@ func (c *UpstreamClient) runAuthAttempt(ctx context.Context, reqCtx *RequestCont
 		c.mu.Lock()
 		if c.retired {
 			c.mu.Unlock()
-			return
+			return context.Canceled
 		}
 		c.AccessToken = strings.TrimSpace(c.Config.APIKey)
 		c.mu.Unlock()
-		c.validateAPIKey(ctx, reqCtx, identity)
-		return
+		return c.validateAPIKey(ctx, reqCtx, identity)
 	}
 
 	body := map[string]any{
@@ -966,7 +980,7 @@ func (c *UpstreamClient) runAuthAttempt(ctx context.Context, reqCtx *RequestCont
 			c.logger.Errorf("[%s] Login failed: %s", c.Name, err.Error())
 		}
 		c.setOffline(err.Error())
-		return
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -981,7 +995,7 @@ func (c *UpstreamClient) runAuthAttempt(ctx context.Context, reqCtx *RequestCont
 			}
 		}
 		c.setOffline(resp.Status)
-		return
+		return fmt.Errorf("upstream login: HTTP %d", resp.StatusCode)
 	}
 	var payload map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
@@ -989,7 +1003,7 @@ func (c *UpstreamClient) runAuthAttempt(ctx context.Context, reqCtx *RequestCont
 			c.logger.Errorf("[%s] Login response decode failed: %s", c.Name, err.Error())
 		}
 		c.setOffline(err.Error())
-		return
+		return errors.New("AuthenticateByName response decode failed")
 	}
 	accessToken, _ := payload["AccessToken"].(string)
 	userBlock, _ := payload["User"].(map[string]any)
@@ -999,26 +1013,27 @@ func (c *UpstreamClient) runAuthAttempt(ctx context.Context, reqCtx *RequestCont
 			c.logger.Errorf("[%s] Login failed: response missing token or user id", c.Name)
 		}
 		c.setOffline("AuthenticateByName response missing token or user id")
-		return
+		return errors.New("AuthenticateByName response missing token or user id")
 	}
 	if c.logger != nil {
 		c.logger.Infof("[%s] Login success, userId=%s", c.Name, userID)
 	}
 	c.setOnline(accessToken, userID)
 	c.recordSuccessfulIdentity(identity, resolvedSource, headers, identityEpoch, reqCtx)
+	return nil
 }
 
 // validateAPIKey confirms an API key by reading the upstream user object. Only
 // the HTTP status is surfaced to callers: LastError is returned to the admin API,
 // and the body of an admin-supplied host is not something to reflect there.
-func (c *UpstreamClient) validateAPIKey(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService) {
+func (c *UpstreamClient) validateAPIKey(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService) error {
 	resp, err := c.doRequestForMode(ctx, reqCtx, http.MethodGet, "/Users/Me", nil, nil, c.requestHeaders(reqCtx, identity), false, authModeAPIKeyValidation)
 	if err != nil {
 		if c.logger != nil {
 			c.logger.Errorf("[%s] API key validation failed: %s", c.Name, err.Error())
 		}
 		c.setOffline(err.Error())
-		return
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -1027,7 +1042,7 @@ func (c *UpstreamClient) validateAPIKey(ctx context.Context, reqCtx *RequestCont
 			c.logger.Errorf("[%s] API key validation failed: %s", c.Name, resp.Status)
 		}
 		c.setOffline(resp.Status)
-		return
+		return fmt.Errorf("upstream API key validation: HTTP %d", resp.StatusCode)
 	}
 	var data map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
@@ -1035,7 +1050,7 @@ func (c *UpstreamClient) validateAPIKey(ctx context.Context, reqCtx *RequestCont
 			c.logger.Errorf("[%s] API key validation failed: decode Users/Me: %s", c.Name, err.Error())
 		}
 		c.setOffline("Users/Me response decode failed")
-		return
+		return errors.New("Users/Me response decode failed")
 	}
 	userID, _ := data["Id"].(string)
 	if userID == "" {
@@ -1043,12 +1058,13 @@ func (c *UpstreamClient) validateAPIKey(ctx context.Context, reqCtx *RequestCont
 			c.logger.Errorf("[%s] API key validation failed: Users/Me response missing Id", c.Name)
 		}
 		c.setOffline("Users/Me response missing Id")
-		return
+		return errors.New("Users/Me response missing Id")
 	}
 	if c.logger != nil {
 		c.logger.Infof("[%s] API key auth success, userId=%s", c.Name, userID)
 	}
 	c.setOnline(strings.TrimSpace(c.Config.APIKey), userID)
+	return nil
 }
 
 func (c *UpstreamClient) setOnline(token, userID string) {

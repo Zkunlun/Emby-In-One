@@ -37,10 +37,14 @@ func (sc *statusCapture) Write(b []byte) (int, error) {
 }
 
 func (sc *statusCapture) Flush() {
-	if f, ok := sc.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
+	_ = sc.FlushError()
 }
+
+func (sc *statusCapture) FlushError() error {
+	return http.NewResponseController(sc.ResponseWriter).Flush()
+}
+
+func (sc *statusCapture) Unwrap() http.ResponseWriter { return sc.ResponseWriter }
 
 const maxRequestBodySize = 2 << 20 // 2 MB
 
@@ -305,22 +309,9 @@ func isAdminAPIPath(path string) bool {
 	return strings.HasPrefix(path, "/admin/api/")
 }
 
-// adminPanelCSP names the panel's own resources and nothing else. Vue, lucide,
-// Tailwind and Inter are all served from public/vendor/ (see
-// public/vendor/README.md), so no third-party origin appears here any more: an
-// injected script has nowhere external to load from and nowhere to send data.
-//
-// 'unsafe-eval' is still required — the panel mounts an in-DOM template and
-// vue.global.prod.js compiles it with new Function() at runtime. Dropping it means
-// precompiling the template, which is a separate change.
-//
-// 'unsafe-inline' is gone from both script-src and style-src: the panel has no
-// inline <script>, no on*= handler, no style= attribute and no inline <style>
-// block (those rules moved into assets/panel.css and are part of the generated
-// stylesheet). The admin panel asset tests assert that, so a future inline
-// attribute cannot silently outrun the policy.
+// The admin panel uses a prebuilt script, external stylesheets and self-hosted assets.
 const adminPanelCSP = "default-src 'self'; " +
-	"script-src 'self' 'unsafe-eval'; " +
+	"script-src 'self'; " +
 	"style-src 'self'; " +
 	"font-src 'self'; " +
 	"img-src 'self' data:; " +

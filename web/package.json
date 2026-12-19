@@ -1,0 +1,22 @@
+{
+  "name": "eio-admin-panel",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build && node publish.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "lucide-react": "0.468.0",
+    "react": "19.1.1",
+    "react-dom": "19.1.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.1.12",
+    "@types/react-dom": "19.1.9",
+    "esbuild": "0.25.12",
+    "tailwindcss": "3.4.19",
+    "typescript": "5.9.2",
+    "vite": "6.4.1"
+  }
+}

@@ -148,14 +148,11 @@ func TestAdminHTMLSaveServerHandlesUpstreamErrors(t *testing.T) {
 		combined += string(data) + "\n"
 	}
 	for _, fragment := range []string{
-		"async saveServer()",
-		"const res = await this.api(",
-		"'/admin/api/upstream'",
-		"res.warning",
-		"res.warning);",
-		"await this.refreshServers();",
-		"catch (e)",
-		"e.message",
+		"/admin/api/",
+		"warning",
+		"cleanupPending",
+		"节点已保存",
+		"upstream-activity",
 	} {
 		if !strings.Contains(combined, fragment) {
 			t.Fatalf("admin.html+admin.js is missing %q", fragment)

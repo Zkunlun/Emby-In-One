@@ -225,6 +225,9 @@ func (a *App) Run() error {
 			a.mediaCounts.close()
 		}
 		a.Upstream.stopHealthChecks()
+		if a.Logger != nil {
+			a.Logger.CloseSubscribers()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = server.Shutdown(ctx)

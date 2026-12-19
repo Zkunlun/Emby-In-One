@@ -1,5 +1,32 @@
 # Emby-In-One 更新日志
 
+## V1.4.24
+
+发布日期：以 GitHub Release 页面为准（V1.4.24）
+
+> 将管理面板（`/admin/`）全面升级为 **Linear / Cloudflare 极客控制台风格**（React 19 + TypeScript + Vite + Tailwind CSS），补齐上游健康延迟/流状态明细与 SSE 实时日志流，并彻底移除 CSP `'unsafe-eval'`；Emby 客户端转发、聚合与虚拟 ID 主链路保持零回归。
+
+### 管理面板重构（`web/` → `public/`）
+
+- **全新设计体系与双主题**：深色默认 / 浅色切换（持久化至 `localStorage`），统一 `Emby-In-One` 品牌与「上游节点 / 添加节点」术语，全局 `tabular-nums` 等宽数字、自托管 SVG Favicon 与 `Ctrl+K` 快速跳转面板。
+- **信息架构与 Hash 路由**：接入 `#/overview`、`#/logs`、`#/upstreams`、`#/network`、`#/users`、`#/settings`（支持浏览器前进/后退与刷新保留视图），重构 6 大核心页面：
+  - **概览**：4 格核心 KPI（在线节点、活跃播放、保活预警、ID 映射池）+ 右栏实时播放与最近异常事件；「上游健康速览」默认折叠并按离线/错误/保活预警优先置顶，支持一键展开其余节点及「管理全部 →」跳转上游节点。
+  - **运行日志**：类终端视口，通过认证头 `X-Emby-Token` 消费 SSE 实时流，断流自动回退轮询并支持暂停、过滤、复制、下载与确认清空。
+  - **上游节点**：紧凑路由表、拖拽与键盘排序、状态筛选、一键测活、右侧分 Tab 编辑抽屉及 `···` 操作菜单。
+  - **UA 与代理**：合并「常驻 UA 库」与「网络代理」双 Tab，固定列宽复制对齐、占用删除灰显保护、顶部已捕获客户端一键导入条及代理内联测速。
+  - **用户与媒体库**：管理员作为列表首行与普通用户统一展示「首页库显示」入口，严格保留普通用户密码 `keep / set / clear` 三态契约。
+  - **全局设置**：Sticky 未保存变更条、超时参数内置 `ms` 单位与实时秒数换算，并将「管理员账户安全」独立为弹窗且强制校验当前密码。
+- **构建与安全收紧**：预编译产物提交入库（`public/admin.html`、`public/admin.js`、`public/vendor/panel.css`、`public/vendor/favicon.svg`），移除旧 `vue.global.prod.js`、`lucide.min.js` 及冗余 `tailwind.css`；`admin.js` gzip 体积降至约 83 KB，Go/Docker/Release 全程无需 Node。
+
+### 后端管理 API 与 CSP 加固
+
+- `GET /admin/api/status` 与 `GET /admin/api/upstream` 新增向后兼容只读字段 `latencyMs`、`lastCheckAt`、`lastError`（脱敏）及 `streamingUrlStates`（`unknown` / `alive` / `dead`，地址脱敏）。
+- `UpstreamPool.Reload()` 保留诊断样本，手动 `Reconnect` 立即刷新延迟并清除陈旧错误；健康探测复用节点非凭据 UA 并排空响应体以复用 keep-alive 连接。
+- 新增管理员鉴权 SSE 接口 `GET /admin/api/logs/stream`（`snapshot` + `entry` + 20s 心跳、绕过 gzip、防慢客户端阻塞，停机前主动关闭订阅避免拖慢优雅关闭）。
+- 彻底移除管理面板 CSP 中的 `'unsafe-eval'`，`script-src` 收紧为纯 `'self'`；兼容无 `AbortSignal.any()` 的旧版浏览器，节点编辑抽屉自动补拉缺失的 UA 库/代理列表。
+
+---
+
 ## V1.4.23
 
 发布日期：以 GitHub Release 页面为准（V1.4.23）

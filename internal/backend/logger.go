@@ -35,14 +35,16 @@ type Logger struct {
 	filePath     string
 	file         *rotatingFile
 	buffer       []LogEntry
+	subscribers  map[chan LogEntry]struct{}
 }
 
 const (
 	// logBufferSlack lets the in-memory buffer overshoot before it is trimmed.
 	logBufferSlack = 128
 	// defaultLogMaxSize rotates the log file at 10 MiB, keeping 3 backups.
-	defaultLogMaxSize = 10 << 20
-	defaultLogKeep    = 3
+	defaultLogMaxSize   = 10 << 20
+	defaultLogKeep      = 3
+	logSubscriberBuffer = 64
 )
 
 var logLevels = map[string]int{
@@ -138,6 +140,17 @@ func levelValue(level string) int {
 	return logLevels["info"]
 }
 
+// CloseSubscribers disconnects active SSE log subscribers so graceful shutdown
+// does not wait for long-lived admin log streams to time out.
+func (l *Logger) CloseSubscribers() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for ch := range l.subscribers {
+		delete(l.subscribers, ch)
+		close(ch)
+	}
+}
+
 func (l *Logger) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -165,6 +178,15 @@ func (l *Logger) log(level, message string) {
 	if len(l.buffer) > l.maxBuffer+logBufferSlack {
 		l.buffer = append([]LogEntry(nil), l.buffer[len(l.buffer)-l.maxBuffer:]...)
 	}
+	for subscriber := range l.subscribers {
+		select {
+		case subscriber <- entry:
+		default:
+			// Disconnect lagging readers so they can recover from a new snapshot.
+			delete(l.subscribers, subscriber)
+			close(subscriber)
+		}
+	}
 
 	line := fmt.Sprintf("%s [%s] %s\n", entry.Timestamp, strings.ToUpper(level), message)
 	if levelValue(level) >= l.consoleLevel {
@@ -186,12 +208,34 @@ func (l *Logger) Errorf(format string, args ...any) { l.log("error", fmt.Sprintf
 func (l *Logger) Entries(limit int) []LogEntry {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if limit <= 0 || limit > l.maxBuffer {
+	if limit <= 0 {
 		limit = l.maxBuffer
 	}
-	if limit > len(l.buffer) {
-		limit = len(l.buffer)
+	return l.entriesLocked(limit)
+}
+
+// subscribe takes the history snapshot and registers for future entries under
+// the same lock so each entry belongs to exactly one side of the handoff.
+func (l *Logger) subscribe(limit int) ([]LogEntry, <-chan LogEntry, func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.subscribers == nil {
+		l.subscribers = make(map[chan LogEntry]struct{})
 	}
+	ch := make(chan LogEntry, logSubscriberBuffer)
+	l.subscribers[ch] = struct{}{}
+	return l.entriesLocked(limit), ch, func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if _, ok := l.subscribers[ch]; ok {
+			delete(l.subscribers, ch)
+			close(ch)
+		}
+	}
+}
+
+func (l *Logger) entriesLocked(limit int) []LogEntry {
+	limit = min(limit, l.maxBuffer, len(l.buffer))
 	start := len(l.buffer) - limit
 	out := make([]LogEntry, limit)
 	copy(out, l.buffer[start:])

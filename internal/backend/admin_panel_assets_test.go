@@ -135,19 +135,14 @@ func TestAdminPanelCSPKeepsEverySourceOnThisOrigin(t *testing.T) {
 		}
 		directives := cspDirectives(t, csp)
 
-		if got := directives["script-src"]; strings.Contains(got, "'unsafe-inline'") {
-			t.Fatalf("script-src still allows inline script: %q", got)
+		if got := directives["script-src"]; got != "'self'" {
+			t.Fatalf("script-src = %q, want only 'self' without 'unsafe-eval' or 'unsafe-inline'", got)
 		}
 		if got := directives["style-src"]; got != "'self'" {
 			t.Fatalf("style-src = %q, want 'self'", got)
 		}
 		if got := directives["font-src"]; got != "'self'" {
 			t.Fatalf("font-src = %q, want 'self'", got)
-		}
-		// Kept on purpose: the panel mounts an in-DOM template and vue.global.prod.js
-		// compiles it with new Function() at runtime.
-		if got := directives["script-src"]; !strings.Contains(got, "'unsafe-eval'") {
-			t.Fatalf("script-src = %q, want 'unsafe-eval' retained for the Vue in-DOM template", got)
 		}
 		for _, name := range []string{"object-src", "base-uri"} {
 			if got := directives[name]; got != "'none'" {
@@ -187,13 +182,13 @@ func TestAdminPanelPageKeepsToSelfHostedAssets(t *testing.T) {
 
 		refs := map[string]bool{}
 		for _, match := range adminAssetRef.FindAllStringSubmatch(page, -1) {
-			refs[match[1]] = true
+			refs[strings.TrimPrefix(match[1], "./")] = true
 		}
 		for _, want := range []string{
-			"vendor/tailwind.css",
+			"admin.js",
+			"vendor/panel.css",
 			"vendor/inter.css",
-			"vendor/vue.global.prod.js",
-			"vendor/lucide.min.js",
+			"vendor/favicon.svg",
 		} {
 			if !refs[want] {
 				t.Fatalf("admin.html does not load %s (it loads %v)", want, refs)
@@ -204,6 +199,10 @@ func TestAdminPanelPageKeepsToSelfHostedAssets(t *testing.T) {
 				t.Fatalf("admin.html loads %q from another origin; every asset must be self-hosted", ref)
 			}
 		}
+		fontCSS := fetchAdminPath(t, handler, "/admin/vendor/inter.css").Body.String()
+		if !strings.Contains(fontCSS, "inter-latin.woff2") {
+			t.Fatal("Inter CSS does not reference the self-hosted Latin font")
+		}
 	})
 }
 
@@ -213,11 +212,11 @@ func TestAdminPanelPageKeepsToSelfHostedAssets(t *testing.T) {
 func TestAdminPanelVendorAssetsAreServedWithUsableTypes(t *testing.T) {
 	withEmbeddedPanel(t, func(handler http.Handler) {
 		for path, wantType := range map[string]string{
-			"/admin/vendor/tailwind.css":       "text/css",
-			"/admin/vendor/inter.css":          "text/css",
-			"/admin/vendor/vue.global.prod.js": "javascript",
-			"/admin/vendor/lucide.min.js":      "javascript",
-			"/admin/vendor/inter-latin.woff2":  "font/woff2",
+			"/admin/admin.js":                 "javascript",
+			"/admin/vendor/panel.css":         "text/css",
+			"/admin/vendor/inter.css":         "text/css",
+			"/admin/vendor/inter-latin.woff2": "font/woff2",
+			"/admin/vendor/favicon.svg":       "image/svg+xml",
 		} {
 			rr := fetchAdminPath(t, handler, path)
 			if rr.Body.Len() == 0 {
@@ -250,7 +249,7 @@ func TestAdminPanelIsServedFromTheDirectoryURL(t *testing.T) {
 		// http.FileServer answers a directory with a listing under the same 200, so the
 		// assertion has to be about which of the two pages came back, not the status.
 		body := fetchAdminPath(t, handler, "/admin/").Body.String()
-		if !strings.Contains(body, "<title>Emby-in-One 管理面板</title>") {
+		if !strings.Contains(strings.ToLower(body), "<title>emby-in-one 管理面板</title>") {
 			t.Fatalf("GET /admin/ answered with something other than the panel: %.200s", body)
 		}
 	})
@@ -281,11 +280,10 @@ func TestAdminPanelServesVendoredAssetsWhenDiskCopyLacksThem(t *testing.T) {
 		}
 
 		for path, wantType := range map[string]string{
-			"/admin/vendor/tailwind.css":       "text/css",
-			"/admin/vendor/inter.css":          "text/css",
-			"/admin/vendor/vue.global.prod.js": "javascript",
-			"/admin/vendor/lucide.min.js":      "javascript",
-			"/admin/vendor/inter-latin.woff2":  "font/woff2",
+			"/admin/vendor/panel.css":         "text/css",
+			"/admin/vendor/inter.css":         "text/css",
+			"/admin/vendor/inter-latin.woff2": "font/woff2",
+			"/admin/vendor/favicon.svg":       "image/svg+xml",
 		} {
 			rr := fetchAdminPath(t, handler, path)
 			if rr.Body.Len() == 0 {
@@ -343,7 +341,7 @@ func TestAdminPanelDiskFallbackRefusesBackslashPaths(t *testing.T) {
 		wantHit bool
 	}{
 		{"file on disk", "/admin.html", true},
-		{"file that is not there", "/vendor/tailwind.css", false},
+		{"file that is not there", "/vendor/panel.css", false},
 		{"directory without index.html", "/vendor", false},
 		{"slash traversal already collapsed", "/../admin.html", true},
 		{"backslash traversal", "/..\\..\\panel-secret.txt", false},
@@ -359,17 +357,9 @@ func TestAdminPanelDiskFallbackRefusesBackslashPaths(t *testing.T) {
 
 func TestAdminPanelDisablesNetworkProxyForRedirectMode(t *testing.T) {
 	withEmbeddedPanel(t, func(handler http.Handler) {
-		html := fetchAdminPath(t, handler, "/admin/admin.html").Body.String()
-		if !strings.Contains(html, `:disabled="serverForm.playbackMode === 'redirect'"`) {
-			t.Fatal("redirect mode must disable the network proxy selector")
-		}
-		if !strings.Contains(html, "直连模式下媒体流由客户端直接访问源服务器，不能使用 EIO 的 HTTP 网络代理") {
-			t.Fatal("redirect mode must explain why network proxy is unavailable")
-		}
-
 		js := fetchAdminPath(t, handler, "/admin/admin.js").Body.String()
-		if !strings.Contains(js, `'serverForm.playbackMode'(v)`) || !strings.Contains(js, "this.serverForm.proxyId = null") {
-			t.Fatal("switching to redirect mode must clear the pending proxy selection")
+		if !strings.Contains(js, "直连模式下媒体流由客户端直接访问源服务器，不能使用 EIO 的 HTTP 网络代理") {
+			t.Fatal("compiled admin bundle must explain why redirect mode disables network proxy")
 		}
 	})
 }
@@ -377,74 +367,15 @@ func TestAdminPanelDisablesNetworkProxyForRedirectMode(t *testing.T) {
 func TestAdminPanelEmptyPasswordEditingContract(t *testing.T) {
 	withEmbeddedPanel(t, func(handler http.Handler) {
 		js := fetchAdminPath(t, handler, "/admin/admin.js").Body.String()
-		html := fetchAdminPath(t, handler, "/admin/admin.html").Body.String()
 
-		// Editing an upstream must refill the credentials returned by the admin API.
-		// Clearing the password field is an intentional password="" update, not a
-		// signal to preserve an old secret.
-		if strings.Contains(js, "password:'', apiKey:''") {
-			t.Error("editServer still erases the current upstream credentials instead of refilling them")
+		// Behavioral keep/set/clear and empty-password rules are exercised by
+		// phase8-admin-ui-contract.test.cjs; here pin that the embedded bundle
+		// retains the clear user-facing contract copy and drops stale wording.
+		if !strings.Contains(js, "可留空") {
+			t.Error("compiled admin bundle must explain that an empty password is valid")
 		}
-		if !strings.Contains(js, "const payload = { ...this.serverForm") {
-			t.Error("saveServer must submit the current password field verbatim, including an empty string")
-		}
-
-		// Editing a regular user preserves the existing password by default.
-		// It must not refill recoverable credentials into a browser input or send
-		// password on an unrelated update. A deliberate set/clear remains available.
-		if !strings.Contains(js, "this.userForm = { username:u.username, password:'',") {
-			t.Error("editUser must start with a blank password input, not expose the old password")
-		}
-		if strings.Contains(js, "password:u.password") {
-			t.Error("editUser must not refill the existing password from the admin user payload")
-		}
-		if !strings.Contains(js, "this.userPasswordMode = 'keep'") || !strings.Contains(js, "if (this.userPasswordMode === 'set')") || !strings.Contains(js, "this.userPasswordMode === 'clear'") {
-			t.Error("editUser must provide explicit keep/set/clear password intents")
-		}
-		if strings.Contains(js, "if (this.userForm.password) body.password = this.userForm.password") {
-			t.Error("saveUser still drops an explicit empty password during edit")
-		}
-		if !strings.Contains(js, "body.password = this.userForm.password") || !strings.Contains(js, "body.password = ''") {
-			t.Error("explicit password set must submit the new value; explicit clear must submit an empty password")
-		}
-		if !strings.Contains(html, `v-model="userPasswordMode"`) || !strings.Contains(html, `value="keep"`) || !strings.Contains(html, `value="clear"`) {
-			t.Error("the user editor must expose explicit keep and clear password modes")
-		}
-
-		// Empty is a valid password; only a non-empty password is constrained to
-		// 8..128 characters. Creation therefore requires a username, not a truthy
-		// password value.
-		if strings.Contains(js, "if (!this.userForm.username || !this.userForm.password)") {
-			t.Error("new-user validation still rejects an empty password")
-		}
-		if strings.Contains(js, "if (this.userForm.password && (this.userForm.password.length < 8 || this.userForm.password.length > 128))") {
-			t.Error("password length validation still treats truthiness as the empty-password contract")
-		}
-		if !strings.Contains(js, "this.userForm.password !== '' && (this.userForm.password.length < 8 || this.userForm.password.length > 128)") {
-			t.Error("password validation must allow empty and enforce 8..128 only for non-empty values")
-		}
-
-		userPasswordInput := regexp.MustCompile(`<input[^>]*v-model="userForm\.password"[^>]*>`).FindString(html)
-		if userPasswordInput == "" {
-			t.Error("admin.html no longer contains the regular-user password input")
-		} else if strings.Contains(userPasswordInput, `minlength="8"`) {
-			t.Errorf("regular-user password input still forbids empty passwords in HTML: %s", userPasswordInput)
-		}
-		if strings.Contains(html, "留空不修改") {
-			t.Error("regular-user password help still says blank means no change; blank must mean set empty password")
-		}
-
-		serverPasswordLine := regexp.MustCompile(`(?m)^.*v-model="serverForm\.password".*$`).FindString(html)
-		if serverPasswordLine == "" {
-			t.Error("admin.html no longer contains the upstream password input")
-		} else if !strings.Contains(serverPasswordLine, "可留空") {
-			t.Error("upstream password help must explain that blank is a valid empty password")
-		}
-		userPasswordLine := regexp.MustCompile(`(?m)^.*v-model="userForm\.password".*$`).FindString(html)
-		if userPasswordLine == "" {
-			t.Error("admin.html no longer contains the regular-user password row")
-		} else if !strings.Contains(userPasswordLine, "可留空") {
-			t.Error("regular-user password help must explain that blank is a valid empty password")
+		if strings.Contains(js, "留空不修改") {
+			t.Error("compiled admin bundle still contains stale '留空不修改' wording")
 		}
 	})
 }
@@ -459,32 +390,23 @@ func mustGetwd(t *testing.T) string {
 }
 
 // TestAdminPanelNamesTheUpstreamRedirectSetting guards the wording of the
-// followRedirects control. The setting decides whether an upstream's
-// 301/302/303/307/308 response is followed, which is the opposite direction from
-// the playback mode's "直连模式 (302)", where this proxy is the one answering
-// with a 302. A label that names only the status code leaves the reader unable to
-// tell the two apart, so the label has to name the action and the direction.
-// adminFollowRedirectsLabel captures the label text of the control bound to
-// serverForm.followRedirects.
-var adminFollowRedirectsLabel = regexp.MustCompile(`<label[^>]*>([^<]*)</label><select v-model="serverForm\.followRedirects"`)
-
+// followRedirects control in the embedded bundle so it is not confused with
+// the playback mode's direct 302 redirect.
 func TestAdminPanelNamesTheUpstreamRedirectSetting(t *testing.T) {
 	withEmbeddedPanel(t, func(handler http.Handler) {
-		page := fetchAdminPath(t, handler, "/admin/admin.html").Body.String()
+		js := fetchAdminPath(t, handler, "/admin/admin.js").Body.String()
+		if !strings.Contains(js, "跟随上游重定向") {
+			t.Fatal("compiled admin bundle must label followRedirects clearly as 跟随上游重定向")
+		}
+	})
+}
 
-		label := adminFollowRedirectsLabel.FindStringSubmatch(page)
-		if label == nil {
-			t.Fatalf("admin.html no longer has a label bound to serverForm.followRedirects")
-		}
-		text := label[1]
-		if !strings.Contains(text, "跟随") {
-			t.Fatalf("the followRedirects label %q does not say what happens to the redirect", text)
-		}
-		if strings.Contains(text, "302") {
-			t.Fatalf("the followRedirects label %q names only one status code", text)
-		}
-		if strings.Contains(text, "自动") && !strings.Contains(text, "上游") {
-			t.Fatalf("the followRedirects label %q does not say who redirects", text)
+// TestAdminPanelBundleAvoidsDynamicEval guards the removal of 'unsafe-eval' from CSP.
+func TestAdminPanelBundleAvoidsDynamicEval(t *testing.T) {
+	withEmbeddedPanel(t, func(handler http.Handler) {
+		js := fetchAdminPath(t, handler, "/admin/admin.js").Body.String()
+		if strings.Contains(js, "new Function(") || strings.Contains(js, "eval(") {
+			t.Fatal("compiled admin bundle must not rely on dynamic eval under script-src 'self'")
 		}
 	})
 }

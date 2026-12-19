@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -85,12 +86,12 @@ func (c *UpstreamClient) probeSelectedStreamBases(ctx context.Context, bases []s
 				// Do not promote Unknown or revive Dead from a dummy item ID.
 				// Only a real successful stream response establishes Alive.
 				if c.logger != nil {
-					c.logger.Debugf("[%s] Stream line route reachable (playability unverified): %s", c.Name, base)
+					c.logger.Debugf("[%s] Stream line route reachable (playability unverified): %s", c.Name, formatOutboundURLForLog(base))
 				}
 			} else {
 				if c.markStreamBaseFailedObservation(base, generation) && c.logger != nil {
 					c.logger.Warnf("[%s] Stream line probe failed, marked dead; revalidation suppressed for %s: %s",
-						c.Name, streamFailureCooldown, base)
+						c.Name, streamFailureCooldown, formatOutboundURLForLog(base))
 				}
 			}
 		}()
@@ -111,6 +112,7 @@ func probeOneStreamBase(ctx context.Context, client *http.Client, probeURL strin
 	if err != nil {
 		return false
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	_ = resp.Body.Close()
 	return !isStreamUnavailableStatus(resp.StatusCode)
 }
