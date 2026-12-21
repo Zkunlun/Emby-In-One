@@ -570,7 +570,6 @@ func TestRedirectAllDeadCoolingDownReturnsBadGateway(t *testing.T) {
 	withTempAppConfig(t, config, func(app *App, handler http.Handler) {
 		// Isolate request-scoped stream probes from completed startup traffic.
 		phase5WaitInitialStreamProbes(t, app)
-		app.mediaCounts.close()
 		app.Upstream.stopHealthChecks()
 		client := app.Upstream.GetClient(0)
 		firstProbeHits.Store(0)
@@ -602,7 +601,6 @@ func TestRedirectAllDeadAnonymousProbeCannotRecoverKnownDeadBase(t *testing.T) {
 	withTempAppConfig(t, config, func(app *App, handler http.Handler) {
 		// Isolate request-scoped stream probes from completed startup traffic.
 		phase5WaitInitialStreamProbes(t, app)
-		app.mediaCounts.close()
 		app.Upstream.stopHealthChecks()
 		client := app.Upstream.GetClient(0)
 		recentProbeHits.Store(0)
@@ -643,7 +641,6 @@ func TestRedirectAllDeadEligibleProbeFailureReturnsBadGateway(t *testing.T) {
 	withTempAppConfig(t, config, func(app *App, handler http.Handler) {
 		// Isolate request-scoped stream probes from completed startup traffic.
 		phase5WaitInitialStreamProbes(t, app)
-		app.mediaCounts.close()
 		app.Upstream.stopHealthChecks()
 		client := app.Upstream.GetClient(0)
 		recentProbeHits.Store(0)
@@ -682,7 +679,6 @@ func TestRedirectUnknownBaseStillRedirectsWithoutSynchronousProbe(t *testing.T) 
 	withTempAppConfig(t, config, func(app *App, handler http.Handler) {
 		// Isolate request-scoped stream probes from completed startup traffic.
 		phase5WaitInitialStreamProbes(t, app)
-		app.mediaCounts.close()
 		app.Upstream.stopHealthChecks()
 		client := app.Upstream.GetClient(0)
 		firstProbeHits.Store(0)
@@ -715,7 +711,6 @@ func TestRedirectAgedDeadBaseStaysExcludedWhileUsableBaseExists(t *testing.T) {
 	withTempAppConfig(t, config, func(app *App, handler http.Handler) {
 		// Isolate request-scoped stream probes from completed startup traffic.
 		phase5WaitInitialStreamProbes(t, app)
-		app.mediaCounts.close()
 		app.Upstream.stopHealthChecks()
 		client := app.Upstream.GetClient(0)
 		deadProbeHits.Store(0)
@@ -750,7 +745,6 @@ func TestRedirectSingleDeadBaseAnonymousProbeCannotCertifyRecovery(t *testing.T)
 	withTempAppConfig(t, config, func(app *App, handler http.Handler) {
 		// Isolate request-scoped stream probes from completed startup traffic.
 		phase5WaitInitialStreamProbes(t, app)
-		app.mediaCounts.close()
 		app.Upstream.stopHealthChecks()
 		client := app.Upstream.GetClient(0)
 		probeHits.Store(0)
@@ -847,7 +841,6 @@ func TestRedirectAllDeadRecoveryProbesConcurrentButFailClosed(t *testing.T) {
 	withTempAppConfig(t, config, func(app *App, handler http.Handler) {
 		// Isolate request-scoped stream probes from completed startup traffic.
 		phase5WaitInitialStreamProbes(t, app)
-		app.mediaCounts.close()
 		app.Upstream.stopHealthChecks()
 		client := app.Upstream.GetClient(0)
 		client.markStreamBaseFailed(first.URL)

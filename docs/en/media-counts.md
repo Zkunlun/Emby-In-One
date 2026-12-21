@@ -2,37 +2,31 @@
 
 [Project home](../../README_EN.md) · [Documentation](README.md) · [简体中文](../media-counts.md)
 
-Applies to the V1.4.10 source line (consult GitHub Releases for formal publication).
+Applies to the V1.4.25 source line (consult GitHub Releases for formal publication).
 
-V1.4.9 provides this interface. Hills requests carrying language parameters received a compatibility fix and user acceptance.
+> Starting with V1.4.25, `/Items/Counts` is a **live, uncached concurrent aggregation** endpoint (the legacy in-memory cache, background polling scheduler, and strict query allowlist were removed), aligning with EIO's no-cache architecture.
 
-Authenticated clients use `GET /Items/Counts`, also available as `/emby/Items/Counts`. Success returns only three nonnegative integers: MovieCount, SeriesCount and EpisodeCount.
+Authenticated clients call `GET /Items/Counts` (also `/emby/Items/Counts`; `HEAD` is supported with the same route and headers).
 
-Regular users sum the intersection of current valid server bindings and token authorization; administrators sum all currently configured servers. Only online servers participate. Home-hidden libraries remain included in their server's counts.
+## Scope and Fields
 
-Each server has one shared in-memory cache sourced from official Counts for the configured upstream account's visible media. Duplicate works on different servers are summed, not deduplicated. There is no second version-count group or item traversal to fill totals. This differs from merged media lists. Hills' six display locations do not create six counting definitions; requests with or without UserId return the same scoped three fields.
+- **Authorization & liveness**: Queries only authorized, online upstreams with `aggregationDisabled` unset. If no eligible upstream exists, returns `200` with zeroed core counts.
+- **Required core fields**: `MovieCount`, `SeriesCount`, `EpisodeCount`. Upstreams missing or returning invalid values for any core field are treated as failed for that request and skipped.
+- **Optional official fields**: `AlbumCount`, `ArtistCount`, `BookCount`, `BoxSetCount`, `GameCount`, `GameSystemCount`, `ItemCount`, `MusicVideoCount`, `ProgramCount`, `SongCount`, `TrailerCount`. An optional field is included **only when every successful upstream returned a valid nonnegative integer for it** (absent sources are never fabricated as `0`). Malformed optional fields do not invalidate the core three counts.
+- **Aggregation**: Sums per-source counts without cross-source deduplication, using `*big.Int` to prevent `int64` overflow across sources.
+- **Timeouts & cancellation**: Concurrent fan-out bounded by `timeouts.global` and the incoming request context. Client cancellation returns cleanly without emitting a spurious `502`.
 
-Background initialization follows startup preparation, with hourly refresh. Actual binding changes register additional refreshes for the currently selected online servers. Same-source work is coalesced, with at most two collection workers globally. Client reads only inspect cache: they trigger no refresh, login or probe. No manual refresh interface exists.
+## Query Parameters and Auth Boundaries
 
-A complete successful value replaces the previous one. Failure/rate limiting for the same account does not discard a prior successful value based on age. Server deletion or changes to the account/connection scope isolate old values. Restart begins with empty cache.
-
-After an ordinary Counts failure, background work checks online status through the same upstream API/identity path. Only if confirmed online does it append at most one Counts request. Explicit rate limiting or a wait condition prevents the extra request in that round; Retry-After is honored, with backoff for 429 lacking usable wait information. This governs counts refresh only, without pausing playback or other existing business. An authorized online source without a complete current cache causes a whole-response 503.
+- `UserId` (case-insensitive): May be omitted, empty, or match the current local user / legacy alias. Specifying another user or a raw upstream user ID returns `403`.
+- Client metadata parameters (such as `X-Emby-Language`, `X-Emby-Client*`, `X-Emby-Device-*`) and extra query parameters are no longer rejected with `400`. Outbound upstream requests construct a clean query string and never forward raw client parameters or the local `ProxyToken`.
+- Authorization is rechecked after upstream fan-out completes; if the token was revoked or the user was disabled mid-flight, the handler returns `401`.
+- Responses set `Cache-Control: private, no-store`.
 
 | Condition | Client result |
 | --- | --- |
-| All authorized online sources have complete current cache | 200 with three per-source sums |
-| No bindings, or all authorized sources explicitly offline | 200 with three zeros |
-| Any authorized online source lacks complete cache | 503 COUNTS_UNAVAILABLE, no partial counts |
-| Lifecycle cleanup/recovery incomplete | 503 COUNTS_LIFECYCLE_PENDING |
-| Unauthenticated, invalid token, deleted/disabled user | 401 |
-| Another user or a real upstream UserId selected | 403 COUNTS_USER_FORBIDDEN |
-| Malformed/duplicate parameters or empty UserId | 400 INVALID_COUNTS_QUERY |
-| Any unsupported filter/source-selection parameter | 400 COUNTS_FILTER_UNSUPPORTED |
-
-UserId may be omitted or identify the current local user/a compatible legacy alias. The alias still denotes the current token user. Parameter names are case-insensitive; duplicate members of the same parameter family are rejected even with equal values.
-
-IsFavorite=true, false and empty are all unsupported. Played/resumable filters, library selection, pagination and arbitrary extra parameters are unsupported too; EIO does not silently substitute totals for a filtered result. Allowed identity metadata, including Hills' X-Emby-Language, is consumed locally, never forwarded or used to change count scope.
-
-HEAD applies the same validation and status/JSON length with an empty body. Other methods, including OPTIONS, return 405 after authentication with `Allow: GET, HEAD`. All results use `Cache-Control: private, no-store`, without ETag/Last-Modified or conditional 304. Local responses expose no upstream credentials, server lists, raw upstream errors or partial totals.
-
-See [release validation](release-v1.4.9-validation.md) for evidence and limits.
+| At least one authorized online upstream succeeds | `200` with core 3 counts + shared valid optional fields |
+| No authorized / online / aggregation-enabled upstreams | `200` with `{"MovieCount":0,"SeriesCount":0,"EpisodeCount":0}` |
+| All authorized online upstreams fail | `502` |
+| Unauthenticated, invalid token, or mid-flight revocation | `401` |
+| `UserId` targets another user or a raw upstream user ID | `403` |

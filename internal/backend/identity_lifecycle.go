@@ -5,7 +5,6 @@ import "net/http"
 // Source namespace follows the persistent server identity; the session pool uses
 // a separate connection key so ordinary URL/profile changes still rebuild login.
 func (s *ClientIdentityService) configureSources(sources []UpstreamConfig) {
- defer s.notifyCountsIdentity()
  s.mu.Lock()
  defer s.mu.Unlock()
  next := map[string]bool{}
@@ -31,7 +30,6 @@ func (s *ClientIdentityService) captureEpoch() uint64 {
 // by the epoch captured before it started. A removed source/user cannot return
 // late and put its cached identity back.
 func (s *ClientIdentityService) saveSuccessfulIdentity(key string, headers http.Header, promote bool, epoch uint64, owner string) {
- defer s.notifyCountsIdentity()
  if s == nil || key == "" { return }
  entry := s.newCapturedEntry(headers)
  s.mu.Lock()
@@ -119,7 +117,6 @@ func (s *ClientIdentityService) migrateSourceOwnership(sources []UpstreamConfig)
 }
 
 func (s *ClientIdentityService) cleanupLifecycle(op watchCleanupOperation) error {
- defer s.notifyCountsIdentity()
  if s == nil { return nil }
  if op.Kind == "user_update" && len(op.Users) == 0 { return nil }
  s.mu.Lock()

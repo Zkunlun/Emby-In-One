@@ -124,8 +124,6 @@ func TestPhase4SenPlayerFullUpstreamSequenceOnEIO(t *testing.T) {
 	withTempAppConfig(t, singleUpstreamConfig(source.URL), func(app *App, handler http.Handler) {
 		token := phase4SenPlayerLogin(t, handler)
 		uid := app.Auth.ProxyUserID()
-		id := app.Upstream.Clients()[0].ID
-		countsTestEventually(t, func() bool { return app.mediaCounts.cache.read(id).HasSnapshot })
 
 		publicInfo := phase4SenPlayerRequest(handler, http.MethodGet, "/emby/System/Info/Public", "", nil)
 		if publicInfo.Code != http.StatusOK {
@@ -185,7 +183,7 @@ func TestPhase4SenPlayerFullUpstreamSequenceOnEIO(t *testing.T) {
 		}
 		_, _ = phase4SenPlayerItems(t, next)
 		if countCalls.Load() != 1 {
-			t.Fatalf("client requests unexpectedly recollected upstream Counts: %d", countCalls.Load())
+			t.Fatalf("expected one upstream Counts request: %d", countCalls.Load())
 		}
 	})
 }
@@ -197,14 +195,9 @@ func TestPhase4SenPlayerCountsFailureDoesNotSilentlyMakeViewsEmpty(t *testing.T)
 	withTempAppConfig(t, singleUpstreamConfig(source.URL), func(app *App, handler http.Handler) {
 		token := phase4SenPlayerLogin(t, handler)
 		uid := app.Auth.ProxyUserID()
-		id := app.Upstream.Clients()[0].ID
-		countsTestEventually(t, func() bool {
-			view := app.mediaCounts.cache.read(id)
-			return view.Pending && !view.InFlight && view.LastErrorClass != ""
-		})
 		counts := phase4SenPlayerRequest(handler, http.MethodGet, "/emby/Items/Counts", token, nil)
-		if counts.Code != http.StatusServiceUnavailable {
-			t.Fatalf("unknown core Counts must remain 503: %d", counts.Code)
+		if counts.Code != http.StatusBadGateway {
+			t.Fatalf("failed upstream Counts should return 502: %d", counts.Code)
 		}
 		views := phase4SenPlayerRequest(handler, http.MethodGet, "/emby/Users/"+uid+"/Views?Limit=20&StartIndex=0", token, nil)
 		if views.Code != http.StatusOK {
@@ -225,17 +218,10 @@ func TestPhase4SenPlayerPartialCountsFailureDoesNotSuppressTwoLibraries(t *testi
 	withTempAppConfig(t, dualUpstreamConfig(good.URL, bad.URL), func(app *App, handler http.Handler) {
 		token := phase4SenPlayerLogin(t, handler)
 		uid := app.Auth.ProxyUserID()
-		clients := app.Upstream.Clients()
-		countsTestEventually(t, func() bool {
-			goodState := app.mediaCounts.cache.read(clients[0].ID)
-			badState := app.mediaCounts.cache.read(clients[1].ID)
-			return goodState.HasSnapshot && badState.Pending && !badState.InFlight &&
-				badState.LastErrorClass != ""
-		})
 
 		counts := phase4SenPlayerRequest(handler, http.MethodGet, "/emby/Items/Counts", token, nil)
-		if counts.Code != http.StatusServiceUnavailable {
-			t.Fatalf("Counts must not fabricate a complete aggregate when B fails: status=%d body=%s", counts.Code, counts.Body.String())
+		if counts.Code != http.StatusOK || !strings.Contains(counts.Body.String(), `"MovieCount":4`) {
+			t.Fatalf("Counts should report the healthy upstream when B fails: status=%d body=%s", counts.Code, counts.Body.String())
 		}
 		views := phase4SenPlayerRequest(handler, http.MethodGet,
 			"/emby/Users/"+uid+"/Views?Fields=PrimaryImageAspectRatio&Limit=100&Recursive=true&StartIndex=0", token, nil)
@@ -244,7 +230,7 @@ func TestPhase4SenPlayerPartialCountsFailureDoesNotSuppressTwoLibraries(t *testi
 		}
 		libraries, total := phase4SenPlayerItems(t, views)
 		if total != 2 || len(libraries) != 2 {
-			t.Fatalf("two usable libraries expected despite Counts 503: total=%d libraries=%v", total, libraries)
+			t.Fatalf("two usable libraries expected despite partial Counts failure: total=%d libraries=%v", total, libraries)
 		}
 		first, _ := libraries[0]["Id"].(string)
 		second, _ := libraries[1]["Id"].(string)

@@ -4,21 +4,21 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 )
 
 // No credentials or full configuration are written to this journal.
 type watchCleanupOperation struct {
-	ID                    string
-	Kind                  string
-	Target                string
-	Phase                 string
-	Users                 []string `json:"users,omitempty"`
-	Sources               []string `json:"sources,omitempty"`
-	ClearUser             bool     `json:"clearUser,omitempty"`
-	LegacyIdentityDigest  string   `json:"legacyIdentityDigest,omitempty"`
-	CountsBindingsChanged bool     `json:"countsBindingsChanged,omitempty"`
+	ID                   string
+	Kind                 string
+	Target               string
+	Phase                string
+	Users                []string `json:"users,omitempty"`
+	Sources              []string `json:"sources,omitempty"`
+	ClearUser            bool     `json:"clearUser,omitempty"`
+	LegacyIdentityDigest string   `json:"legacyIdentityDigest,omitempty"`
 }
 
 func (a *App) lifecycleDB() (*sqliteDB, error) {
@@ -326,9 +326,6 @@ func (a *App) finishCleanupLocked(op watchCleanupOperation) error {
 		return err
 	}
 	a.lifecyclePending = true
-	if op.Kind != "user_update" || len(op.Users) != 0 {
-		a.suspendCountsWorkLocked()
-	}
 	if op.Kind == "server_delete" && configuredSourceIDs(a.ConfigStore.Snapshot())[op.Target] {
 		if op.Phase != "prepared" {
 			return fmt.Errorf("committed deletion conflicts with configuration")
@@ -423,17 +420,6 @@ func (a *App) recoverWatchLifecycleLocked() error {
 		}
 	}
 	a.lifecyclePending = false
-	a.resumeCountsSourcesLocked()
-	// A committed binding update may have returned cleanupPending earlier.
-	// Recovery publishes its one refresh demand only after cleanup succeeds.
-	for _, op := range ops {
-		if !op.CountsBindingsChanged {
-			continue
-		}
-		if user := a.UserStore.Get(op.Target); user != nil && user.Enabled {
-			a.requestBoundCountsLocked(user.AllowedServers)
-		}
-	}
 	return nil
 }
 
@@ -473,7 +459,6 @@ func (a *App) deleteUpstreamLifecycleLocked(next Config, source UpstreamConfig) 
 		return fmt.Errorf("configuration removal committed; cleanup pending: %w", err)
 	}
 	a.lifecyclePending = false
-	a.resumeCountsSourcesLocked()
 	return nil
 }
 
@@ -515,7 +500,6 @@ func (a *App) deleteUserLifecycleLocked(id string) error {
 		return fmt.Errorf("user deletion committed; cleanup pending: %w", err)
 	}
 	a.lifecyclePending = false
-	a.resumeCountsSourcesLocked()
 	return nil
 }
 
@@ -535,7 +519,7 @@ func (a *App) updateUserLifecycleLocked(id string, username, password *string, e
 	if allowed != nil {
 		nextAllowed = *allowed
 	}
-	bindingsChanged := allowed != nil && !countsSameBindings(current.AllowedServers, nextAllowed)
+	bindingsChanged := allowed != nil && !sameServerBindings(current.AllowedServers, nextAllowed)
 	sourceSet := configuredSourceIDs(a.ConfigStore.Snapshot())
 	for source, libraries := range hidden {
 		if source != "" && libraries != nil && len(*libraries) > 0 && !sourceSet[source] {
@@ -551,7 +535,7 @@ func (a *App) updateUserLifecycleLocked(id string, username, password *string, e
 		}
 	}
 	op := watchCleanupOperation{ID: randomHex(16), Kind: "user_update", Target: id, Phase: "committed",
-		Sources: removed, ClearUser: password != nil || (enabled != nil && !*enabled), CountsBindingsChanged: bindingsChanged}
+		Sources: removed, ClearUser: password != nil || (enabled != nil && !*enabled)}
 	if revoke {
 		op.Users = []string{id}
 	}
@@ -591,15 +575,22 @@ func (a *App) updateUserLifecycleLocked(id string, username, password *string, e
 		return fmt.Errorf("user update committed; cleanup pending: %w", err)
 	}
 	a.lifecyclePending = false
-	a.resumeCountsSourcesLocked()
-	if user := a.UserStore.Get(id); bindingsChanged && user != nil && user.Enabled {
-		a.requestBoundCountsLocked(user.AllowedServers)
-	}
 	return nil
 }
 
+func sameServerBindings(first, second []string) bool {
+	left := make(map[string]struct{}, len(first))
+	right := make(map[string]struct{}, len(second))
+	for _, id := range first {
+		left[id] = struct{}{}
+	}
+	for _, id := range second {
+		right[id] = struct{}{}
+	}
+	return maps.Equal(left, right)
+}
+
 func (a *App) publishConfiguredSourcesLocked(cfg Config) {
-	a.pruneCountsSourcesLocked(cfg)
 	if a.IDStore != nil {
 		a.IDStore.mu.Lock()
 		a.IDStore.configuredSources = configuredSourceIDs(cfg)
@@ -616,8 +607,6 @@ func (a *App) requestAuthorizationValidLocked(reqCtx *RequestContext) bool {
 	return !a.lifecyclePending && a.requestIdentityValidLocked(reqCtx)
 }
 
-// Separate identity validity from resource readiness so Counts can return
-// authenticated cleanupPending=503. All existing routes still deny pending.
 func (a *App) requestIdentityValidLocked(reqCtx *RequestContext) bool {
 	if reqCtx == nil || reqCtx.ProxyUser == nil {
 		return false

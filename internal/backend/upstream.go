@@ -195,30 +195,28 @@ type streamBaseHealth struct {
 }
 
 type UpstreamClient struct {
-	mu                sync.RWMutex
-	ID                string
-	ServerIndex       int
-	Name              string
-	BaseURL           string
-	StreamBaseURL     string   // effective stream base: first live entry of StreamBaseURLs
-	StreamBaseURLs    []string // ordered stream bases: [0] primary, [1:] fallbacks
-	Online            bool
-	UserID            string
-	AccessToken       string
-	LastError         string
-	healthSample      upstreamHealthSample // Protected by mu.
-	Config            UpstreamConfig
-	serverKey         string
-	uaLibrary         *UALibrary
-	residentLogin     [5]string // Profile headers at generation publication.
-	retired           bool
-	apiObservation    uint64             // Protected by mu; statistics API/login ordering fence.
-	apiLoginAttempts  uint64             // Protected by mu; overlapping existing login attempts.
-	countsLoginConfig countsLoginBinding // Credentials/config of the authenticated session; memory only.
-	httpClient        *http.Client
-	transport         http.RoundTripper // per-client transport (shared or proxy-specific)
-	logger            *Logger
-	timeouts          TimeoutsConfig
+	mu             sync.RWMutex
+	ID             string
+	ServerIndex    int
+	Name           string
+	BaseURL        string
+	StreamBaseURL  string   // effective stream base: first live entry of StreamBaseURLs
+	StreamBaseURLs []string // ordered stream bases: [0] primary, [1:] fallbacks
+	Online         bool
+	UserID         string
+	AccessToken    string
+	LastError      string
+	healthSample   upstreamHealthSample // Protected by mu.
+	Config         UpstreamConfig
+	serverKey      string
+	uaLibrary      *UALibrary
+	residentLogin  [5]string // Profile headers at generation publication.
+	retired        bool
+	apiObservation uint64 // Protected by mu; fences recovery from stale auth failures.
+	httpClient     *http.Client
+	transport      http.RoundTripper // per-client transport (shared or proxy-specific)
+	logger         *Logger
+	timeouts       TimeoutsConfig
 	// recoveryMu is a leaf lock for login retry scheduling and admission.
 	recoveryMu          sync.Mutex
 	lastRecovery        time.Time
@@ -228,7 +226,6 @@ type UpstreamClient struct {
 	authAttemptInFlight bool
 	nowFn               func() time.Time // Immutable once published.
 	onAuthError         func(c *UpstreamClient, observation uint64)
-	onCountsState       func() // Lock-free notification after client state locks release.
 	// streamHealth stores explicit per-stream-base liveness. Configured bases start
 	// unknown; only a real successful media request can revive a dead base.
 	// lastFailure only throttles when a dead base may be probed again.
@@ -244,13 +241,12 @@ type UpstreamClient struct {
 }
 
 type UpstreamPool struct {
-	mu            sync.RWMutex
-	clients       []*UpstreamClient
-	logger        *Logger
-	identity      *ClientIdentityService
-	uaLibrary     *UALibrary
-	health        *healthCheckRunner
-	onCountsState func()
+	mu        sync.RWMutex
+	clients   []*UpstreamClient
+	logger    *Logger
+	identity  *ClientIdentityService
+	uaLibrary *UALibrary
+	health    *healthCheckRunner
 	// userIDs is an immutable server-ID -> real upstream user-ID snapshot. It is
 	// replaced (never mutated) whenever the client set or a client's UserID
 	// changes, so hot paths can read it without locking or copying the pool.
@@ -317,7 +313,6 @@ func (c *UpstreamClient) carryKey() upstreamCarryKey {
 
 func (p *UpstreamPool) Reload(cfg Config) {
 	p.mu.RLock()
-	countsListener := p.onCountsState
 	oldClients := append([]*UpstreamClient(nil), p.clients...)
 	p.mu.RUnlock()
 
@@ -337,13 +332,11 @@ func (p *UpstreamPool) Reload(cfg Config) {
 		newClient := newUpstreamClient(cfg, upstream, i, p.logger, p.uaLibrary)
 		newClient.onAuthError = p.handleUpstreamAuthError
 		newClient.onUserIDChanged = p.refreshUserIDSnapshot
-		newClient.onCountsState = countsListener
 		newClient.inheritAuthRetry(oldByStableKey[StableUpstreamKey(newClient.Config)])
 		if old, ok := oldByKey[newClient.carryKey()]; ok {
 			old.mu.RLock()
 			newClient.AccessToken = old.AccessToken
 			newClient.UserID = old.UserID
-			newClient.countsLoginConfig = old.countsLoginConfig
 			newClient.Online = old.Online
 			newClient.LastError = old.LastError
 			newClient.healthSample = old.healthSample
@@ -408,9 +401,6 @@ func (p *UpstreamPool) Reload(cfg Config) {
 	// their stream lines immediately so a config/settings reload cannot leave
 	// redirect selection on stale liveness data until the next ticker.
 	p.triggerStreamProbe()
-	if countsListener != nil {
-		countsListener()
-	}
 }
 
 func (p *UpstreamPool) handleUpstreamAuthError(c *UpstreamClient, observation uint64) {
@@ -924,10 +914,10 @@ func (c *UpstreamClient) loginWithHeaders(ctx context.Context, reqCtx *RequestCo
 }
 
 func (c *UpstreamClient) runAuthAttempt(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, override http.Header) error {
-	if !c.beginAPIStateObservation() {
+	if !c.advanceAuthObservation() {
 		return context.Canceled
 	}
-	defer c.endAPIStateObservation()
+	defer c.advanceAuthObservation()
 	identityEpoch := identity.captureEpoch()
 	if ctx == nil {
 		ctx = context.Background()
@@ -1069,7 +1059,6 @@ func (c *UpstreamClient) validateAPIKey(ctx context.Context, reqCtx *RequestCont
 }
 
 func (c *UpstreamClient) setOnline(token, userID string) {
-	defer c.notifyCountsState()
 	defer c.notifyUserIDChanged()
 	c.mu.Lock()
 	if c.retired {
@@ -1080,14 +1069,12 @@ func (c *UpstreamClient) setOnline(token, userID string) {
 	c.AccessToken = token
 	c.UserID = userID
 	c.Online = true
-	c.countsLoginConfig = c.configuredCountsLoginBinding()
 	c.LastError = ""
 	c.mu.Unlock()
 	c.resetAuthBackoff()
 }
 
 func (c *UpstreamClient) setOffline(message string) {
-	defer c.notifyCountsState()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.retired {
@@ -1477,12 +1464,6 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 		return nil, errNoUsableStreamBase
 	}
 	auth, observation := c.observedAuthSnapshot()
-	if frozen, controlled, err := countsAuthForRequest(ctx, c); controlled {
-		if err != nil {
-			return nil, err
-		}
-		auth = frozen
-	}
 	clientIdentity, spoofIdentity := c.configuredOutboundIdentity()
 	policy := resolveOutboundPolicy(path, method, stream, mode, base)
 
@@ -1500,9 +1481,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 
 	preparedURL, err := prepareOutboundURLWithReport(fullURL, reqCtx, auth, policy)
 	if err != nil {
-		if !isCountsRequestContext(ctx) {
-			c.scheduleRecoveryForPreparationError(err, observation)
-		}
+		c.scheduleRecoveryForPreparationError(err, observation)
 		return nil, err
 	}
 
@@ -1519,9 +1498,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 
 	preparedBody, bodyOutcome, err := prepareOutboundBodyWithReport(body, reqCtx, auth, policy)
 	if err != nil {
-		if !isCountsRequestContext(ctx) {
-			c.scheduleRecoveryForPreparationError(err, observation)
-		}
+		c.scheduleRecoveryForPreparationError(err, observation)
 		return nil, err
 	}
 
@@ -1600,12 +1577,11 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 		}
 		client = &authClient
 	}
-	// Lifecycle diagnostics retain only the fixed route, never the upstream
-	// host, URL, query, or raw transport cause. Handler-level redaction alone
-	// cannot protect messages emitted here before the error is classified.
-	sessionLifecycle := isSessionLifecyclePath(path) || isCountsRequestContext(ctx)
+	// Log only the route for lifecycle calls and Counts, whose query contains
+	// the upstream account ID. Transport errors can also contain the full URL.
+	logRouteOnly := isSessionLifecyclePath(path) || path == "/Items/Counts"
 	logTarget := path
-	if !sessionLifecycle {
+	if !logRouteOnly {
 		logTarget = formatOutboundURLForLog(preparedURL.url.String())
 	}
 	if c.logger != nil {
@@ -1628,7 +1604,6 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	// This is a reverse proxy forwarding client requests to admin-configured upstream Emby
 	// servers. The base URL (c.BaseURL/c.StreamBaseURL) is set by the administrator.
 	// User-controlled path segments are inherent to proxy functionality.
-	recordCountsTransportAttempt(ctx)
 	resp, doErr := client.Do(request) // CodeQL: intentional proxy forwarding to admin-configured upstream
 	if doErr != nil {
 		doErr = withoutRedirectLocation(resp, doErr)
@@ -1637,7 +1612,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 		}
 		if c.logger != nil {
 			var logError string
-			if sessionLifecycle {
+			if logRouteOnly {
 				logError = classifySessionTransportError(doErr).Error()
 			} else {
 				logError = redactURLInError(doErr)
@@ -1663,7 +1638,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 		c.logger.Debugf("[%s] <- %s %s %d", c.Name, method, logTarget, resp.StatusCode)
 	}
 	if (resp.StatusCode == 401 || resp.StatusCode == 403) &&
-		!isUpstreamLoginPath(path) && !isCountsRequestContext(ctx) && c.onAuthError != nil {
+		!isUpstreamLoginPath(path) && c.onAuthError != nil {
 		if stream && resp.Request != nil && resp.Request.URL != nil {
 			if source, err := url.Parse(base); err == nil && upstreamRedirectOrigin(source) != upstreamRedirectOrigin(resp.Request.URL) {
 				return resp, nil

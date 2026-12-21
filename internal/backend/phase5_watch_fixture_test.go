@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // A second configured source is needed for partial hidden-library patches.
@@ -23,7 +24,7 @@ func phase5WaitInitialStreamProbes(t *testing.T, app *App) {
 	if client == nil || len(client.StreamBaseURLs) < 2 {
 		return
 	}
-	countsTestEventually(t, func() bool {
+	waitForCondition(t, 3*time.Second, func() bool {
 		client.mu.RLock()
 		defer client.mu.RUnlock()
 		for _, base := range client.StreamBaseURLs {
@@ -32,7 +33,7 @@ func phase5WaitInitialStreamProbes(t *testing.T, app *App) {
 			}
 		}
 		return true
-	})
+	}, "initial stream probes complete")
 }
 
 func seedPhase5RouteScope(app *App, reqCtx *RequestContext) {

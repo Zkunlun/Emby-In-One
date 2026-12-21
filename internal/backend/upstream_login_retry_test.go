@@ -10,10 +10,16 @@ import (
 	"time"
 )
 
+type testRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
 func newLoginRetryFixture(t *testing.T, status *int, header http.Header) (*UpstreamPool, *UpstreamClient, *int) {
 	t.Helper()
 	var calls int
-	transport := countsTestTransportFunc(func(*http.Request) (*http.Response, error) {
+	transport := testRoundTripper(func(*http.Request) (*http.Response, error) {
 		calls++
 		return &http.Response{
 			StatusCode: *status, Status: http.StatusText(*status),

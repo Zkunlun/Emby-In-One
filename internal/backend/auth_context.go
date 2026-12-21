@@ -177,10 +177,9 @@ func requestToken(r *http.Request) (string, bool) {
 			}
 		}
 	}
-	counts := isCountsRoutePath(r.URL.Path)
 	for name, values := range r.URL.Query() {
 		if !strings.EqualFold(name, "api_key") && !strings.EqualFold(name, "ApiKey") &&
-			(counts || !strings.EqualFold(name, "X-Emby-Token")) {
+			!strings.EqualFold(name, "X-Emby-Token") {
 			continue
 		}
 		for _, value := range values {

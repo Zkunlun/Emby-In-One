@@ -22,7 +22,7 @@ type indexedItem struct {
 }
 
 func (a *App) registerLibraryAndImageRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /Items/Counts", a.withCountsContext(a.requireCountsAuth(a.handleItemsCounts)))
+	mux.HandleFunc("GET /Items/Counts", a.withContext(a.requireAuth(a.handleItemsCounts)))
 	mux.HandleFunc("GET /Items/Prefixes", a.withContext(a.requireAuth(a.handleItemsPrefixes)))
 	mux.HandleFunc("GET /Users/{userId}/Items/Prefixes", a.withContext(a.requireAuth(a.handleItemsPrefixes)))
 	mux.HandleFunc("GET /Library/VirtualFolders", a.withContext(a.requireAuth(a.handleLibraryVirtualFolders)))

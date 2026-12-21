@@ -941,9 +941,6 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	if user.Enabled {
-		a.requestBoundCountsLocked(user.AllowedServers)
-	}
 	writeJSON(w, http.StatusCreated, map[string]any{"id": user.ID, "username": user.Username})
 }
 
@@ -1054,7 +1051,6 @@ func (a *App) commitConfigFull(nextCfg Config, reLogin bool) error {
 	}
 	a.publishConfiguredSourcesLocked(nextCfg)
 	a.Upstream.Reload(nextCfg)
-	a.resumeCountsSourcesLocked()
 	if reLogin {
 		go a.Upstream.LoginAll()
 	}

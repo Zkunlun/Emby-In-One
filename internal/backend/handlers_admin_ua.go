@@ -94,7 +94,6 @@ func (a *App) updateUAProfile(id string, input uaProfileInput) (uaProfile, []*Up
 		return uaProfile{}, nil, err
 	}
 	a.Upstream.Reload(cfg)
-	a.resumeCountsSourcesLocked()
 	clients := make([]*UpstreamClient, 0, len(affected))
 	for _, source := range affected {
 		if client := a.Upstream.ClientByID(source); client != nil {

@@ -92,20 +92,6 @@ func TestWave3AdminDiskValidatorRotates(t *testing.T) {
 	})
 }
 
-func TestWave3CountsHeadGzipBypass(t *testing.T) {
-	app, _ := countsTestApp(t)
-	h := app.Handler()
-	body := countsTestRequest(h, "GET", "/Items/Counts", "fixture-local-token")
-	req := httptest.NewRequest("HEAD", "/emby/Items/Counts", nil)
-	req.Header.Set("X-Emby-Token", "fixture-local-token")
-	req.Header.Set("Accept-Encoding", "gzip")
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	if rr.Code != 200 || rr.Body.Len() != 0 || rr.Header().Get("Content-Length") != strconv.Itoa(body.Body.Len()) || rr.Header().Get("Content-Encoding") != "" {
-		t.Fatalf("counts HEAD framing: %d %v", rr.Code, rr.Header())
-	}
-}
-
 func TestWave3UpstreamJSONGzipAndLimit(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/stream" {

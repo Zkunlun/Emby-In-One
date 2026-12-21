@@ -28,7 +28,6 @@ type App struct {
 	clientPreferences *clientPreferencesStore
 	libraryCache      *upstreamLibraryCache
 	sourceProbeCache  detailProbeCache
-	mediaCounts       *mediaCountsService
 	PlaybackLimiter   *PlaybackLimiter
 	playbackRoutes    *playbackRouteStore
 	watchPlayback     playbackWatchCache
@@ -127,14 +126,6 @@ func NewApp() (*App, error) {
 	app.installIdentityLifecycle()
 	app.Upstream = NewUpstreamPool(configStore.Snapshot(), logger, uaLibrary)
 	app.Upstream.LoginAll()
-	counts, err := newMediaCountsService(app, realCountsScheduleClock(), nil)
-	if err != nil {
-		app.Upstream.stopHealthChecks()
-		return nil, err
-	}
-	app.mediaCounts = counts
-	app.installCountsNotifications()
-	counts.start()
 	success = true
 	return app, nil
 }
@@ -164,9 +155,6 @@ func logTimeoutNotice(logger *Logger, timeouts TimeoutsConfig) {
 }
 
 func (a *App) Close() error {
-	if a.mediaCounts != nil {
-		a.mediaCounts.close()
-	}
 	if a.Upstream != nil {
 		a.Upstream.stopHealthChecks()
 	}
@@ -221,9 +209,6 @@ func (a *App) Run() error {
 		<-shutdownCh
 		a.Logger.Infof("Shutdown signal received, draining connections...")
 		evictCancel()
-		if a.mediaCounts != nil {
-			a.mediaCounts.close()
-		}
 		a.Upstream.stopHealthChecks()
 		if a.Logger != nil {
 			a.Logger.CloseSubscribers()

@@ -1,5 +1,28 @@
 # Emby-In-One 更新日志
 
+## V1.4.25
+
+发布日期：以 GitHub Release 页面为准（V1.4.25）
+
+> 修复 `proxy` 模式下跨域名 `302` 重定向流（如 `[UHD]` 等 302-to-CDN 源站）固定 `401` 播放失败、流请求头裁剪与失败流误锁租约 `429` 问题；同时完成 `/Items/Counts` 无缓存实时并发汇总瘦身重构与无生产调用死代码清理，净减 **3,400+ 行**代码。
+
+### 播放代理修复（P0）
+
+- **跨主机 `302` 重定向保留鉴权与原始查询参数**：为 `streamHTTPClient` 引入独立 `streamRedirectPolicy`，保留跳数上限、协议校验与 `upstreamSSRFPolicy.checkURLTarget`，移除流跳转上的 `stripRedirectCredentials`，完整保留上游 `302 Location` 自带的 `api_key` 等查询参数及请求头，并在跨域名跳转时从上一跳补回被 Go `net/http` 丢弃的 `Authorization`。
+- **防止 CDN `401`/`403` 误触发源站重登**：`stream` 最终响应来自与本次上游 `base` 不同源的地址时，不再盲目触发 `onAuthError` 自动重登。
+- **透传流请求端到端头并严格隔离身份与反代头**：`streamRequestHeaders` 改为透传客户端非逐跳头，仅排除 HTTP 逐跳头与 `Connection` 点名头（跳过空 token）、`Cookie`、入口反代头（`Forwarded` / `X-Forwarded-*` / `X-Real-Ip`）、浏览器来源头（`Origin` / `Referer`）、5 个客户端身份头（统一交由 `identityHeaders` + `applyHeaders` 处理，避免 `passthrough` 模式下播放引擎 UA 混写覆盖已捕获身份）及客户端本地鉴权头；`StreamWithMethod` 合并请求头改为保留多值。
+- **主音视频流失败释放 fenced 播放租约**：在主音视频 `GET` 请求发出前捕获租约 revision（不依赖 `streamIdle`），硬传输失败（非取消/超时/准备错误）或返回 `>= 400`（排除 `416 Range Not Satisfiable`）时释放仍匹配的租约，防止单次失败将其他设备锁定 3 分钟返回 `429`；保留 `PlaybackInfo` 既有租约契约。
+
+### 架构瘦身与清理（P1）
+
+- **`/Items/Counts` 无缓存实时并发汇总**：将原 6 个 `media_counts_*` 文件（缓存、HMAC 签名键、三代版本号、后台双 worker 定时轮询及 14 个关联文件中的旧钩子）重构为单个精简的 `internal/backend/media_counts.go`（116 行）：
+  - 兼容 `/Items/Counts` 与 `/emby/Items/Counts`（`GET` / `HEAD`、`Cache-Control: private, no-store`），严格保留权限过滤、`aggregationDisabled` 隔离、`UserId` 跨用户 `403`、14 个官方字段交集汇总、`*big.Int` 防溢出及飞行中撤权二次校验；
+  - 消除单个上游缺快照导致整接口 `503` 的脆性（部分失败降级返回成功来源，全失败返回 `502`，无可用上游返回全 `0`）；放行无害客户端元数据与附加参数，不再硬拒绝 `400`。
+  - 同步刷新 `docs/media-counts.md` 与 `docs/en/media-counts.md`。
+- **死代码清理**：将无任何生产调用方的 `internal/backend/outbound_diagnostics.go` 原样迁至 `internal/backend/outbound_diagnostics_helpers_test.go`，从生产二进制中移除。
+
+---
+
 ## V1.4.24
 
 发布日期：以 GitHub Release 页面为准（V1.4.24）

@@ -36,7 +36,6 @@ type ClientIdentityService struct {
 	latestCaptured      *capturedEntry
 	lastSuccessByServer map[string]capturedEntry
 	captureListeners    []func(string, http.Header)
-	onCountsIdentity func() // Notification only, always invoked outside mu.
 	persistence         *IdentityPersistence
 	sequence            atomic.Uint64
 	configuredSources map[string]bool
@@ -71,7 +70,6 @@ func newClientIdentityService(persistence *IdentityPersistence) *ClientIdentityS
 }
 
 func (s *ClientIdentityService) SetCaptured(token string, headers http.Header) {
-	defer s.notifyCountsIdentity()
 	if token == "" {
 		return
 	}
@@ -88,7 +86,6 @@ func (s *ClientIdentityService) SetCaptured(token string, headers http.Header) {
 }
 
 func (s *ClientIdentityService) SaveLatestCapturedHeaders(headers http.Header) {
-	defer s.notifyCountsIdentity()
 	entry := s.newCapturedEntry(headers)
 	s.mu.Lock()
 	s.latestCaptured = cloneCapturedEntry(entry)
@@ -116,7 +113,6 @@ func (s *ClientIdentityService) GetCaptured(token string) http.Header {
 }
 
 func (s *ClientIdentityService) DeleteCaptured(token string) {
-	defer s.notifyCountsIdentity()
 	if token == "" {
 		return
 	}
@@ -126,7 +122,6 @@ func (s *ClientIdentityService) DeleteCaptured(token string) {
 }
 
 func (s *ClientIdentityService) Clear() {
-	defer s.notifyCountsIdentity()
 	s.mu.Lock()
 	s.entries = map[string]capturedEntry{}
 	s.latestInfo = nil
@@ -188,7 +183,6 @@ func (s *ClientIdentityService) GetLatestCaptured() http.Header {
 }
 
 func (s *ClientIdentityService) SaveLastSuccess(serverKey string, headers http.Header) {
-	defer s.notifyCountsIdentity()
 	if serverKey == "" {
 		return
 	}

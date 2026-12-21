@@ -152,11 +152,3 @@ func TestPhase1SenPlayerViewsAnonymousCannotListLibraries(t *testing.T) {
 		}
 	})
 }
-
-func TestPhase1SenPlayerCountsMissingSnapshotReturnsUnavailable(t *testing.T) {
-	app, _ := countsTestApp(t)
-	app.mediaCounts.cache.states["b"].hasSnapshot = false
-	rr := countsTestRequest(app.Handler(), http.MethodGet,
-		"/emby/Items/Counts?UserId=alice", "fixture-local-token")
-	countsTestAssertResponse(t, rr, http.StatusServiceUnavailable, "COUNTS_UNAVAILABLE")
-}

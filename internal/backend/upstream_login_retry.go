@@ -131,7 +131,10 @@ func (c *UpstreamClient) inheritAuthRetry(old *UpstreamClient) {
 		return
 	}
 	c.nowFn = old.nowFn
-	if c.configuredCountsLoginBinding() != old.configuredCountsLoginBinding() ||
+	if c.BaseURL != old.BaseURL ||
+		c.Config.Username != old.Config.Username ||
+		c.Config.Password != old.Config.Password ||
+		c.Config.APIKey != old.Config.APIKey ||
 		c.Config.SpoofClient != old.Config.SpoofClient ||
 		c.Config.ProxyID != old.Config.ProxyID ||
 		c.customLoginHeaders() != old.customLoginHeaders() {

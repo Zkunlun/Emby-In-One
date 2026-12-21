@@ -25,6 +25,10 @@ func TestNativeClientFormAndTokenAliases(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "upstream-token", "User": map[string]any{"Id": "user-a"}})
 			return
 		}
+		if r.URL.Path == "/Items/Counts" {
+			writeJSON(w, http.StatusOK, map[string]int{"MovieCount": 0, "SeriesCount": 0, "EpisodeCount": 0})
+			return
+		}
 		if r.URL.Path == "/CustomClientRoute" {
 			if hasLocalEmbyTokenQuery(r.URL.Query()) || r.Header.Get("X-MediaBrowser-Token") != "" || r.Header.Get("X-Emby-Token") != "upstream-token" {
 				t.Error("unexpected outbound credentials")
@@ -56,7 +60,7 @@ func TestNativeClientFormAndTokenAliases(t *testing.T) {
 			{"/Users/Me", token, "conflict", "", 401},
 			{"/CustomClientRoute", token, token, "", 204},
 			{"/emby/Items/Prefixes", "", token, "", 200},
-			{"/emby/Items/Counts", "", token, "", 401},
+			{"/emby/Items/Counts", "", token, "", 200},
 		} {
 			q := url.Values{}
 			if tc.query != "" {

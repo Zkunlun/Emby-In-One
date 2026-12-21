@@ -145,7 +145,7 @@ func identifyTokenSource(r *http.Request) string {
 	if r.URL.Query().Get("ApiKey") != "" {
 		return "ApiKey"
 	}
-	if !isCountsRoutePath(r.URL.Path) && queryKey(r.URL.Query(), "X-Emby-Token") != "" {
+	if queryKey(r.URL.Query(), "X-Emby-Token") != "" {
 		return "X-Emby-Token query"
 	}
 	if r.Header.Get("X-Emby-Authorization") != "" {
@@ -287,7 +287,7 @@ func (a *App) corsMiddleware(next http.Handler) http.Handler {
 		// probes that never reach the credential check cannot lock a visitor out.
 		w.Header().Set("Access-Control-Allow-Methods", allowMethods)
 		w.Header().Set("Access-Control-Allow-Headers", allowHeaders)
-		if r.Method == http.MethodOptions && !isCountsRoutePath(r.URL.Path) {
+		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusOK)
 			return
 		}

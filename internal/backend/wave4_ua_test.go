@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWave44ResidentProfileValidatesReferencesAndReauthenticates(t *testing.T) {
@@ -48,9 +49,8 @@ func TestWave44ResidentProfileValidatesReferencesAndReauthenticates(t *testing.T
 			t.Fatalf("bind resident profile: %d %s", r.Code, r.Body.String())
 		}
 		source := app.ConfigStore.Snapshot().Upstream[0]
-		countsTestEventually(t, func() bool { return app.Upstream.ClientByID(source.ID).IsOnline() })
+		waitForCondition(t, 3*time.Second, func() bool { return app.Upstream.ClientByID(source.ID).IsOnline() }, "resident source online")
 		oldClient := app.Upstream.ClientByID(source.ID)
-		oldSignature := countsDataSignature(oldClient, "fixture-user", "", [32]byte{})
 		select {
 		case headers := <-logins:
 			if headers.Get("User-Agent") != "Resident/1" || headers.Get("X-Emby-Device-Id") != "resident-id" {
@@ -72,10 +72,10 @@ func TestWave44ResidentProfileValidatesReferencesAndReauthenticates(t *testing.T
 			t.Fatalf("update in-use profile: %d %s", r.Code, r.Body.String())
 		}
 		newClient := app.Upstream.ClientByID(source.ID)
-		if oldClient == newClient || oldSignature == countsDataSignature(newClient, "fixture-user", "", [32]byte{}) {
-			t.Error("in-use identity update did not replace the client and invalidate counts")
+		if oldClient == newClient {
+			t.Error("in-use identity update did not replace the client")
 		}
-		countsTestEventually(t, func() bool {
+		waitForCondition(t, 3*time.Second, func() bool {
 			for {
 				select {
 				case headers := <-logins:
@@ -86,7 +86,7 @@ func TestWave44ResidentProfileValidatesReferencesAndReauthenticates(t *testing.T
 					return false
 				}
 			}
-		})
+		}, "reauthentication with updated resident profile")
 		_, headers := newClient.resolveIdentityHeaders(&RequestContext{Headers: realClientConflictHeaders()}, app.Identity, nil)
 		if headers.Get("User-Agent") != "Resident/2" || strings.Contains(headers.Get("X-Emby-Authorization"), "OTHER-") {
 			t.Error("resident request used real client headers")
