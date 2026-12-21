@@ -21,12 +21,14 @@ func (a *App) handleFallbackProxyWithWatchEvent(w http.ResponseWriter, r *http.R
 	w.Header().Set("Cache-Control", "private, no-store")
 	reqCtx := requestContextFrom(r.Context())
 	targetClient, rewrittenPath, serverID, query, ambiguous := a.resolveFallbackTarget(r, reqCtx)
+	legacyUpstreamItemID := ""
 	if watchKind != nil {
 		// Dedicated legacy lifecycle routes use exact session aliases rather
 		// than the generic fallback's independent source/session constraints.
 		resolved, sessionQuery, found := a.resolveLegacyWatchTarget(r)
 		if found {
 			targetClient, serverID, query = resolved.Client, resolved.ServerID, sessionQuery
+			legacyUpstreamItemID = resolved.OriginalID
 			segments := strings.Split(r.URL.Path, "/")
 			for index, segment := range segments {
 				if index > 0 && strings.EqualFold(segments[index-1], "PlayingItems") && segment == r.PathValue("itemId") {
@@ -106,9 +108,15 @@ func (a *App) handleFallbackProxyWithWatchEvent(w http.ResponseWriter, r *http.R
 		writeMediaSelectionError(w, errMediaAccessDenied)
 		return
 	}
-	if watchKind != nil && *watchKind == playbackWatchProgress &&
+	if watchKind != nil && (*watchKind == playbackWatchProgress || *watchKind == playbackWatchStopped) &&
 		resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-		a.notePassiveUpstreamActivity(reqCtx, serverID, "progress")
+		if ticks := legacyKeepalivePositionTicks(query); ticks > 0 && legacyUpstreamItemID != "" {
+			kind := "verified_progress"
+			if *watchKind == playbackWatchStopped {
+				kind = "verified_stopped"
+			}
+			a.scheduleKeepaliveVerification(reqCtx, serverID, legacyUpstreamItemID, kind, ticks, false)
+		}
 	}
 
 	// Content-Length is deliberately not copied here. Every buffered path below

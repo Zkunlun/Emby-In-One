@@ -158,9 +158,6 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 		if a.Logger != nil {
 			a.Logger.Debugf("%s redirect: %s/%s/%s -> 302 %s", route.label, route.pathPrefix, virtualItemID, rest, formatOutboundURLForLog(redirectURL))
 		}
-		if pathSourceID == "" && isPassivePlaybackStream(r, upstreamPath) {
-			a.notePassiveUpstreamActivity(reqCtx, client.ID, "redirect")
-		}
 		http.Redirect(w, r, redirectURL, http.StatusFound)
 		return
 	}
@@ -243,10 +240,6 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 		copyStreamResponseHeaders(w, resp)
 		w.WriteHeader(resp.StatusCode)
 		return
-	}
-
-	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && mainStream {
-		a.notePassiveUpstreamActivity(reqCtx, client.ID, "stream")
 	}
 
 	var bodyReader io.Reader = resp.Body

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { GripVertical, Plus, Radio, RefreshCw } from 'lucide-react';
 import { Button, DialogActions, Empty, Field, IconButton, Menu, Modal, Notice, Pill, SearchBox, Toggle } from './components/ui';
-import { capacityError, capacityNumber, capacityUsage, customFields, followRedirectsLabel, isCapacityConflict, nodeKey, nodePath, proxyDisabled, redirectProxyHelp, spoofNames, upstreamForm, upstreamPayload, withPlayback, type Activity, type MutationResult, type PlaybackMode, type Spoof, type Upstream } from './model';
+import { capacityError, capacityNumber, capacityUsage, customFields, followRedirectsLabel, formatTime, isCapacityConflict, isKeepaliveAlert, nodeKey, nodePath, proxyDisabled, redirectProxyHelp, spoofNames, upstreamForm, upstreamPayload, withPlayback, type Activity, type MutationResult, type PlaybackMode, type Spoof, type Upstream } from './model';
 import { errorText, isCancelled } from './api';
 import { reportMutation, usePanel } from './state';
 
@@ -10,10 +10,24 @@ export type UpstreamFilter = typeof filters[number];
 export function Keepalive({ activity, id }: { activity?: Activity; id: string }) {
   if (!activity) return <span className="muted">—</span>;
   const item = activity.items?.find(item => item.serverId === id);
-  if (!activity.enabled || item?.status === 'disabled') return <Pill>已停用</Pill>;
-  if (item?.status === 'due') return <Pill tone="warn">{item.idleDays != null ? <><span className="mono">{item.idleDays}</span> 天未观影</> : '待观影'}</Pill>;
-  if (item?.status === 'healthy') return <Pill tone="good">近期有观影</Pill>;
-  return <Pill>暂无观影记录</Pill>;
+  if (!item || !item.keepaliveEnabled || item.status === 'disabled') return <Pill>未启用</Pill>;
+  const tip = item.lastWatchAt
+    ? `上次确认观影：${formatTime(item.lastWatchAt)}（周期 ${item.keepaliveDays ?? '—'} 天）`
+    : item.baselineAt
+      ? `起始基准：${formatTime(item.baselineAt)}（周期 ${item.keepaliveDays ?? '—'} 天）`
+      : undefined;
+  if (item.status === 'expired') {
+    const overdue = item.remainingDays != null ? Math.abs(item.remainingDays) : null;
+    return <Pill tone="bad" title={tip}>{overdue != null ? <>已过期 <span className="mono">{overdue}</span> 天</> : '已过期'}</Pill>;
+  }
+  if (item.status === 'today') return <Pill tone="warn" title={tip}>今日到期</Pill>;
+  if (item.status === 'warning') {
+    return <Pill tone="warn" title={tip}>{item.remainingDays != null ? <>剩 <span className="mono">{item.remainingDays}</span> 天</> : '临期'}</Pill>;
+  }
+  if (item.status === 'healthy') {
+    return <Pill tone="good" title={tip}>{item.remainingDays != null ? <>剩 <span className="mono">{item.remainingDays}</span> 天</> : '正常'}</Pill>;
+  }
+  return <Pill title={tip}>暂无记录</Pill>;
 }
 export function Health({ node }: { node: Upstream }) {
   return <Pill tone={node.online ? 'good' : 'bad'} title={node.lastError || undefined}>
@@ -54,7 +68,7 @@ export function Upstreams({ filter, onFilter, edit }: { filter: UpstreamFilter; 
   const visible = nodes.filter(node => {
     const matchesFilter = {
       全部: true, 在线: node.online, 离线: !node.online,
-      保活预警: !!data['upstream-activity']?.enabled && data['upstream-activity'].items?.some(item => item.serverId === node.id && item.status === 'due'),
+      保活预警: !!data['upstream-activity']?.items?.some(item => item.serverId === node.id && isKeepaliveAlert(item.status)),
       已禁用聚合: node.aggregationDisabled
     };
     return matchesFilter[filter] && (node.name + ' ' + node.url).toLowerCase().includes(query.trim().toLowerCase());
@@ -109,6 +123,11 @@ export function Upstreams({ filter, onFilter, edit }: { filter: UpstreamFilter; 
           <Menu name={node.name + '的操作'}>
             <Button disabled={busy} onClick={() => void action(nodePath(node) + '/aggregation', { method: 'PATCH', body: { aggregationDisabled: !node.aggregationDisabled } }, '聚合设置已更新')}>
               {node.aggregationDisabled ? '启用聚合' : '禁用聚合'}</Button>
+            {node.keepaliveEnabled && <Button disabled={busy} onClick={() => confirm({
+              title: '标记已保号',
+              message: '确认将「' + node.name + '」的保号计时重置为当前时间？这会暂缓该节点近期的提醒。',
+              run: () => action(nodePath(node) + '/keepalive-reset', { method: 'POST' }, '已重置该节点保号计时')
+            })}>标记已保号</Button>}
             <Button disabled={busy || index === 0} onClick={() => reorder(index, index - 1)}>上移</Button>
             <Button disabled={busy || index === nodes.length - 1} onClick={() => reorder(index, index + 1)}>下移</Button>
             <Button disabled={busy} className="danger-text" onClick={() => confirm({
@@ -202,6 +221,11 @@ export function UpstreamEditor({ source, close }: { source?: Upstream; close: ()
           </Field>
           <Toggle label="元数据优先" checked={form.priorityMetadata} onChange={value => update('priorityMetadata', value)} />
           <Toggle label="不参与聚合" checked={form.aggregationDisabled} onChange={value => update('aggregationDisabled', value)} />
+          <Toggle label="开启保号提醒" checked={form.keepaliveEnabled} onChange={value => setForm(previous => ({ ...previous, keepaliveEnabled: value }))} />
+          {form.keepaliveEnabled && <Field label="保号周期" help="1–365 天。到期前 3 天起每天北京时间 21:00 通过 Telegram 提醒；过期仅提醒，不影响节点运行。">
+            <span className="input-unit"><input type="number" className="mono" min="1" max="365" step="1" required placeholder="例如 20"
+              value={form.keepaliveDays} onChange={event => update('keepaliveDays', event.target.value)} /><span>天</span></span>
+          </Field>}
         </div>
       </div>
       <DialogActions close={close} busy={busy} label="保存节点" />

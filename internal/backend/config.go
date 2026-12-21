@@ -38,19 +38,48 @@ type PlaybackConfig struct {
 	Mode string
 }
 
+const (
+	keepaliveMinDays  = 1
+	keepaliveMaxDays  = 365
+	keepaliveWarnDays = 3
+)
+
 type KeepaliveConfig struct {
-	Enabled       bool `json:"enabled"`
-	ThresholdDays int  `json:"thresholdDays"`
+	Enabled  bool     `json:"enabled"`
+	BotToken string   `json:"-"`
+	ChatIDs  []string `json:"chatIds"`
+	ProxyID  string   `json:"proxyId"`
 }
 
 func (c *KeepaliveConfig) normalize() error {
-	if c.ThresholdDays == 0 {
-		c.ThresholdDays = 7
-	}
-	if c.ThresholdDays < 1 || c.ThresholdDays > 365 {
-		return errors.New("keepalive.thresholdDays must be between 1 and 365")
-	}
+	c.BotToken = strings.TrimSpace(c.BotToken)
+	c.ProxyID = strings.TrimSpace(c.ProxyID)
+	c.ChatIDs = normalizeChatIDs(c.ChatIDs)
 	return nil
+}
+
+func normalizeChatIDs(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		for _, part := range strings.FieldsFunc(entry, func(r rune) bool {
+			return r == ',' || r == '\n' || r == '\r' || r == ';' || r == ' ' || r == '\t'
+		}) {
+			id := strings.TrimSpace(part)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 type TimeoutsConfig struct {
@@ -93,6 +122,8 @@ type UpstreamConfig struct {
 	CustomDeviceName    string
 	CustomDeviceId      string
 	MaxConcurrent       int
+	KeepaliveEnabled    bool
+	KeepaliveDays       int
 }
 
 type ConfigStore struct {
@@ -183,6 +214,9 @@ func LoadConfigStore() (*ConfigStore, error) {
 		normalizeUpstream(u, i, cfg)
 		if u.MaxConcurrent < 0 {
 			return nil, fmt.Errorf("config: upstream[%d].maxConcurrent cannot be negative", i)
+		}
+		if u.KeepaliveDays < 0 || (u.KeepaliveEnabled && (u.KeepaliveDays < keepaliveMinDays || u.KeepaliveDays > keepaliveMaxDays)) {
+			return nil, fmt.Errorf("config: upstream[%d].keepaliveDays must be between %d and %d when keepalive is enabled", i, keepaliveMinDays, keepaliveMaxDays)
 		}
 		seenIDs[u.ID] = true
 	}
@@ -278,6 +312,7 @@ func (s *ConfigStore) Snapshot() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	clone := *s.config
+	clone.Keepalive.ChatIDs = append([]string(nil), s.config.Keepalive.ChatIDs...)
 	clone.Proxies = append([]ProxyConfig(nil), s.config.Proxies...)
 	clone.Upstream = append([]UpstreamConfig(nil), s.config.Upstream...)
 	for i := range clone.Upstream {
@@ -289,7 +324,20 @@ func (s *ConfigStore) Snapshot() Config {
 func (s *ConfigStore) keepaliveSettings() KeepaliveConfig {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.config.Keepalive
+	cfg := s.config.Keepalive
+	cfg.ChatIDs = append([]string(nil), cfg.ChatIDs...)
+	return cfg
+}
+
+func (s *ConfigStore) upstreamKeepalive(serverID string) (UpstreamConfig, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, u := range s.config.Upstream {
+		if u.ID == serverID {
+			return u, true
+		}
+	}
+	return UpstreamConfig{}, false
 }
 
 func (s *ConfigStore) Mutate(fn func(cfg *Config) error) error {
@@ -302,6 +350,7 @@ func (s *ConfigStore) Replace(cfg Config) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	clone := cfg
+	clone.Keepalive.ChatIDs = append([]string(nil), cfg.Keepalive.ChatIDs...)
 	clone.Proxies = append([]ProxyConfig(nil), cfg.Proxies...)
 	clone.Upstream = append([]UpstreamConfig(nil), cfg.Upstream...)
 	for i := range clone.Upstream {
@@ -384,11 +433,7 @@ func parseConfigYAML(raw string) (*Config, error) {
 			continue
 		}
 		if section == "keepalive" && key == "thresholdDays" {
-			days, err := strconv.Atoi(parseStringValue(value))
-			if err != nil {
-				return nil, errors.New("keepalive.thresholdDays must be an integer")
-			}
-			cfg.Keepalive.ThresholdDays = days
+			// Legacy V1.4.25 global thresholdDays is ignored now that each upstream owns its cycle.
 			continue
 		}
 		assignSectionField(cfg, section, key, value)
@@ -515,8 +560,15 @@ func assignSectionField(cfg *Config, section, key, value string) {
 			cfg.Playback.Mode = parseStringValue(value)
 		}
 	case "keepalive":
-		if key == "enabled" {
+		switch key {
+		case "enabled":
 			cfg.Keepalive.Enabled = parseBoolValue(value)
+		case "botToken":
+			cfg.Keepalive.BotToken = parseStringValue(value)
+		case "chatIds":
+			cfg.Keepalive.ChatIDs = append(cfg.Keepalive.ChatIDs, parseStringListValue(value)...)
+		case "proxyId":
+			cfg.Keepalive.ProxyID = parseStringValue(value)
 		}
 	case "timeouts":
 		switch key {
@@ -599,6 +651,10 @@ func assignListField(cfg *Config, listName string, index int, key, value string)
 			upstream.CustomDeviceId = parseStringValue(value)
 		case "maxConcurrent":
 			upstream.MaxConcurrent = parseIntValue(value)
+		case "keepaliveEnabled":
+			upstream.KeepaliveEnabled = parseBoolValue(value)
+		case "keepaliveDays":
+			upstream.KeepaliveDays = parseIntValue(value)
 		}
 	}
 }
@@ -639,7 +695,18 @@ func renderConfigYAML(cfg *Config) string {
 
 	keepalive := cfg.Keepalive
 	_ = keepalive.normalize()
-	fmt.Fprintf(&b, "keepalive:\n  enabled: %t\n  thresholdDays: %d\n\n", keepalive.Enabled, keepalive.ThresholdDays)
+	b.WriteString("keepalive:\n")
+	fmt.Fprintf(&b, "  enabled: %t\n", keepalive.Enabled)
+	if keepalive.BotToken != "" {
+		fmt.Fprintf(&b, "  botToken: %s\n", yamlStr(keepalive.BotToken))
+	}
+	if len(keepalive.ChatIDs) > 0 {
+		fmt.Fprintf(&b, "  chatIds: [%s]\n", joinQuoted(keepalive.ChatIDs))
+	}
+	if keepalive.ProxyID != "" {
+		fmt.Fprintf(&b, "  proxyId: %s\n", yamlStr(keepalive.ProxyID))
+	}
+	b.WriteString("\n")
 
 	b.WriteString("timeouts:\n")
 	fmt.Fprintf(&b, "  api: %d\n", cfg.Timeouts.API)
@@ -727,6 +794,12 @@ func renderConfigYAML(cfg *Config) string {
 			}
 			if upstream.MaxConcurrent > 0 {
 				fmt.Fprintf(&b, "    maxConcurrent: %d\n", upstream.MaxConcurrent)
+			}
+			if upstream.KeepaliveEnabled {
+				fmt.Fprintf(&b, "    keepaliveEnabled: true\n")
+			}
+			if upstream.KeepaliveDays > 0 {
+				fmt.Fprintf(&b, "    keepaliveDays: %d\n", upstream.KeepaliveDays)
 			}
 		}
 	}

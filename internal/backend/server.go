@@ -31,9 +31,11 @@ type App struct {
 	PlaybackLimiter   *PlaybackLimiter
 	playbackRoutes    *playbackRouteStore
 	watchPlayback     playbackWatchCache
-	loginLimiter      loginRateLimiter
-	noticeThrottle    noticeThrottle
-	imageFlight       imageFlightGroup
+	loginLimiter       loginRateLimiter
+	noticeThrottle     noticeThrottle
+	imageFlight        imageFlightGroup
+	keepaliveVerify    keepaliveVerifier
+	keepaliveScheduler keepaliveSchedulerState
 	// adminMutationMu precedes grantCapacityMu and all other admin write locks.
 	adminMutationMu sync.Mutex
 	// grantCapacityMu serializes full-config admin writes with authorization-grant
@@ -158,6 +160,7 @@ func (a *App) Close() error {
 	if a.Upstream != nil {
 		a.Upstream.stopHealthChecks()
 	}
+	a.stopKeepaliveWorkers()
 	if a.IDStore != nil {
 		_ = a.IDStore.Close()
 	}
@@ -200,6 +203,7 @@ func (a *App) Run() error {
 			}
 		}
 	}()
+	a.startKeepaliveScheduler(evictCtx)
 
 	// Graceful shutdown on SIGINT/SIGTERM
 	shutdownCh := make(chan os.Signal, 1)
@@ -210,6 +214,7 @@ func (a *App) Run() error {
 		a.Logger.Infof("Shutdown signal received, draining connections...")
 		evictCancel()
 		a.Upstream.stopHealthChecks()
+		a.stopKeepaliveWorkers()
 		if a.Logger != nil {
 			a.Logger.CloseSubscribers()
 		}

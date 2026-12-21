@@ -30,6 +30,8 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/api/playback/active", a.withContext(a.requireAdmin(a.handleAdminPlaybackActive)))
 	mux.HandleFunc("GET /admin/api/upstream-activity", a.withContext(a.requireAdmin(a.handleAdminUpstreamActivity)))
 	mux.HandleFunc("PUT /admin/api/upstream-activity/settings", a.withContext(a.requireAdmin(a.withAdminMutation(a.handleAdminUpstreamActivitySettings))))
+	mux.HandleFunc("POST /admin/api/keepalive/test", a.withContext(a.requireAdmin(a.withAdminMutation(a.handleAdminKeepaliveTest))))
+	mux.HandleFunc("POST /admin/api/upstream/{id}/keepalive-reset", a.withContext(a.requireAdmin(a.withAdminMutation(a.handleAdminUpstreamKeepaliveReset))))
 	mux.HandleFunc("GET /admin/api/ua-library", a.withContext(a.requireAdmin(a.handleAdminUALibrary)))
 	mux.HandleFunc("POST /admin/api/ua-library", a.withContext(a.requireAdmin(a.withAdminMutation(a.handleAdminUACreate))))
 	mux.HandleFunc("PUT /admin/api/ua-library/{id}", a.withContext(a.requireAdmin(a.withAdminMutation(a.handleAdminUAUpdate))))

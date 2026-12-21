@@ -3,60 +3,25 @@ package backend
 import (
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
-func TestWave43ActivityWriteThrottleBoundary(t *testing.T) {
-	db, err := openSQLite(filepath.Join(t.TempDir(), "activity.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer closeSQLite(db)
-	store, err := newUpstreamActivityStore(db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const start = int64(1_000_000)
-	for _, event := range []struct {
-		server, kind string
-		at           int64
-	}{{"a", "playing", start}, {"a", "progress", start + 59_999}, {"b", "stream", start + 59_999}} {
-		if err := store.RecordPassiveWatch(event.server, event.kind, event.at); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if got := store.snapshot()["a"].lastWatchAt; got != start+59_999 {
-		t.Fatalf("latest in-memory activity = %d", got)
-	}
-	reopened, err := newUpstreamActivityStore(db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rows := reopened.snapshot(); rows["a"].lastWatchAt != start || rows["b"].lastWatchAt != start+59_999 {
-		t.Fatalf("unexpected persisted rows inside the throttle interval: %+v", rows)
-	}
-	if err := store.RecordPassiveWatch("a", "stream", start+60_000); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err = newUpstreamActivityStore(db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if row := reopened.snapshot()["a"]; row.lastWatchAt != start+60_000 || row.lastEventKind != "stream" {
-		t.Fatalf("unexpected persisted row at the throttle boundary: %+v", row)
-	}
-}
-
-func TestWave43UpstreamActivityIsPassiveAndDefaultOff(t *testing.T) {
+func TestWave43UpstreamActivityPerUpstreamAndReset(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/Users/AuthenticateByName":
+		switch {
+		case r.URL.Path == "/Users/AuthenticateByName":
 			writeJSON(w, 200, map[string]any{"AccessToken": "activity-fixture-token", "User": map[string]any{"Id": "up-user"}})
-		case "/Sessions/Playing", "/Sessions/Playing/Progress":
+		case r.URL.Path == "/Sessions/Playing", r.URL.Path == "/Sessions/Playing/Progress":
 			w.WriteHeader(http.StatusNoContent)
-		case "/Videos/item/stream.mp4", "/Videos/item/Subtitles/0/Stream.srt":
+		case strings.HasPrefix(r.URL.Path, "/Users/up-user/Items/"):
+			writeJSON(w, 200, map[string]any{
+				"Id":       "item",
+				"UserData": map[string]any{"LastPlayedDate": now.Format(time.RFC3339Nano), "PlaybackPositionTicks": float64(120_000_000)},
+			})
+		case r.URL.Path == "/Videos/item/stream.mp4":
 			w.Header().Set("Content-Type", "video/mp4")
 			_, _ = w.Write([]byte("media"))
 		default:
@@ -64,7 +29,9 @@ func TestWave43UpstreamActivityIsPassiveAndDefaultOff(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
+
 	withTempAppConfig(t, phase1EDualPlaybackConfig(upstream.URL, upstream.URL), func(app *App, handler http.Handler) {
+		app.keepaliveVerify.nowFn = func() time.Time { return now }
 		admin := loginToken(t, handler, "secret")
 		user := phase1ECreateAuthorizedUser(t, handler, []string{"server-a"})
 		item := app.IDStore.GetOrCreateVirtualID("item", "server-a")
@@ -81,36 +48,39 @@ func TestWave43UpstreamActivityIsPassiveAndDefaultOff(t *testing.T) {
 				}
 			}
 		}
+
 		expect("GET", path, user, nil, 403)
-		expect("GET", path, admin, nil, 200, "\"enabled\":false", "\"thresholdDays\":7", "\"status\":\"disabled\"")
+		expect("GET", path, admin, nil, 200, "\"enabled\":false", "\"status\":\"disabled\"")
+
+		// Enable per-upstream keepalive on server-a via PUT /admin/api/upstream/server-a.
+		expect("PUT", "/admin/api/upstream/server-a", admin, map[string]any{
+			"keepaliveEnabled": true,
+			"keepaliveDays":    20,
+		}, 200)
+		// Stream, HEAD, subtitles and item detail reads must not record keepalive activity; baseline starts healthy.
 		expect("GET", "/Videos/"+item+"/stream.mp4", user, nil, 200)
-		expect("GET", path, admin, nil, 200, "\"lastWatchAt\":null")
-		expect("PUT", path+"/settings", admin, map[string]any{"thresholdDays": 366}, 400)
-		expect("PUT", path+"/settings", admin, map[string]any{"enabled": true, "thresholdDays": 2}, 200)
-		expect("GET", "/admin/api/settings", admin, nil, 200, "\"keepalive\":{\"enabled\":true,\"thresholdDays\":2}")
 		expect("HEAD", "/Videos/"+item+"/stream.mp4", user, nil, 200)
 		expect("GET", "/Videos/"+item+"/Subtitles/0/Stream.srt", user, nil, 200)
 		expect("GET", "/Items/"+item, user, nil, 200)
-		unknown := doJSONRequest(t, handler, "GET", path, nil, admin)
-		if got := strings.Count(unknown.Body.String(), "\"status\":\"unknown\""); unknown.Code != 200 || got != 2 {
-			t.Errorf("non-playback activity was recorded: %d %s", unknown.Code, unknown.Body.String())
-		}
-		expect("POST", "/Sessions/Playing", admin, map[string]any{"ItemId": item}, 204)
-		expect("GET", path, admin, nil, 200, "\"status\":\"healthy\"", "\"lastEventKind\":\"playing\"")
-		expect("GET", "/Videos/"+item+"/stream.mp4", user, nil, 200)
-		expect("GET", path, admin, nil, 200, "\"lastEventKind\":\"stream\"")
-		func() {
-			stmt, err := app.IDStore.DB().prepare("SELECT last_event_kind FROM upstream_watch_activity WHERE server_id = 'server-a'")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer stmt.finalize()
-			if row, err := stmt.step(); err != nil || !row || stmt.columnText(0) != "playing" {
-				t.Fatalf("throttled watch replaced the durable first event (row=%v, err=%v)", row, err)
-			}
-		}()
+		expect("GET", path, admin, nil, 200, "\"keepaliveDays\":20", "\"status\":\"healthy\"", "\"lastWatchAt\":null")
+
+		// Verified progress updates lastWatchAt even though global TG push is disabled.
+		expect("POST", "/Sessions/Playing/Progress", admin, map[string]any{"ItemId": item, "PositionTicks": int64(120_000_000)}, 204)
+		app.keepaliveVerify.wg.Wait()
+		expect("GET", path, admin, nil, 200, "\"lastEventKind\":\"verified_progress\"", "\"status\":\"healthy\"")
+
+		// Manual reset works on enabled server and rejects disabled server.
+		expect("POST", "/admin/api/upstream/server-b/keepalive-reset", admin, nil, 400)
+		expect("POST", "/admin/api/upstream/server-a/keepalive-reset", admin, nil, 200, "\"success\":true")
+
+		// Reject invalid keepaliveDays when enabling.
+		expect("PUT", "/admin/api/upstream/server-b", admin, map[string]any{
+			"keepaliveEnabled": true,
+			"keepaliveDays":    0,
+		}, 400)
+
+		// Delete server-a cleans up its activity row.
 		expect("DELETE", "/admin/api/upstream/server-a", admin, nil, 200)
-		expect("GET", path, admin, nil, 200, "\"serverId\":\"server-b\"")
 		stmt, err := app.IDStore.DB().prepare("SELECT count(*) FROM upstream_watch_activity WHERE server_id = 'server-a'")
 		if err != nil {
 			t.Fatal(err)

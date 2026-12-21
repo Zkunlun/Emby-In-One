@@ -36,7 +36,7 @@ const node = { id: 'a', name: 'Alpha', index: 0, url: 'https://alpha.example', u
 const secondNode = { ...node, id: 'b', name: 'Beta', index: 1, online: false, assignedUsers: 0, maxConcurrent: 0 };
 const user = { id: 'u', username: 'alice', password: 'unused-fixture-password', enabled: true, allowedServers: [] };
 const log = { timestamp: '2026-01-01 12:00:00', message: 'fixture', level: 'warn' };
-const settings = { serverName: 'Emby-In-One', adminUsername: 'admin', playbackMode: 'proxy', keepalive: { enabled: true, thresholdDays: 7 },
+const settings = { serverName: 'Emby-In-One', adminUsername: 'admin', playbackMode: 'proxy', keepalive: { enabled: true, hasBotToken: false, chatIds: [], proxyId: '' },
   timeouts: { api: 30000, global: 15000, searchGracePeriod: 0, streamIdle: 90000 } };
 const identity = { name: 'Fixture', userAgent: 'Fixture/1', deviceId: 'demo', deviceName: 'Living room', client: 'Client', clientVersion: '1' };
 function session(fetcher, onReset = () => {}) {
@@ -259,12 +259,12 @@ test('network capture prefill strips metadata and UA usage locks the delete acti
 test('rendered rows show health, capacity and keyboard reordering boundaries', () => {
   const markup = render(Upstreams, { filter: '全部' }, {
     upstream: [node, { ...secondNode, aggregationDisabled: true, streamingUrlStates: [{ url: 'fixture', state: 'dead' }] }],
-    'upstream-activity': { enabled: true, items: [{ serverId: 'b', status: 'due' }] }
+    'upstream-activity': { enabled: true, items: [{ serverId: 'b', keepaliveEnabled: true, keepaliveDays: 20, status: 'warning', remainingDays: 2 }] }
   });
   assert.match(markup, /2 \/ 3/);
   assert.match(markup, /0 \/ 不限/);
   assert.match(markup, /不参与聚合/);
-  assert.match(markup, /待观影/);
+  assert.match(markup, /剩.*2.*天/);
   assert.match(markup, /data-state="dead"/);
   assert.match(markup, /<button[^>]*disabled=""[^>]*>上移<\/button>/);
   assert.match(markup, /<button[^>]*disabled=""[^>]*>下移<\/button>/);
@@ -288,11 +288,14 @@ test('user rows start with the administrator and do not display plaintext creden
   assert.match(markup, /无权限/);
   assert.doesNotMatch(markup, /unused-fixture-password/);
 });
-test('settings renders stream idle and credentials are in their own dialog', () => {
+test('settings renders stream idle, telegram keepalive controls, and keeps admin credentials in their own dialog', () => {
   const markup = render(Settings, {}, { settings });
   assert.match(markup, /媒体流空闲超时/);
   assert.match(markup, /全局超时短于 API 请求超时/);
-  assert.doesNotMatch(markup, /type="password"/);
+  assert.match(markup, /Telegram 保号提醒推送/);
+  assert.match(markup, /Bot Token/);
+  assert.match(markup, /Chat ID/);
+  assert.doesNotMatch(markup, /current-password/);
   const credentials = render(Credentials, { username: 'admin' }, {});
   assert.match(credentials, /当前密码/);
   assert.match(credentials, /current-password/);

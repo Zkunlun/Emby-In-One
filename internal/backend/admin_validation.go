@@ -220,6 +220,9 @@ func validateUpstreamDraft(draft UpstreamConfig) error {
 	if draft.MaxConcurrent < 0 {
 		return &httpError{message: "maxConcurrent 不能小于 0"}
 	}
+	if draft.KeepaliveDays < 0 || (draft.KeepaliveEnabled && (draft.KeepaliveDays < keepaliveMinDays || draft.KeepaliveDays > keepaliveMaxDays)) {
+		return &httpError{message: fmt.Sprintf("开启保号提醒时，保号周期必须为 %d–%d 天", keepaliveMinDays, keepaliveMaxDays)}
+	}
 	if draft.PlaybackMode == "redirect" && strings.TrimSpace(draft.ProxyID) != "" {
 		return &httpError{message: "直连播放模式不能使用 HTTP 网络代理；请先取消网络代理，或改用代理播放模式"}
 	}
@@ -560,6 +563,12 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 		if body.MaxConcurrent != nil {
 			dst.MaxConcurrent = *body.MaxConcurrent
 		}
+		if body.KeepaliveEnabled != nil {
+			dst.KeepaliveEnabled = *body.KeepaliveEnabled
+		}
+		if body.KeepaliveDays != nil {
+			dst.KeepaliveDays = *body.KeepaliveDays
+		}
 		applyDeclaredAuthType(dst, body)
 		return
 	}
@@ -618,6 +627,12 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 	}
 	if body.MaxConcurrent != nil {
 		dst.MaxConcurrent = *body.MaxConcurrent
+	}
+	if body.KeepaliveEnabled != nil {
+		dst.KeepaliveEnabled = *body.KeepaliveEnabled
+	}
+	if body.KeepaliveDays != nil {
+		dst.KeepaliveDays = *body.KeepaliveDays
 	}
 	applyDeclaredAuthType(dst, body)
 }

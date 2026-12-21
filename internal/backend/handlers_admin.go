@@ -33,6 +33,8 @@ type adminUpstreamInput struct {
 	MaxConcurrent       *int      `json:"maxConcurrent"`
 	StreamingURL        *string   `json:"streamingUrl"`
 	StreamingURLs       *[]string `json:"streamingUrls"`
+	KeepaliveEnabled    *bool     `json:"keepaliveEnabled"`
+	KeepaliveDays       *int      `json:"keepaliveDays"`
 }
 
 type adminSettingsInput struct {
@@ -217,6 +219,8 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 			"streamingUrl":        upstream.StreamingURL,
 			"streamingUrls":       streamingURLs,
 			"streamingUrlStates":  health.streamingURLStates,
+			"keepaliveEnabled":    upstream.KeepaliveEnabled,
+			"keepaliveDays":       upstream.KeepaliveDays,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -250,6 +254,12 @@ func (a *App) handleAdminUpstreamCreate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if draft.KeepaliveEnabled && a.ActivityStore != nil {
+		if err := a.ActivityStore.EnsureBaseline(draft.ID, a.keepaliveNow().UnixMilli()); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to initialize keepalive baseline"})
+			return
+		}
+	}
 	nextCfg := cfg
 	nextCfg.Upstream = append(append([]UpstreamConfig(nil), cfg.Upstream...), draft)
 	if err := a.commitConfig(nextCfg); err != nil {
@@ -368,6 +378,14 @@ func (a *App) handleAdminUpstreamUpdate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if !existing.KeepaliveEnabled && draft.KeepaliveEnabled && a.ActivityStore != nil {
+		// Persist baseline reset BEFORE publishing KeepaliveEnabled=true so the
+		// scheduler cannot observe the enabled flag alongside a stale watch time.
+		if err := a.ActivityStore.ResetBaseline(draft.ID, a.keepaliveNow().UnixMilli()); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to reset keepalive baseline"})
+			return
+		}
+	}
 	nextCfg := cfg
 	nextCfg.Upstream = append([]UpstreamConfig(nil), cfg.Upstream...)
 	nextCfg.Upstream[index] = draft
@@ -529,6 +547,12 @@ func (a *App) handleAdminProxiesDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	nextCfg := cfg
 	nextCfg.Proxies = next
+	if nextCfg.Keepalive.ProxyID == id {
+		nextCfg.Keepalive.ProxyID = ""
+		if a.Logger != nil {
+			a.Logger.Warnf("Deleted proxy %s was bound to keepalive Telegram notifier; reset keepalive.proxyId to direct", id)
+		}
+	}
 	if err := a.commitConfig(nextCfg); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -625,7 +649,7 @@ func (a *App) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		"port":          cfg.Server.Port,
 		"playbackMode":  cfg.Playback.Mode,
 		"adminUsername": cfg.Admin.Username,
-		"keepalive":     cfg.Keepalive,
+		"keepalive":     keepaliveSettingsView(cfg.Keepalive),
 		"timeouts": map[string]any{
 			"api":                 cfg.Timeouts.API,
 			"global":              cfg.Timeouts.Global,
@@ -653,7 +677,7 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 	nextCfg := cfg
 
 	if body.Keepalive != nil {
-		if err := body.Keepalive.apply(&nextCfg.Keepalive); err != nil {
+		if err := body.Keepalive.apply(&nextCfg.Keepalive, nextCfg.Proxies); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}

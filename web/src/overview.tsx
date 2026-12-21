@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { Activity as ActivityIcon, ArrowRight, ChevronDown, ChevronUp, Database, HeartPulse, Play, RefreshCw } from 'lucide-react';
 import { Button, Empty, IconButton, Pill, Section } from './components/ui';
-import { capacityUsage, nodeKey } from './model';
+import { capacityUsage, isKeepaliveAlert, nodeKey } from './model';
 import { usePanel } from './state';
 import { Health, Keepalive, RouteMode, useUpstreamActions } from './upstreams';
 
@@ -22,8 +22,9 @@ export function Overview({ offline, upstreams, logs }: { offline: () => void; up
   const online = nodes.filter(node => node.online).length;
   const down = nodes.length - online;
   const latencies = nodes.flatMap(node => node.online && node.latencyMs != null ? [node.latencyMs] : []);
-  const dueIds = new Set(activity?.enabled ? (activity.items ?? []).filter(item => item.status === 'due').map(item => item.serverId) : []);
+  const dueIds = new Set((activity?.items ?? []).filter(item => isKeepaliveAlert(item.status)).map(item => item.serverId));
   const due = dueIds.size;
+  const anyKeepaliveEnabled = (activity?.items ?? []).some(item => item.keepaliveEnabled);
   const mappings = data.status?.idMappings;
   const recent = (data['logs?limit=500'] ?? []).filter(log => /^(WARN|ERROR)$/i.test(log.level)).slice(-4).reverse();
   const priority = (node: typeof nodes[number]) => {
@@ -43,7 +44,7 @@ export function Overview({ offline, upstreams, logs }: { offline: () => void; up
         detail={<>{down > 0 && <Pill tone="bad"><span className="mono">{down}</span> 离线</Pill>}{latencies.length > 0 && <span>均值 <span className="mono">{Math.round(latencies.reduce((sum, item) => sum + item, 0) / latencies.length)}ms</span></span>}</>}
         action={down ? offline : undefined} />
       <Metric title="活跃播放" icon={<Play />} value={playback?.count ?? '—'} detail={playback?.timeoutSeconds != null ? <>会话租期 <span className="mono">{playback.timeoutSeconds}s</span></> : '实时会话'} />
-      <Metric title="保活预警" icon={<HeartPulse />} value={activity ? due : '—'} detail={activity && <Pill tone={due ? 'warn' : activity.enabled ? 'good' : 'neutral'}>{due ? '待观影' : activity.enabled ? '无预警' : '已停用'}</Pill>} />
+      <Metric title="保活预警" icon={<HeartPulse />} value={activity ? due : '—'} detail={activity && <Pill tone={due ? 'warn' : anyKeepaliveEnabled ? 'good' : 'neutral'}>{due ? '待保号' : anyKeepaliveEnabled ? '无预警' : '未启用'}</Pill>} />
       <Metric title="ID 映射池" icon={<Database />} value={mappings?.mappingCount.toLocaleString() ?? '—'} detail={mappings && <Pill>{mappings.persistent ? 'SQLite' : 'Memory'}</Pill>} />
     </div>
     <div className="overview-grid">

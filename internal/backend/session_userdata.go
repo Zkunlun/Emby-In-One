@@ -505,7 +505,6 @@ func (a *App) handleSessionPlaying(w http.ResponseWriter, r *http.Request) {
 	// Local watch state and the lease heartbeat commit only after the upstream
 	// has confirmed the Playing event with a 2xx response.
 	a.recordSessionWatchEvent(r, virtualItemID, body, serverID, playbackWatchStarted)
-	a.notePassiveUpstreamActivity(requestContextFrom(r.Context()), serverID, "playing")
 	a.heartbeatPlaybackLease(requestContextFrom(r.Context()), serverID)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -566,7 +565,9 @@ func (a *App) handleSessionPlayingProgress(w http.ResponseWriter, r *http.Reques
 	// Local watch state and the lease heartbeat commit only after the upstream
 	// has confirmed the Progress event with a 2xx response.
 	a.recordSessionWatchEvent(r, virtualItemID, body, serverID, playbackWatchProgress)
-	a.notePassiveUpstreamActivity(requestContextFrom(r.Context()), serverID, "progress")
+	if upstreamItemID, ticks, played := sessionKeepalivePayloadFlags(body); ticks > 0 {
+		a.scheduleKeepaliveVerification(requestContextFrom(r.Context()), serverID, upstreamItemID, "verified_progress", ticks, played)
+	}
 	a.heartbeatPlaybackLease(requestContextFrom(r.Context()), serverID)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -615,12 +616,22 @@ func (a *App) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	stoppedConfirmed := true
 	if err := a.forwardNoContent(r, client, http.MethodPost, "/Sessions/Playing/Stopped", nil, body); err != nil {
+		stoppedConfirmed = false
 		if a.handleStoppedPreparationError(w, r, virtualItemID, body, serverID, playSessionID, err) {
 			return
 		}
 		if a.Logger != nil {
 			a.Logger.Warnf("Sessions/Playing/Stopped upstream error (server %s): %v", serverID, err)
+		}
+	}
+	if stoppedConfirmed {
+		failed, _ := body["Failed"].(bool)
+		if !failed {
+			if upstreamItemID, ticks, played := sessionKeepalivePayloadFlags(body); ticks > 0 || played {
+				a.scheduleKeepaliveVerification(requestContextFrom(r.Context()), serverID, upstreamItemID, "verified_stopped", ticks, played)
+			}
 		}
 	}
 	a.finalizeStoppedPlayback(r, virtualItemID, body, serverID, playSessionID)
@@ -798,8 +809,10 @@ func (a *App) handleUserPlayingItem(w http.ResponseWriter, r *http.Request, meth
 	if err == nil || kind == playbackWatchStopped {
 		a.recordLegacyWatchEvent(r, resolved.ServerID, query, kind)
 	}
-	if err == nil && kind == playbackWatchStarted {
-		a.notePassiveUpstreamActivity(requestContextFrom(r.Context()), resolved.ServerID, "playing")
+	if err == nil && kind == playbackWatchStopped {
+		if ticks := legacyKeepalivePositionTicks(query); ticks > 0 {
+			a.scheduleKeepaliveVerification(requestContextFrom(r.Context()), resolved.ServerID, resolved.OriginalID, "verified_stopped", ticks, false)
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -48,11 +48,14 @@ export interface Upstream extends CustomFields {
   streamingUrl?: string;
   streamingUrls?: string[] | null;
   streamingUrlStates?: { url: string; state: 'alive' | 'dead' | 'unknown' }[];
+  keepaliveEnabled?: boolean;
+  keepaliveDays?: number;
 }
 export type UpstreamForm = {
   name: string; url: string; authType: 'apiKey' | 'password'; username: string; password: string; apiKey: string;
   playbackMode: PlaybackMode; proxyId: string | null; spoofClient: Spoof; residentProfileId: string; followRedirects: boolean;
   aggregationDisabled: boolean; priorityMetadata: boolean; maxConcurrent: string; streamingUrlsText: string;
+  keepaliveEnabled: boolean; keepaliveDays: string;
 } & Required<CustomFields>;
 
 export function upstreamForm(source?: Upstream): UpstreamForm {
@@ -64,6 +67,8 @@ export function upstreamForm(source?: Upstream): UpstreamForm {
     followRedirects: source?.followRedirects ?? true, aggregationDisabled: source?.aggregationDisabled ?? false,
     priorityMetadata: source?.priorityMetadata ?? false, maxConcurrent: String(source?.maxConcurrent ?? 0),
     streamingUrlsText: (source?.streamingUrls?.length ? source.streamingUrls : source?.streamingUrl ? [source.streamingUrl] : []).join('\n'),
+    keepaliveEnabled: source?.keepaliveEnabled ?? false,
+    keepaliveDays: source?.keepaliveDays && source.keepaliveDays > 0 ? String(source.keepaliveDays) : '',
     customUserAgent: source?.customUserAgent ?? '', customClient: source?.customClient ?? '',
     customClientVersion: source?.customClientVersion ?? '', customDeviceName: source?.customDeviceName ?? '',
     customDeviceId: source?.customDeviceId ?? ''
@@ -74,9 +79,16 @@ export function withPlayback(form: UpstreamForm, playbackMode: PlaybackMode) {
   return { ...form, playbackMode, proxyId: proxyDisabled(playbackMode) ? null : form.proxyId };
 }
 export function upstreamPayload(form: UpstreamForm, profiles: UAProfile[]) {
-  const { streamingUrlsText, maxConcurrent, proxyId, ...fields } = form;
+  const { streamingUrlsText, maxConcurrent, proxyId, keepaliveEnabled, keepaliveDays, ...fields } = form;
   if (!fields.name.trim() || !fields.url.trim()) throw new Error('请填写节点名称与 URL。');
   if (!/^\d+$/.test(maxConcurrent) || !Number.isSafeInteger(Number(maxConcurrent))) throw new Error('同播数量限制必须为非负整数，0 表示不限。');
+  const parsedKeepaliveDays = keepaliveDays.trim() === '' ? 0 : Number(keepaliveDays);
+  if (keepaliveEnabled && (!/^\d+$/.test(keepaliveDays.trim()) || parsedKeepaliveDays < 1 || parsedKeepaliveDays > 365)) {
+    throw new Error('开启保号提醒时，保号周期必须为 1–365 的整数天。');
+  }
+  if (!keepaliveEnabled && keepaliveDays.trim() !== '' && (!/^\d+$/.test(keepaliveDays.trim()) || parsedKeepaliveDays < 0 || parsedKeepaliveDays > 365)) {
+    throw new Error('保号周期必须为 0–365 的整数天。');
+  }
   if (fields.authType === 'password' && !fields.username.trim()) throw new Error('请填写上游账号用户名。');
   if (fields.authType === 'apiKey' && !fields.apiKey.trim()) throw new Error('请填写 API Key。');
   if (fields.spoofClient === 'resident' && !profiles.some(profile => profile.id === fields.residentProfileId)) {
@@ -89,6 +101,8 @@ export function upstreamPayload(form: UpstreamForm, profiles: UAProfile[]) {
     apiKey: fields.authType === 'apiKey' ? fields.apiKey : '',
     proxyId: proxyDisabled(fields.playbackMode) ? '' : proxyId ?? '',
     maxConcurrent: Number(maxConcurrent),
+    keepaliveEnabled,
+    keepaliveDays: parsedKeepaliveDays,
     streamingUrls: streamingUrlsText.split(/[\n,]/).map(value => value.trim()).filter(Boolean)
   };
 }
@@ -124,8 +138,22 @@ export interface Playback {
     client?: string; deviceName?: string; itemId?: string; itemTitle?: string; provisional?: boolean; startedAt?: string;
   }[] | null;
 }
-export interface ActivityItem { serverId: string; status: 'due' | 'healthy' | 'unknown' | 'disabled'; idleDays?: number | null }
-export interface Activity { enabled: boolean; items: ActivityItem[] | null }
+export type KeepaliveStatus = 'healthy' | 'warning' | 'today' | 'expired' | 'unknown' | 'disabled';
+export interface ActivityItem {
+  serverId: string;
+  status: KeepaliveStatus;
+  keepaliveEnabled?: boolean;
+  keepaliveDays?: number;
+  lastWatchAt?: string | null;
+  baselineAt?: string | null;
+  idleDays?: number | null;
+  remainingDays?: number | null;
+}
+export interface Activity { enabled: boolean; lastRemindedDate?: string; items: ActivityItem[] | null }
+export const isKeepaliveAlert = (status?: KeepaliveStatus) => status === 'warning' || status === 'today' || status === 'expired';
+export function parseChatIdsText(text: string) {
+  return Array.from(new Set(text.split(/[\s,;]+/).map(item => item.trim()).filter(Boolean)));
+}
 export interface Identity { userAgent: string; client: string; clientVersion: string; deviceName: string; deviceId: string }
 export interface UAProfile extends Identity { id: string; name: string; usedBy?: { serverId: string; serverName: string }[] | null }
 export interface Proxy { id: string; name: string; url: string }
@@ -158,11 +186,18 @@ export function userPayload(form: ReturnType<typeof userForm>, editing: boolean,
     ...(hiddenLibraries ? { hiddenLibraries } : {})
   };
 }
+export interface KeepaliveSettings {
+  enabled: boolean;
+  hasBotToken: boolean;
+  botTokenMasked?: string;
+  chatIds: string[];
+  proxyId?: string;
+}
 export interface Settings {
   serverName: string;
   adminUsername: string;
   playbackMode: 'proxy' | 'redirect';
-  keepalive: { enabled: boolean; thresholdDays: number };
+  keepalive: KeepaliveSettings;
   timeouts: Record<string, number>;
 }
 export interface Log { timestamp: string; level: string; message: string }
