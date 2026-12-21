@@ -403,6 +403,103 @@ func (p *UpstreamPool) Reload(cfg Config) {
 	p.triggerStreamProbe()
 }
 
+// ReplaceUpstream updates or appends a single upstream client while keeping all
+// unrelated clients intact (same pointer, session, and active requests).
+// When validated is non-nil it is published directly with its authenticated
+// session so no second login or offline window occurs.
+func (p *UpstreamPool) ReplaceUpstream(cfg Config, targetID string, validated *UpstreamClient) {
+	p.mu.RLock()
+	oldByID := make(map[string]*UpstreamClient, len(p.clients))
+	for _, c := range p.clients {
+		if c != nil && c.ID != "" {
+			oldByID[c.ID] = c
+		}
+	}
+	p.mu.RUnlock()
+
+	clients := make([]*UpstreamClient, 0, len(cfg.Upstream))
+	var retiredOld *UpstreamClient
+	for i, upstream := range cfg.Upstream {
+		if upstream.ID != targetID {
+			if existing, ok := oldByID[upstream.ID]; ok {
+				clients = append(clients, existing)
+				continue
+			}
+			fallback := newUpstreamClient(cfg, upstream, i, p.logger, p.uaLibrary)
+			fallback.onAuthError = p.handleUpstreamAuthError
+			fallback.onUserIDChanged = p.refreshUserIDSnapshot
+			clients = append(clients, fallback)
+			continue
+		}
+
+		old := oldByID[upstream.ID]
+		var target *UpstreamClient
+		if validated != nil {
+			target = validated
+			target.ServerIndex = i
+		} else {
+			target = newUpstreamClient(cfg, upstream, i, p.logger, p.uaLibrary)
+		}
+		target.onAuthError = p.handleUpstreamAuthError
+		target.onUserIDChanged = p.refreshUserIDSnapshot
+		if old != nil {
+			if validated == nil {
+				target.inheritAuthRetry(old)
+			}
+			if old.carryKey() == target.carryKey() {
+				old.mu.RLock()
+				if validated == nil {
+					target.AccessToken = old.AccessToken
+					target.UserID = old.UserID
+					target.Online = old.Online
+					target.LastError = old.LastError
+					target.healthSample = old.healthSample
+				}
+				for _, base := range target.StreamBaseURLs {
+					if health, exists := old.streamHealth[base]; exists {
+						target.streamHealth[base] = health
+					}
+				}
+				old.mu.RUnlock()
+			}
+			retiredOld = old
+		}
+		clients = append(clients, target)
+	}
+
+	p.mu.Lock()
+	if p.identity == nil {
+		p.identity = activeIdentityService()
+	}
+	p.clients = clients
+	p.mu.Unlock()
+	p.refreshUserIDSnapshot()
+
+	if retiredOld != nil {
+		retiredOld.mu.Lock()
+		retiredOld.retired = true
+		retiredOld.AccessToken, retiredOld.UserID, retiredOld.Online = "", "", false
+		retiredOld.mu.Unlock()
+
+		stillInUse := make(map[http.RoundTripper]bool, len(clients))
+		for _, client := range clients {
+			stillInUse[client.transport] = true
+		}
+		if retiredOld.streamTransport != nil && retiredOld.streamTransport != http.RoundTripper(sharedStreamTransport) && retiredOld.streamTransport != retiredOld.transport {
+			if closer, ok := retiredOld.streamTransport.(interface{ CloseIdleConnections() }); ok {
+				closer.CloseIdleConnections()
+			}
+		}
+		if retiredOld.transport != nil && retiredOld.transport != sharedTransport && !stillInUse[retiredOld.transport] {
+			if closer, ok := retiredOld.transport.(interface{ CloseIdleConnections() }); ok {
+				closer.CloseIdleConnections()
+			}
+		}
+	}
+
+	p.triggerStreamProbe()
+}
+
 func (p *UpstreamPool) handleUpstreamAuthError(c *UpstreamClient, observation uint64) {
 	if !c.beginAuthRecovery(observation, c.loginRetryNow()) {
 		return

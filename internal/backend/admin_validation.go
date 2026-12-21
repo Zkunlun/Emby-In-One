@@ -245,6 +245,7 @@ func validateUpstreamDraft(draft UpstreamConfig) error {
 type upstreamValidationResult struct {
 	Online  bool
 	Warning string
+	Client  *UpstreamClient
 }
 
 const passthroughDeferredWarning = "透传模式上游已保存，但当前没有可用的客户端身份信息，登录将稍后自动重试"
@@ -292,7 +293,7 @@ func (a *App) validateUpstreamConnectivity(cfg Config, draft UpstreamConfig, ind
 	client.Login(context.Background(), reqCtx, a.Identity)
 	snapshot := client.snapshot()
 	if snapshot.Online && snapshot.AccessToken != "" && snapshot.UserID != "" {
-		return withRedirectWarning(draft, upstreamValidationResult{Online: true}), nil
+		return withRedirectWarning(draft, upstreamValidationResult{Online: true, Client: client}), nil
 	}
 	if draft.SpoofClient == "passthrough" {
 		if shouldDeferPassthroughValidation(snapshot.LastError) {

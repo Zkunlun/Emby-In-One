@@ -262,7 +262,7 @@ func (a *App) handleAdminUpstreamCreate(w http.ResponseWriter, r *http.Request) 
 	}
 	nextCfg := cfg
 	nextCfg.Upstream = append(append([]UpstreamConfig(nil), cfg.Upstream...), draft)
-	if err := a.commitConfig(nextCfg); err != nil {
+	if err := a.commitConfigForUpstream(nextCfg, draft.ID, validation.Client); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
@@ -389,7 +389,7 @@ func (a *App) handleAdminUpstreamUpdate(w http.ResponseWriter, r *http.Request) 
 	nextCfg := cfg
 	nextCfg.Upstream = append([]UpstreamConfig(nil), cfg.Upstream...)
 	nextCfg.Upstream[index] = draft
-	if err := a.commitConfig(nextCfg); err != nil {
+	if err := a.commitConfigForUpstream(nextCfg, draft.ID, validation.Client); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
@@ -1050,6 +1050,29 @@ func (a *App) commitConfig(nextCfg Config) error {
 // re-login would only interrupt upstreams that are working.
 func (a *App) commitConfigSettingsOnly(nextCfg Config) error {
 	return a.commitConfigFull(nextCfg, false)
+}
+
+// commitConfigForUpstream saves config and swaps only the target upstream
+// client (publishing its already-validated authenticated session directly) so
+// unrelated upstreams keep their exact client instance, sessions, and in-flight
+// requests untouched.
+func (a *App) commitConfigForUpstream(nextCfg Config, targetID string, validated *UpstreamClient) error {
+	a.watchLifecycleMu.Lock()
+	defer a.watchLifecycleMu.Unlock()
+	if a.lifecyclePending {
+		if err := a.recoverWatchLifecycleLocked(); err != nil {
+			return err
+		}
+	}
+	previous := a.ConfigStore.Snapshot()
+	a.ConfigStore.Replace(nextCfg)
+	if err := a.ConfigStore.Save(); err != nil {
+		a.ConfigStore.Replace(previous)
+		return err
+	}
+	a.publishConfiguredSourcesLocked(nextCfg)
+	a.Upstream.ReplaceUpstream(nextCfg, targetID, validated)
+	return nil
 }
 
 // commitConfigFull writes the new config and rebuilds the upstream pool.
