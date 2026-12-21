@@ -1,5 +1,32 @@
 # Emby-In-One 更新日志
 
+## V1.5.2
+
+发布日期：以 GitHub Release 页面为准（V1.5.2）
+
+> 修复在管理界面删除高重合上游节点时因逐行 SQLite 清理、共享合并组重复重写与默认 2 MB 缓存导致服务假死近一分钟（DMIT 实测 `57.8s`）的问题，并将删除路径对齐 `V1.5.1` 定向摘除单客户端，避免无关上游全量重载与重连。
+
+### 性能与架构修复
+
+- **预编译语句复用与消除重复写入**：
+  - `applyServerCleanupSQL` 先规划合并组变更，跳过 `mergeManagedIDs`（存活合并组 canonical 与 alias）在映射主循环中的重复 SQL 改写；对非合并保留条目，若主实例未变且无额外失效源剪枝，跳过逐行 SQL 写入；其余场景统一复用 `prepare` / `reset` 语句句柄。
+  - 新增 `IDStore.writeMergeRemovalForSourceSQL`（保留 `writeMergeRemovalSQL` 兼容包装）：单条主键前缀 `DELETE FROM media_merge_members WHERE server_id = ?` 清理全部被删源成员；快速路径原地 `UPDATE media_merge_groups` 快照，跳过未变更的别名/成员写入与未变主实例的路由改写；回退路径复用全部预编译语句。
+  - `cloneMergeGroup` 改为显式深拷贝（移除热路径 JSON 编解码克隆），`mergeGroupInstances` 改为 O(n) 去重并复用实例切片；`publishMergeRemovalLocked` 同步清理 `mergeState.Items` 空桶。
+- **SQLite 缓存与索引补齐**：
+  - 连接初始化增加 `PRAGMA cache_size = -65536;`（上限 64 MiB，按需分配），缓解大库（~300 MB）删除事务页抖动。
+  - 新增 `idx_additional_server`（`id_additional_instances(server_id)`）与 `idx_watch_series_virtual`（`user_watch_progress(series_virtual_id)`），使相关删除与观看进度迁移命中索引（`MULTI-INDEX OR`）。
+- **定向摘除单客户端（对齐 `V1.5.1`）**：
+  - 新增 `UpstreamPool.RemoveUpstream` 替代删除路径中的全量 `Reload`，保留其余上游 `*UpstreamClient` 实例、会话、连接池与健康巡检定时器；在 `p.mu.Lock()` 内原子更新 `ServerIndex` 与 `p.clients`。
+  - `serverIndexValue()` 改为受 `c.mu.RLock()` 保护；`refreshUserIDSnapshot` 在 `p.mu.RLock()` 内原子校验代数并发布快照；管理列表优先按稳定 `upstream.ID` 匹配；`handleAdminUpstreamReconnect` 仅在无稳定 ID 时才允许按 `index` 回退。
+
+### 一致性与自愈
+
+- 启动加载 `id_additional_instances` 与合并组时记录重复行与 persisted-only 路由不一致（`RoutingMismatch` / `RoutingMismatchSources`，不阻断启动）；删除相关上游时自动绕过快速路径执行全量重写自愈，提交后清除标记。
+- 空移除计划组显式将 canonical 与全部 alias 纳入 `removedVirtualIDs` 去重删除，防止孤立映射与观看记录残留；合并组写入移至 `user_watch_progress` 迁移之前，并补齐过期第三方源观看定位符迁移（保留合法副源记录）。
+- 新增/补强 13 项跨服共享删除、自愈、回滚、恢复、并发隔离与 SQLite 查询计划回归测试（4k 共享合并组 + 2k 独立 + 1k 单源夹具非 `-race` 约 `371ms`）。
+
+---
+
 ## V1.5.1
 
 发布日期：以 GitHub Release 页面为准（V1.5.1）
