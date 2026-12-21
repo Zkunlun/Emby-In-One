@@ -1,5 +1,20 @@
 # Emby-In-One 更新日志
 
+## V1.5.1
+
+发布日期：以 GitHub Release 页面为准（V1.5.1）
+
+> 修复编辑或新增单个上游节点时触发全量 `LoginAll()` 导致其他上游频繁收到登录提醒、并在重载期间打断在途请求的问题。
+
+### 修复
+
+- **定向替换目标上游客户端（`UpstreamPool.ReplaceUpstream`）**：新增/编辑单个上游时，原样保留所有其他上游的 `*UpstreamClient` 实例、会话与在途请求（零重登、零退役、零打断）。
+- **直接复用验证通过的认证会话**：`validateUpstreamConnectivity` 返回已登录的目标 `Client`，`ReplaceUpstream` 直接将其上线发布，避免编辑自身时产生“先离线再异步重登”的二次登录与竞态窗口；HTTP 响应中的 `online` 状态立即准确。
+- **保护退避与 passthrough 延迟场景**：仅在未完成新验证（`validated == nil`）且 `carryKey` 一致时沿用旧会话与失败退避；验证通过的新会话不再继承旧失败退避，避免抑制后续异常恢复；发布后立即触发 `triggerStreamProbe()` 刷新新线路状态。
+- 新增回归测试 `TestAdminUpstreamUpdateAndCreateOnlyReloginTarget`，覆盖编辑/新增隔离、原指针在途请求存活、退避清理与延迟场景会话保留。
+
+---
+
 ## V1.5.0
 
 发布日期：以 GitHub Release 页面为准（V1.5.0）
