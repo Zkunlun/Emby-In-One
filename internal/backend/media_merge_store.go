@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -70,29 +72,77 @@ type mergeStoreState struct {
 	// Work is a derived lookup index only. The persisted group snapshots remain
 	// authoritative and every candidate found here is revalidated by merge policy.
 	Work map[string]map[string]bool
+	// RoutingMismatch tracks canonical group IDs whose persisted id_mappings or
+	// id_additional_instances rows disagreed with the snapshot at load time.
+	// Groups in this set bypass the delete fast path and force a full SQL rewrite.
+	RoutingMismatch map[string]bool
+	// RoutingMismatchSources maps canonical group IDs with a routing mismatch to
+	// every server ID observed in their mismatched persisted routing rows, so
+	// deleting a source present only in persisted routing still repairs it.
+	RoutingMismatchSources map[string]map[string]bool
 }
 
 func emptyMergeStoreState() mergeStoreState {
 	return mergeStoreState{
 		Groups: map[string]*mergeStoredGroup{}, Owners: map[mergeMemberKey]string{},
 		Aliases: map[string]string{}, Items: map[mergeItemKey]map[string]bool{},
-		Work: map[string]map[string]bool{},
+		Work:                   map[string]map[string]bool{},
+		RoutingMismatch:        map[string]bool{},
+		RoutingMismatchSources: map[string]map[string]bool{},
 	}
 }
 
+func cloneMergeMember(member mergeStoredMember) mergeStoredMember {
+	copy := member
+	copy.Identity = cloneMergeIdentity(member.Identity)
+	if member.Parent != nil {
+		parent := *member.Parent
+		parent.Identity = cloneMergeIdentity(member.Parent.Identity)
+		copy.Parent = &parent
+	}
+	return copy
+}
+
 func cloneMergeGroup(group *mergeStoredGroup) *mergeStoredGroup {
-	data, _ := json.Marshal(group)
-	var copy mergeStoredGroup
-	_ = json.Unmarshal(data, &copy)
+	if group == nil {
+		return nil
+	}
+	copy := *group
+	if group.Members != nil {
+		copy.Members = make([]mergeStoredMember, len(group.Members))
+		for i, member := range group.Members {
+			copy.Members[i] = cloneMergeMember(member)
+		}
+	}
+	copy.LegacyItems = slices.Clone(group.LegacyItems)
+	copy.Aliases = slices.Clone(group.Aliases)
+	if group.Proofs != nil {
+		copy.Proofs = make([]mergeStoredProof, len(group.Proofs))
+		for i, proof := range group.Proofs {
+			copy.Proofs[i] = mergeStoredProof{
+				Left:          cloneMergeMember(proof.Left),
+				Right:         cloneMergeMember(proof.Right),
+				ParentGroupID: proof.ParentGroupID,
+				Policy:        proof.Policy,
+			}
+		}
+	}
+	if group.LegacyVersions != nil {
+		copy.LegacyVersions = make([]mergeLegacyVersions, len(group.LegacyVersions))
+		for i, version := range group.LegacyVersions {
+			copy.LegacyVersions[i] = mergeLegacyVersions{
+				ServerID:  version.ServerID,
+				ItemID:    version.ItemID,
+				SourceIDs: slices.Clone(version.SourceIDs),
+			}
+		}
+	}
 	return &copy
 }
 
 func cloneMergeIdentity(identity mergeIdentity) mergeIdentity {
 	copy := identity
-	copy.ProviderIDs = make(map[string]string, len(identity.ProviderIDs))
-	for key, value := range identity.ProviderIDs {
-		copy.ProviderIDs[key] = value
-	}
+	copy.ProviderIDs = maps.Clone(identity.ProviderIDs)
 	return copy
 }
 
@@ -211,7 +261,7 @@ CREATE TABLE IF NOT EXISTS media_merge_aliases (
 	})
 }
 
-func (s *IDStore) loadMergeGroupsLocked() error {
+func (s *IDStore) loadMergeGroupsLocked(duplicateRoutingIDs map[string]bool) error {
 	next := emptyMergeStoreState()
 	stmt, err := s.db.prepare(`SELECT virtual_id, snapshot FROM media_merge_groups ORDER BY virtual_id`)
 	if err != nil {
@@ -312,11 +362,88 @@ func (s *IDStore) loadMergeGroupsLocked() error {
 	if aliasCount != len(next.Aliases) {
 		return errors.New("merge alias index incomplete")
 	}
+	recordMismatch := func(groupID string, entry *idEntry) {
+		next.RoutingMismatch[groupID] = true
+		if entry == nil {
+			return
+		}
+		sources := next.RoutingMismatchSources[groupID]
+		if sources == nil {
+			sources = map[string]bool{}
+			next.RoutingMismatchSources[groupID] = sources
+		}
+		if entry.ServerID != "" {
+			sources[entry.ServerID] = true
+		}
+		for _, inst := range entry.OtherInstances {
+			if inst.ServerID != "" {
+				sources[inst.ServerID] = true
+			}
+		}
+	}
+	groupInstances := make(map[string][]AdditionalInstance, len(next.Groups))
+	for id, group := range next.Groups {
+		expected := mergeGroupInstances(group)
+		groupInstances[id] = expected
+		if !routingMatchesInstances(s.virtualToOriginal[id], duplicateRoutingIDs[id], expected) {
+			recordMismatch(id, s.virtualToOriginal[id])
+		}
+		for _, alias := range group.Aliases {
+			if !routingMatchesInstances(s.virtualToOriginal[alias], duplicateRoutingIDs[alias], expected) {
+				recordMismatch(id, s.virtualToOriginal[alias])
+			}
+		}
+	}
 	s.mergeState = next
-	for _, group := range next.Groups {
-		s.projectMergeGroupLocked(group)
+	for id, group := range next.Groups {
+		s.projectMergeGroupInstancesLocked(group, groupInstances[id])
 	}
 	return nil
+}
+
+func routingMatchesInstances(entry *idEntry, duplicate bool, expected []AdditionalInstance) bool {
+	if entry == nil || duplicate || len(expected) == 0 {
+		return false
+	}
+	if entry.OriginalID != expected[0].OriginalID || entry.ServerID != expected[0].ServerID {
+		return false
+	}
+	wantSecondary := expected[1:]
+	if len(entry.OtherInstances) != len(wantSecondary) {
+		return false
+	}
+	if len(wantSecondary) == 0 {
+		return true
+	}
+	if len(wantSecondary) <= 8 {
+		for _, want := range wantSecondary {
+			found := false
+			for _, got := range entry.OtherInstances {
+				if got == want {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+	wantSet := make(map[AdditionalInstance]struct{}, len(wantSecondary))
+	for _, want := range wantSecondary {
+		wantSet[want] = struct{}{}
+	}
+	if len(wantSet) != len(wantSecondary) {
+		return false
+	}
+	for _, got := range entry.OtherInstances {
+		if _, ok := wantSet[got]; !ok {
+			return false
+		}
+		delete(wantSet, got)
+	}
+	return len(wantSet) == 0
 }
 
 func validStoredMergeGroup(group *mergeStoredGroup) bool {
@@ -366,7 +493,34 @@ func (s *IDStore) storedMergeGroupLocked(id string) *mergeStoredGroup {
 }
 
 func mergeGroupInstances(group *mergeStoredGroup) []AdditionalInstance {
-	result := append([]AdditionalInstance(nil), group.LegacyItems...)
+	if group == nil {
+		return nil
+	}
+	total := len(group.LegacyItems) + len(group.Members)
+	if total == 0 {
+		return nil
+	}
+	result := make([]AdditionalInstance, 0, total)
+	if total > 8 {
+		seen := make(map[AdditionalInstance]struct{}, total)
+		for _, item := range group.LegacyItems {
+			if _, ok := seen[item]; !ok {
+				seen[item] = struct{}{}
+				result = append(result, item)
+			}
+		}
+		for _, member := range group.Members {
+			inst := AdditionalInstance{OriginalID: member.Ref.ItemID, ServerID: member.Ref.ServerID}
+			if _, ok := seen[inst]; !ok {
+				seen[inst] = struct{}{}
+				result = append(result, inst)
+			}
+		}
+		return result
+	}
+	for _, item := range group.LegacyItems {
+		result = appendIfMissing(result, item)
+	}
 	for _, member := range group.Members {
 		result = appendIfMissing(result, AdditionalInstance{OriginalID: member.Ref.ItemID, ServerID: member.Ref.ServerID})
 	}
@@ -374,7 +528,10 @@ func mergeGroupInstances(group *mergeStoredGroup) []AdditionalInstance {
 }
 
 func (s *IDStore) projectMergeGroupLocked(group *mergeStoredGroup) {
-	instances := mergeGroupInstances(group)
+	s.projectMergeGroupInstancesLocked(group, mergeGroupInstances(group))
+}
+
+func (s *IDStore) projectMergeGroupInstancesLocked(group *mergeStoredGroup, instances []AdditionalInstance) {
 	for _, id := range append([]string{group.VirtualID}, group.Aliases...) {
 		if len(instances) == 0 {
 			delete(s.virtualToOriginal, id)
@@ -711,7 +868,13 @@ func (s *IDStore) writeMergeGroupSQL(group *mergeStoredGroup, absorbed []string)
 }
 
 func (s *IDStore) publishMergeGroupLocked(group *mergeStoredGroup, absorbed []string) {
+	s.publishMergeGroupInstancesLocked(group, absorbed, mergeGroupInstances(group))
+}
+
+func (s *IDStore) publishMergeGroupInstancesLocked(group *mergeStoredGroup, absorbed []string, instances []AdditionalInstance) {
 	for _, id := range append([]string{group.VirtualID}, absorbed...) {
+		delete(s.mergeState.RoutingMismatch, id)
+		delete(s.mergeState.RoutingMismatchSources, id)
 		if old := s.mergeState.Groups[id]; old != nil {
 			removeMergeGroupWorkIndex(&s.mergeState, old)
 			for _, member := range old.Members {
@@ -757,7 +920,7 @@ func (s *IDStore) publishMergeGroupLocked(group *mergeStoredGroup, absorbed []st
 	for _, alias := range copy.Aliases {
 		s.mergeState.Aliases[alias] = copy.VirtualID
 	}
-	s.projectMergeGroupLocked(copy)
+	s.projectMergeGroupInstancesLocked(copy, instances)
 	// Exact members have no unqualified raw index; legacy indices are unchanged.
 	// Full rebuilding is needed only at load/removal, not per discovered version.
 }
@@ -790,6 +953,9 @@ func (s *IDStore) planMergeSourceRemovalLocked(serverID string, allowed map[stri
 					break
 				}
 			}
+		}
+		if !touched && s.mergeState.RoutingMismatchSources[existing.VirtualID][serverID] {
+			touched = true
 		}
 		if !touched {
 			continue
@@ -825,15 +991,179 @@ func (s *IDStore) planMergeSourceRemovalLocked(serverID string, allowed map[stri
 }
 
 func (s *IDStore) writeMergeRemovalSQL(changes []*mergeStoredGroup) error {
+	return s.writeMergeRemovalForSourceSQL(changes, "", nil)
+}
+
+func (s *IDStore) writeMergeRemovalForSourceSQL(changes []*mergeStoredGroup, removedServerID string, allowed map[string]bool) error {
+	if len(changes) == 0 {
+		return nil
+	}
+	if removedServerID != "" {
+		if err := s.db.execParams(`DELETE FROM media_merge_members WHERE server_id = ?`, removedServerID); err != nil {
+			return err
+		}
+	}
+
+	var (
+		updGroupStmt      *sqliteStmt
+		delMembersStmt    *sqliteStmt
+		delAliasesStmt    *sqliteStmt
+		delGroupStmt      *sqliteStmt
+		insGroupStmt      *sqliteStmt
+		insMemberStmt     *sqliteStmt
+		insAliasStmt      *sqliteStmt
+		upsertMappingStmt *sqliteStmt
+		delAddStmt        *sqliteStmt
+		insAddStmt        *sqliteStmt
+	)
+	finalizeAll := func() {
+		for _, stmt := range []*sqliteStmt{
+			updGroupStmt,
+			delMembersStmt,
+			delAliasesStmt,
+			delGroupStmt,
+			insGroupStmt,
+			insMemberStmt,
+			insAliasStmt,
+			upsertMappingStmt,
+			delAddStmt,
+			insAddStmt,
+		} {
+			if stmt != nil {
+				stmt.finalize()
+			}
+		}
+	}
+	defer finalizeAll()
+
+	prepareOnce := func(slot **sqliteStmt, query string) (*sqliteStmt, error) {
+		if *slot != nil {
+			return *slot, nil
+		}
+		stmt, err := s.db.prepare(query)
+		if err != nil {
+			return nil, err
+		}
+		*slot = stmt
+		return stmt, nil
+	}
+	execStmt := func(slot **sqliteStmt, query string, args ...any) error {
+		stmt, err := prepareOnce(slot, query)
+		if err != nil {
+			return err
+		}
+		return execPreparedStmt(stmt, args...)
+	}
+
+	writeRouting := func(group *mergeStoredGroup, instances []AdditionalInstance) error {
+		if len(instances) == 0 {
+			return errors.New("merge group has no routing locator")
+		}
+		for _, id := range append([]string{group.VirtualID}, group.Aliases...) {
+			if err := execStmt(&upsertMappingStmt, `INSERT INTO id_mappings(virtual_id, original_id, server_id) VALUES(?, ?, ?)
+ ON CONFLICT(virtual_id) DO UPDATE SET original_id=excluded.original_id, server_id=excluded.server_id`,
+				id, instances[0].OriginalID, instances[0].ServerID); err != nil {
+				return err
+			}
+			if err := execStmt(&delAddStmt, `DELETE FROM id_additional_instances WHERE virtual_id = ?`, id); err != nil {
+				return err
+			}
+			for _, instance := range instances[1:] {
+				if err := execStmt(&insAddStmt, `INSERT INTO id_additional_instances(virtual_id, original_id, server_id) VALUES(?, ?, ?)`,
+					id, instance.OriginalID, instance.ServerID); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
 	var removedIDs []string
 	for _, group := range changes {
-		if len(mergeGroupInstances(group)) != 0 {
-			if err := s.writeMergeGroupSQL(group, nil); err != nil {
+		newInstances := mergeGroupInstances(group)
+		if len(newInstances) == 0 {
+			removedIDs = append(removedIDs, group.VirtualID)
+			continue
+		}
+
+		old := s.mergeState.Groups[group.VirtualID]
+		useFastPath := false
+		if removedServerID != "" && old != nil && !s.mergeState.RoutingMismatch[group.VirtualID] {
+			extraSourceRemoved := false
+			if allowed != nil {
+				for _, member := range old.Members {
+					if member.Ref.ServerID != removedServerID && !allowed[member.Ref.ServerID] {
+						extraSourceRemoved = true
+						break
+					}
+				}
+				if !extraSourceRemoved {
+					for _, item := range old.LegacyItems {
+						if item.ServerID != removedServerID && !allowed[item.ServerID] {
+							extraSourceRemoved = true
+							break
+						}
+					}
+				}
+				if !extraSourceRemoved {
+					for _, capture := range old.LegacyVersions {
+						if capture.ServerID != removedServerID && !allowed[capture.ServerID] {
+							extraSourceRemoved = true
+							break
+						}
+					}
+				}
+			}
+			useFastPath = !extraSourceRemoved
+		}
+
+		data, err := json.Marshal(group)
+		if err != nil {
+			return err
+		}
+
+		if useFastPath {
+			if err := execStmt(&updGroupStmt, `UPDATE media_merge_groups SET snapshot = ? WHERE virtual_id = ?`,
+				string(data), group.VirtualID); err != nil {
 				return err
+			}
+			oldInstances := mergeGroupInstances(old)
+			if len(oldInstances) == 0 || oldInstances[0] != newInstances[0] {
+				if err := writeRouting(group, newInstances); err != nil {
+					return err
+				}
 			}
 			continue
 		}
-		removedIDs = append(removedIDs, group.VirtualID)
+
+		if err := execStmt(&delMembersStmt, `DELETE FROM media_merge_members WHERE virtual_id = ?`, group.VirtualID); err != nil {
+			return err
+		}
+		if err := execStmt(&delAliasesStmt, `DELETE FROM media_merge_aliases WHERE virtual_id = ?`, group.VirtualID); err != nil {
+			return err
+		}
+		if err := execStmt(&delGroupStmt, `DELETE FROM media_merge_groups WHERE virtual_id = ?`, group.VirtualID); err != nil {
+			return err
+		}
+		if err := execStmt(&insGroupStmt, `INSERT INTO media_merge_groups(virtual_id, snapshot) VALUES(?, ?)`,
+			group.VirtualID, string(data)); err != nil {
+			return err
+		}
+		for _, member := range group.Members {
+			if err := execStmt(&insMemberStmt, `INSERT INTO media_merge_members(server_id, item_id, source_id, virtual_id) VALUES(?, ?, ?, ?)`,
+				member.Ref.ServerID, member.Ref.ItemID, member.Ref.MediaSourceID, group.VirtualID); err != nil {
+				return err
+			}
+		}
+		for _, alias := range group.Aliases {
+			if err := execStmt(&insAliasStmt, `INSERT INTO media_merge_aliases(alias_id, virtual_id) VALUES(?, ?)`,
+				alias, group.VirtualID); err != nil {
+				return err
+			}
+		}
+		if err := writeRouting(group, newInstances); err != nil {
+			return err
+		}
 	}
 	if len(removedIDs) == 0 {
 		return nil
@@ -854,20 +1184,28 @@ func (s *IDStore) publishMergeRemovalLocked(changes []*mergeStoredGroup) {
 	for _, group := range changes {
 		old := s.mergeState.Groups[group.VirtualID]
 		if old == nil {
+			delete(s.mergeState.RoutingMismatch, group.VirtualID)
+			delete(s.mergeState.RoutingMismatchSources, group.VirtualID)
 			continue
 		}
 		removeMergeGroupWorkIndex(&s.mergeState, old)
 		for _, member := range old.Members {
 			key := mergeRefKey(member.Ref)
 			delete(s.mergeState.Owners, key)
-			delete(s.mergeState.Items[mergeItemKey{key.ServerID, key.ItemID}], old.VirtualID)
+			itemKey := mergeItemKey{key.ServerID, key.ItemID}
+			delete(s.mergeState.Items[itemKey], old.VirtualID)
+			if len(s.mergeState.Items[itemKey]) == 0 {
+				delete(s.mergeState.Items, itemKey)
+			}
 		}
 		for _, alias := range old.Aliases {
 			delete(s.mergeState.Aliases, alias)
 		}
 		delete(s.mergeState.Groups, old.VirtualID)
-		if len(mergeGroupInstances(group)) != 0 {
-			s.publishMergeGroupLocked(group, nil)
+		delete(s.mergeState.RoutingMismatch, old.VirtualID)
+		delete(s.mergeState.RoutingMismatchSources, old.VirtualID)
+		if instances := mergeGroupInstances(group); len(instances) != 0 {
+			s.publishMergeGroupInstancesLocked(group, nil, instances)
 		}
 	}
 	s.rebuildIndexesLocked()

@@ -68,7 +68,7 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		upstream = append(upstream, map[string]any{
 			"id":                  client.ID,
-			"index":               client.ServerIndex,
+			"index":               client.serverIndexValue(),
 			"name":                client.Name,
 			"url":                 sanitizeUpstreamURL(client.BaseURL),
 			"online":              health.online,
@@ -159,9 +159,13 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	cfg := a.ConfigStore.Snapshot()
 	clients := a.Upstream.Clients()
+	clientsByID := make(map[string]*UpstreamClient, len(clients))
 	clientsByIndex := make(map[int]*UpstreamClient, len(clients))
 	for _, client := range clients {
-		clientsByIndex[client.ServerIndex] = client
+		if client.ID != "" {
+			clientsByID[client.ID] = client
+		}
+		clientsByIndex[client.serverIndexValue()] = client
 	}
 	assignedUsers := map[string]int{}
 	if a.UserStore != nil {
@@ -180,7 +184,12 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 			apiKey = upstream.APIKey
 		}
 		streamingURLs := append([]string(nil), upstream.StreamingURLs...)
-		client := clientsByIndex[index]
+		var client *UpstreamClient
+		if upstream.ID != "" {
+			client = clientsByID[upstream.ID]
+		} else {
+			client = clientsByIndex[index]
+		}
 		var health upstreamHealthSnapshot
 		if client != nil && client.ID != upstream.ID {
 			// Preserve the index-based online field while a reload publishes its pool.
@@ -473,8 +482,7 @@ func (a *App) handleAdminUpstreamReconnect(w http.ResponseWriter, r *http.Reques
 	var client *UpstreamClient
 	if existing.ID != "" {
 		client = a.Upstream.ReconnectByID(existing.ID)
-	}
-	if client == nil {
+	} else {
 		client = a.Upstream.Reconnect(index)
 	}
 	if client == nil {

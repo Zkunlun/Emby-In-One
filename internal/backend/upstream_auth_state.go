@@ -30,9 +30,12 @@ func (c *UpstreamClient) clientUserID() string {
 	return c.UserID
 }
 
-// serverIndexValue returns the upstream's configured index. ServerIndex is set
-// once at construction and never mutated, so no lock is needed.
+// serverIndexValue returns the upstream's configured index under RLock.
+// RemoveUpstream updates surviving clients' ServerIndex when another upstream
+// is deleted.
 func (c *UpstreamClient) serverIndexValue() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.ServerIndex
 }
 

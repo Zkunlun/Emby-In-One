@@ -85,19 +85,33 @@ func newStreamHTTPClient(rt http.RoundTripper, followRedirects bool) *http.Clien
 }
 
 func (p *UpstreamPool) refreshUserIDSnapshot() {
-	p.mu.RLock()
-	clients := append([]*UpstreamClient(nil), p.clients...)
-	p.mu.RUnlock()
-	out := make(map[string]string, len(clients))
-	for _, client := range clients {
-		if client == nil {
+	p.snapshotMu.Lock()
+	defer p.snapshotMu.Unlock()
+	for {
+		p.mu.RLock()
+		gen := p.clientsGen
+		clients := append([]*UpstreamClient(nil), p.clients...)
+		p.mu.RUnlock()
+
+		out := make(map[string]string, len(clients))
+		for _, client := range clients {
+			if client == nil {
+				continue
+			}
+			if userID := client.clientUserID(); userID != "" && client.ID != "" {
+				out[client.ID] = userID
+			}
+		}
+
+		p.mu.RLock()
+		if p.clientsGen != gen {
+			p.mu.RUnlock()
 			continue
 		}
-		if userID := client.clientUserID(); userID != "" && client.ID != "" {
-			out[client.ID] = userID
-		}
+		p.userIDs.Store(&out)
+		p.mu.RUnlock()
+		return
 	}
-	p.userIDs.Store(&out)
 }
 
 // upstreamUserIDsSnapshot returns the shared immutable map; callers must not
@@ -241,12 +255,16 @@ type UpstreamClient struct {
 }
 
 type UpstreamPool struct {
-	mu        sync.RWMutex
-	clients   []*UpstreamClient
-	logger    *Logger
-	identity  *ClientIdentityService
-	uaLibrary *UALibrary
-	health    *healthCheckRunner
+	mu         sync.RWMutex
+	clients    []*UpstreamClient
+	clientsGen uint64 // Bumped under mu whenever clients changes.
+	logger     *Logger
+	identity   *ClientIdentityService
+	uaLibrary  *UALibrary
+	health     *healthCheckRunner
+	// snapshotMu serializes userIDs collection and publication so an older
+	// refresh cannot overwrite a newer snapshot. Lock order: snapshotMu -> mu -> c.mu.
+	snapshotMu sync.Mutex
 	// userIDs is an immutable server-ID -> real upstream user-ID snapshot. It is
 	// replaced (never mutated) whenever the client set or a client's UserID
 	// changes, so hot paths can read it without locking or copying the pool.
@@ -357,6 +375,7 @@ func (p *UpstreamPool) Reload(cfg Config) {
 		p.identity = activeIdentityService()
 	}
 	p.clients = clients
+	p.clientsGen++
 	p.mu.Unlock()
 	p.refreshUserIDSnapshot()
 
@@ -472,6 +491,7 @@ func (p *UpstreamPool) ReplaceUpstream(cfg Config, targetID string, validated *U
 		p.identity = activeIdentityService()
 	}
 	p.clients = clients
+	p.clientsGen++
 	p.mu.Unlock()
 	p.refreshUserIDSnapshot()
 
@@ -498,6 +518,75 @@ func (p *UpstreamPool) ReplaceUpstream(cfg Config, targetID string, validated *U
 	}
 
 	p.triggerStreamProbe()
+}
+
+// RemoveUpstream removes a single upstream client while keeping all surviving
+// clients intact (same pointer, session, transports, stream health, and active
+// requests) without restarting health checks.
+func (p *UpstreamPool) RemoveUpstream(cfg Config, removedID string) {
+	p.mu.RLock()
+	oldByID := make(map[string]*UpstreamClient, len(p.clients))
+	for _, c := range p.clients {
+		if c != nil && c.ID != "" {
+			oldByID[c.ID] = c
+		}
+	}
+	var retiredOld *UpstreamClient
+	if removedID != "" {
+		retiredOld = oldByID[removedID]
+	}
+	p.mu.RUnlock()
+
+	clients := make([]*UpstreamClient, 0, len(cfg.Upstream))
+	for i, upstream := range cfg.Upstream {
+		if removedID != "" && upstream.ID == removedID {
+			continue
+		}
+		if existing, ok := oldByID[upstream.ID]; ok {
+			clients = append(clients, existing)
+			continue
+		}
+		fallback := newUpstreamClient(cfg, upstream, i, p.logger, p.uaLibrary)
+		fallback.onAuthError = p.handleUpstreamAuthError
+		fallback.onUserIDChanged = p.refreshUserIDSnapshot
+		clients = append(clients, fallback)
+	}
+
+	p.mu.Lock()
+	if p.identity == nil {
+		p.identity = activeIdentityService()
+	}
+	for i, client := range clients {
+		client.mu.Lock()
+		client.ServerIndex = i
+		client.mu.Unlock()
+	}
+	p.clients = clients
+	p.clientsGen++
+	p.mu.Unlock()
+	p.refreshUserIDSnapshot()
+
+	if retiredOld != nil {
+		retiredOld.mu.Lock()
+		retiredOld.retired = true
+		retiredOld.AccessToken, retiredOld.UserID, retiredOld.Online = "", "", false
+		retiredOld.mu.Unlock()
+
+		stillInUse := make(map[http.RoundTripper]bool, len(clients))
+		for _, client := range clients {
+			stillInUse[client.transport] = true
+		}
+		if retiredOld.streamTransport != nil && retiredOld.streamTransport != http.RoundTripper(sharedStreamTransport) && retiredOld.streamTransport != retiredOld.transport {
+			if closer, ok := retiredOld.streamTransport.(interface{ CloseIdleConnections() }); ok {
+				closer.CloseIdleConnections()
+			}
+		}
+		if retiredOld.transport != nil && retiredOld.transport != sharedTransport && !stillInUse[retiredOld.transport] {
+			if closer, ok := retiredOld.transport.(interface{ CloseIdleConnections() }); ok {
+				closer.CloseIdleConnections()
+			}
+		}
+	}
 }
 
 func (p *UpstreamPool) handleUpstreamAuthError(c *UpstreamClient, observation uint64) {

@@ -100,6 +100,7 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -65536;
         CREATE TABLE IF NOT EXISTS id_mappings (
             virtual_id TEXT PRIMARY KEY,
             original_id TEXT NOT NULL,
@@ -113,6 +114,7 @@ func NewIDStore(dataDir string, logger *Logger, upstreamIDs ...string) (*IDStore
             UNIQUE(virtual_id, original_id, server_id)
         );
         CREATE INDEX IF NOT EXISTS idx_additional_virtual ON id_additional_instances(virtual_id);
+        CREATE INDEX IF NOT EXISTS idx_additional_server ON id_additional_instances(server_id);
     `); err != nil {
 		_ = closeSQLite(db)
 		return nil, err
@@ -173,6 +175,7 @@ func (s *IDStore) load() error {
 		s.originalToVirtual[compositeKey(originalID, serverID)] = virtualID
 	}
 
+	var duplicateRoutingIDs map[string]bool
 	addStmt, err := s.db.prepare(`SELECT virtual_id, original_id, server_id FROM id_additional_instances`)
 	if err != nil {
 		return err
@@ -190,11 +193,20 @@ func (s *IDStore) load() error {
 		originalID := addStmt.columnText(1)
 		serverID := addStmt.columnText(2)
 		if entry, ok := s.virtualToOriginal[virtualID]; ok {
-			entry.OtherInstances = appendIfMissing(entry.OtherInstances, AdditionalInstance{OriginalID: originalID, ServerID: serverID})
+			candidate := AdditionalInstance{OriginalID: originalID, ServerID: serverID}
+			beforeLen := len(entry.OtherInstances)
+			isPrimaryDup := entry.OriginalID == originalID && entry.ServerID == serverID
+			entry.OtherInstances = appendIfMissing(entry.OtherInstances, candidate)
+			if isPrimaryDup || len(entry.OtherInstances) == beforeLen {
+				if duplicateRoutingIDs == nil {
+					duplicateRoutingIDs = map[string]bool{}
+				}
+				duplicateRoutingIDs[virtualID] = true
+			}
 			s.originalToVirtual[compositeKey(originalID, serverID)] = virtualID
 		}
 	}
-	if err := s.loadMergeGroupsLocked(); err != nil {
+	if err := s.loadMergeGroupsLocked(duplicateRoutingIDs); err != nil {
 		return err
 	}
 	s.rebuildIndexesLocked()

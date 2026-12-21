@@ -155,23 +155,102 @@ func (a *App) applyServerCleanupMemoryLocked(plan *serverCleanupMemoryPlan) {
 	a.IDStore.publishMergeRemovalLocked(plan.mergeChanges)
 }
 
+func execPreparedStmt(stmt *sqliteStmt, args ...any) error {
+	if err := stmt.reset(); err != nil {
+		return err
+	}
+	if err := stmt.bindAll(args...); err != nil {
+		return err
+	}
+	_, err := stmt.step()
+	return err
+}
+
 func (a *App) applyServerCleanupSQL(db *sqliteDB, op watchCleanupOperation) (*serverCleanupMemoryPlan, error) {
 	allowed := configuredSourceIDs(a.ConfigStore.Snapshot())
 	affected := make(map[string]bool)
+	removedSet := make(map[string]bool)
 	var removedVirtualIDs []string
+	markRemoved := func(id string) {
+		affected[id] = true
+		if !removedSet[id] {
+			removedSet[id] = true
+			removedVirtualIDs = append(removedVirtualIDs, id)
+		}
+	}
+
+	// Plan merge removals before the virtualToOriginal SQL loop so surviving
+	// merge-managed IDs (canonical + aliases) are written once by
+	// writeMergeRemovalForSourceSQL instead of twice, and empty removal plans
+	// drop canonical + alias mappings and watch rows even if their persisted
+	// routing only referenced an unconfigured source.
+	mergeChanges := a.IDStore.planMergeSourceRemovalLocked(op.Target, allowed)
+	mergeManagedIDs := make(map[string]struct{})
+	for _, group := range mergeChanges {
+		if len(mergeGroupInstances(group)) == 0 {
+			markRemoved(group.VirtualID)
+			for _, alias := range group.Aliases {
+				markRemoved(alias)
+			}
+			continue
+		}
+		mergeManagedIDs[group.VirtualID] = struct{}{}
+		for _, alias := range group.Aliases {
+			mergeManagedIDs[alias] = struct{}{}
+		}
+	}
+
+	var (
+		updateMappingStmt *sqliteStmt
+		delAdditionalStmt *sqliteStmt
+		insAdditionalStmt *sqliteStmt
+	)
+	defer func() {
+		if updateMappingStmt != nil {
+			updateMappingStmt.finalize()
+		}
+		if delAdditionalStmt != nil {
+			delAdditionalStmt.finalize()
+		}
+		if insAdditionalStmt != nil {
+			insAdditionalStmt.finalize()
+		}
+	}()
+	prepareOnce := func(slot **sqliteStmt, query string) (*sqliteStmt, error) {
+		if *slot != nil {
+			return *slot, nil
+		}
+		stmt, err := db.prepare(query)
+		if err != nil {
+			return nil, err
+		}
+		*slot = stmt
+		return stmt, nil
+	}
+
 	updatedEntries := make(map[string]*idEntry)
 	// The in-memory mappings are the committed snapshot while these locks are held.
 	for virtualID, entry := range a.IDStore.virtualToOriginal {
+		if removedSet[virtualID] {
+			continue
+		}
 		instances := append([]AdditionalInstance{{OriginalID: entry.OriginalID, ServerID: entry.ServerID}}, entry.OtherInstances...)
 		remaining := make([]AdditionalInstance, 0, len(instances))
 		touched := false
+		extraChanged := false
 		for _, instance := range instances {
 			if instance.ServerID == op.Target {
 				touched = true
 				continue
 			}
+			beforeLen := len(remaining)
 			if allowed[instance.ServerID] && instance.OriginalID != "" {
 				remaining = appendIfMissing(remaining, instance)
+				if len(remaining) == beforeLen {
+					extraChanged = true
+				}
+			} else {
+				extraChanged = true
 			}
 		}
 		if !touched {
@@ -179,7 +258,7 @@ func (a *App) applyServerCleanupSQL(db *sqliteDB, op watchCleanupOperation) (*se
 		}
 		affected[virtualID] = true
 		if len(remaining) == 0 {
-			removedVirtualIDs = append(removedVirtualIDs, virtualID)
+			markRemoved(virtualID)
 			continue
 		}
 		primary := remaining[0]
@@ -188,16 +267,37 @@ func (a *App) applyServerCleanupSQL(db *sqliteDB, op watchCleanupOperation) (*se
 		nextEntry.ServerID = primary.ServerID
 		nextEntry.OtherInstances = append([]AdditionalInstance(nil), remaining[1:]...)
 		updatedEntries[virtualID] = &nextEntry
-		if err := db.execParams(`UPDATE id_mappings SET original_id = ?, server_id = ? WHERE virtual_id = ?`,
-			primary.OriginalID, primary.ServerID, virtualID); err != nil {
+		if _, managed := mergeManagedIDs[virtualID]; managed {
+			continue
+		}
+		primaryChanged := primary.OriginalID != entry.OriginalID || primary.ServerID != entry.ServerID
+		if !primaryChanged && !extraChanged {
+			// Only op.Target was removed from OtherInstances; the single
+			// DELETE FROM id_additional_instances WHERE server_id = ? handles it.
+			continue
+		}
+		if primaryChanged {
+			stmt, err := prepareOnce(&updateMappingStmt, `UPDATE id_mappings SET original_id = ?, server_id = ? WHERE virtual_id = ?`)
+			if err != nil {
+				return nil, err
+			}
+			if err := execPreparedStmt(stmt, primary.OriginalID, primary.ServerID, virtualID); err != nil {
+				return nil, err
+			}
+		}
+		stmt, err := prepareOnce(&delAdditionalStmt, `DELETE FROM id_additional_instances WHERE virtual_id = ?`)
+		if err != nil {
 			return nil, err
 		}
-		if err := db.execParams(`DELETE FROM id_additional_instances WHERE virtual_id = ?`, virtualID); err != nil {
+		if err := execPreparedStmt(stmt, virtualID); err != nil {
 			return nil, err
 		}
 		for _, instance := range remaining[1:] {
-			if err := db.execParams(`INSERT INTO id_additional_instances (virtual_id, original_id, server_id) VALUES (?, ?, ?)`,
-				virtualID, instance.OriginalID, instance.ServerID); err != nil {
+			insStmt, err := prepareOnce(&insAdditionalStmt, `INSERT INTO id_additional_instances (virtual_id, original_id, server_id) VALUES (?, ?, ?)`)
+			if err != nil {
+				return nil, err
+			}
+			if err := execPreparedStmt(insStmt, virtualID, instance.OriginalID, instance.ServerID); err != nil {
 				return nil, err
 			}
 		}
@@ -214,6 +314,11 @@ func (a *App) applyServerCleanupSQL(db *sqliteDB, op watchCleanupOperation) (*se
 			return nil, err
 		}
 	}
+	// Apply merge removals before updating user_watch_progress so progress rows
+	// observe the final promoted id_mappings / id_additional_instances.
+	if err := a.IDStore.writeMergeRemovalForSourceSQL(mergeChanges, op.Target, allowed); err != nil {
+		return nil, err
+	}
 	// Include rows whose last playback used A even when A was a secondary instance.
 	if err := db.execParams(`DELETE FROM user_watch_progress WHERE server_id = ?
  AND NOT EXISTS (SELECT 1 FROM id_mappings m WHERE m.virtual_id = virtual_item_id)`, op.Target); err != nil {
@@ -227,11 +332,30 @@ func (a *App) applyServerCleanupSQL(db *sqliteDB, op watchCleanupOperation) (*se
 		return nil, err
 	}
 	// Both a migrated film and a removed/promoted series can change a locator.
-	// Group the same update across affected IDs: the SQL result is unchanged but
-	// the statement count no longer grows linearly with the number of mappings.
+	// Include surviving merge-managed IDs (canonical + aliases) even when
+	// op.Target only appeared in LegacyVersions or mismatched persisted routing,
+	// so stale third-source watch rows are migrated to the surviving primary
+	// while valid secondary-source watch rows are preserved.
+	for id := range mergeManagedIDs {
+		affected[id] = true
+	}
 	ids := make([]string, 0, len(affected))
 	for virtualID := range affected {
 		ids = append(ids, virtualID)
+	}
+	if err := execLifecycleIDBatches(db, ids, `UPDATE user_watch_progress SET
+   server_id = (SELECT m.server_id FROM id_mappings m WHERE m.virtual_id = user_watch_progress.virtual_item_id),
+   original_item_id = (SELECT m.original_id FROM id_mappings m WHERE m.virtual_id = user_watch_progress.virtual_item_id),
+   runtime_ticks = 0, series_original_id = ''
+   WHERE virtual_item_id IN ({ids})
+    AND EXISTS (SELECT 1 FROM id_mappings m WHERE m.virtual_id = user_watch_progress.virtual_item_id)
+    AND NOT EXISTS (SELECT 1 FROM (
+     SELECT virtual_id, server_id, original_id FROM id_mappings
+     UNION ALL SELECT virtual_id, server_id, original_id FROM id_additional_instances
+    ) i WHERE i.virtual_id = user_watch_progress.virtual_item_id
+     AND i.server_id = user_watch_progress.server_id
+     AND i.original_id = user_watch_progress.original_item_id)`, 1); err != nil {
+		return nil, err
 	}
 	if err := execLifecycleIDBatches(db, ids, `UPDATE user_watch_progress SET series_original_id = COALESCE(
    (SELECT original_id FROM (
@@ -257,10 +381,6 @@ func (a *App) applyServerCleanupSQL(db *sqliteDB, op watchCleanupOperation) (*se
 		if err := db.execParams(query, op.Target); err != nil {
 			return nil, err
 		}
-	}
-	mergeChanges := a.IDStore.planMergeSourceRemovalLocked(op.Target, allowed)
-	if err := a.IDStore.writeMergeRemovalSQL(mergeChanges); err != nil {
-		return nil, err
 	}
 	if a.clientPreferences != nil {
 		hasPrefs, err := a.clientPreferences.hasRowsLocked()
@@ -453,7 +573,7 @@ func (a *App) deleteUpstreamLifecycleLocked(next Config, source UpstreamConfig) 
 	a.lifecyclePending = true
 	a.publishConfiguredSourcesLocked(next)
 	if a.Upstream != nil {
-		a.Upstream.Reload(next)
+		a.Upstream.RemoveUpstream(next, source.ID)
 	}
 	if err := a.finishCleanupLocked(op); err != nil {
 		return fmt.Errorf("configuration removal committed; cleanup pending: %w", err)

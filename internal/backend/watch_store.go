@@ -106,6 +106,7 @@ func NewWatchStore(db *sqliteDB, logger *Logger) (*WatchStore, error) {
 			CREATE INDEX IF NOT EXISTS idx_watch_user_series_nextup ON user_watch_progress(proxy_user_id, series_virtual_id, item_type, parent_index_number DESC, index_number DESC);
 			CREATE INDEX IF NOT EXISTS idx_watch_user_type_series_ep ON user_watch_progress(proxy_user_id, item_type, series_name, parent_index_number DESC, index_number DESC);
 			CREATE INDEX IF NOT EXISTS idx_watch_virtual_item ON user_watch_progress(virtual_item_id);
+			CREATE INDEX IF NOT EXISTS idx_watch_series_virtual ON user_watch_progress(series_virtual_id);
 			CREATE INDEX IF NOT EXISTS idx_media_merge_aliases_virtual ON media_merge_aliases(virtual_id);
 		`)
 	}); err != nil {
