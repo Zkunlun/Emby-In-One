@@ -1,5 +1,26 @@
 # Emby-In-One 更新日志
 
+## V1.5.0
+
+发布日期：以 GitHub Release 页面为准（V1.5.0）
+
+> 新增**上游保号提醒（Telegram）**功能：支持每个上游独立配置保号开关与保号周期、管理面板直接配置 Telegram `Bot Token` 与多目标 `Chat ID`、绕过本地 `WatchStore` 直查上游 `UserData` 确认有效观影进度，并在每天北京时间 21:00 合并推送临期/今日到期/已过期提醒（仅监测与提醒，绝不操作上游在线状态、启停或删除）。
+
+### 新增功能
+
+- **每上游独立保号规则**：删除全局默认 `thresholdDays`（7 天）；旧版 `config.yaml` 中的 `keepalive.thresholdDays` 解析时静默忽略，升级无缝启动。添加与编辑上游节点时均支持独立开启 `keepaliveEnabled` 并设置 `keepaliveDays`（1–365 天）；现有上游默认关闭，由管理员按需编辑开启。
+- **管理面板 Telegram 推送配置**：在「设置 → Telegram 保号提醒推送」中直接填写总开关、`Bot Token`（API 永不回显明文，仅返回 `hasBotToken` 与掩码 `botTokenMasked`，留空保留原值、支持 `clearBotToken` 清空，强制格式校验并严格脱敏日志与错误）、多目标 `Chat ID`（用户/群组/频道）、可选复用现有网络代理（删除绑定代理自动清空 `keepalive.proxyId`）及「发送测试消息」按钮（`POST /admin/api/keepalive/test`）。
+- **严格保号判定（直查上游 `UserData`）**：移除 `stream` / `redirect` / `playing` 宽泛触发，仅在客户端上报并获上游 2xx 确认的 `Progress` / `Stopped`（含旧版 `PlayingItems` 与 `/Delete` 兼容接口）后，异步节流直查上游 `GET /Users/{uid}/Items/{itemId}?Fields=UserData`（绕过本地 `WatchStore` 覆盖）。要求 `LastPlayedDate` 处于时钟偏差窗口内且严格新于既有记录；无 `LastPlayedDate` 时要求显式前置观测且 `ticks` 严格递增或 `Played` 从 `false → true`。按尝试时间限流（`Progress` 5 分钟、`Stopped` 1 分钟），慢速 `Progress` 期间队列保留最新 `Stopped`；同时提供带二次确认的手动「标记已保号」（`POST /admin/api/upstream/{id}/keepalive-reset`）。
+- **固定北京时间 21:00 合并提醒**：独立后台协程每 10 分钟巡检，固定 `UTC+8`（不依赖宿主机 `tzdata`）`21:00–21:59` 窗口内将临期（剩余 ≤ 3 天）、今日到期（剩 0 天）及已过期 `X` 天的已启用上游合并为 1 条纯文本 TG 消息；无预警静默、逐目标即时落库送达状态（失败目标仅补发未送达者，不重发已送达者），64 KiB 响应读取上限并显式校验 JSON 解码；即使全局推送总开关关闭，已开启保号的上游仍持续验证并记录观影时间。
+
+### 升级兼容与安全
+
+- 启动时幂等为 `upstream_watch_activity` 增加 `baseline_at` 列，并清理旧版未验证事件行（`last_event_kind NOT LIKE 'verified_%'`）；新增 `keepalive_reminder_state` 存储 `last_reminded_date` 与逐目标送达状态。
+- 开启保号时先持久化 `EnsureBaseline` / `ResetBaseline` 再发布配置，避免与调度器竞态误报；`watchLifecycleMu.RLock()` 保护快照与基准初始化；`stopKeepaliveWorkers()` 在关闭 SQLite 前统一取消并等待验证与调度协程退出。
+- 前端预编译产物 `public/admin.js` 已同步更新，严格 CSP 无退化。
+
+---
+
 ## V1.4.25
 
 发布日期：以 GitHub Release 页面为准（V1.4.25）
