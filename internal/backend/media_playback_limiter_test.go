@@ -1,7 +1,9 @@
 package backend
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -104,6 +106,96 @@ func TestPlaybackInfoSuccessKeepsPlaybackLease(t *testing.T) {
 		}
 		if got := app.PlaybackLimiter.CountForServer(serverID); got != 1 {
 			t.Fatalf("CountForServer = %d, want 1 while a stream is active", got)
+		}
+	})
+}
+
+func TestStreamFailureReleasesMatchingPlaybackLease(t *testing.T) {
+	const device, upstreamSession = "stream-device", "upstream-session"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok-a", "User": map[string]any{"Id": "user-a"}})
+		case "/Items/item-a/PlaybackInfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaSources":  []map[string]any{{"Id": "ms-1", "Container": "mp4"}},
+				"PlaySessionId": upstreamSession,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	withTempAppConfig(t, playbackLimiterConfig(upstream.URL), func(app *App, handler http.Handler) {
+		userToken := createRegularUser(t, handler)
+		userID := app.Auth.ValidateToken(userToken).UserID
+		client := app.Upstream.GetClient(0)
+		itemID := app.IDStore.GetOrCreateVirtualID("item-a", client.ID)
+		for _, tc := range []struct {
+			name, method, rest string
+			status, wantLeases int
+			wantCode           int
+			refreshLease       bool
+			canceled           bool
+		}{
+			{"unauthorized", http.MethodGet, "stream.mp4", http.StatusUnauthorized, 0, http.StatusUnauthorized, false, false},
+			{"range not satisfiable", http.MethodGet, "stream.mp4", http.StatusRequestedRangeNotSatisfiable, 1, http.StatusRequestedRangeNotSatisfiable, false, false},
+			{"complete", http.MethodGet, "stream.mp4", http.StatusOK, 1, http.StatusOK, false, false},
+			{"partial", http.MethodGet, "stream.mp4", http.StatusPartialContent, 1, http.StatusPartialContent, false, false},
+			{"new revision", http.MethodGet, "stream.mp4", http.StatusUnauthorized, 1, http.StatusUnauthorized, true, false},
+			{"head", http.MethodHead, "stream.mp4", http.StatusUnauthorized, 1, http.StatusUnauthorized, false, false},
+			{"subtitle", http.MethodGet, "Subtitles/0/Stream.srt", http.StatusUnauthorized, 1, http.StatusUnauthorized, false, false},
+			{"context canceled", http.MethodGet, "stream.mp4", 0, 1, http.StatusOK, false, true},
+			{"transport failure", http.MethodGet, "stream.mp4", http.StatusBadGateway, 0, http.StatusBadGateway, false, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				info := httptest.NewRequest(http.MethodGet, "/Items/"+itemID+"/PlaybackInfo", nil)
+				info.Header.Set("X-Emby-Token", userToken)
+				info.Header.Set("X-Emby-Device-Id", device)
+				rr := httptest.NewRecorder()
+				handler.ServeHTTP(rr, info)
+				if rr.Code != http.StatusOK {
+					t.Fatalf("PlaybackInfo status = %d, body=%s", rr.Code, rr.Body.String())
+				}
+				var playback struct{ PlaySessionId string }
+				if err := json.Unmarshal(rr.Body.Bytes(), &playback); err != nil {
+					t.Fatal(err)
+				}
+				if playback.PlaySessionId == "" || playback.PlaySessionId == upstreamSession ||
+					app.PlaybackLimiter.PlaybackRevision(userID, client.ID, device, itemID, upstreamSession) == 0 {
+					t.Fatal("PlaybackInfo did not return a virtual session and commit the upstream session to the lease")
+				}
+
+				calls := 0
+				transport := phase7BRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					calls++
+					if req.URL.Query().Get("PlaySessionId") != upstreamSession {
+						t.Error("stream request lost its translated PlaySessionId")
+					}
+					if tc.refreshLease && !app.PlaybackLimiter.Reserve(userID, client.ID, device, itemID, upstreamSession).Allowed {
+						t.Fatal("could not refresh the lease while the stream was in flight")
+					}
+					if tc.canceled {
+						return nil, context.Canceled
+					}
+					if tc.status == http.StatusBadGateway {
+						return nil, errors.New("fixture transport failure")
+					}
+					return &http.Response{Request: req, StatusCode: tc.status, Body: http.NoBody}, nil
+				})
+				client.streamHTTPClient = newStreamHTTPClient(transport, true)
+				stream := httptest.NewRequest(tc.method, "/Videos/"+itemID+"/"+tc.rest+"?PlaySessionId="+playback.PlaySessionId, nil)
+				stream.Header = info.Header.Clone()
+				rr = httptest.NewRecorder()
+				handler.ServeHTTP(rr, stream)
+				if rr.Code != tc.wantCode || calls != 1 {
+					t.Fatalf("stream status = %d after %d upstream calls, want %d after one call", rr.Code, calls, tc.wantCode)
+				}
+				if got := app.PlaybackLimiter.CountForServer(client.ID); got != tc.wantLeases {
+					t.Fatalf("live leases = %d, want %d", got, tc.wantLeases)
+				}
+			})
 		}
 	})
 }

@@ -182,12 +182,28 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 			r.Header.Get("Range"), r.Header.Get("Accept"), r.Header.Get("Accept-Encoding"))
 	}
 
-	// A watchdog belongs to the request and its current lease revision. Capture
-	// both before network I/O, so a later seek or playback can replace the lease.
+	// Capture the main stream's lease before network I/O so a failed request
+	// cannot release a newer playback revision.
 	streamCtx := r.Context()
 	var cancelStream context.CancelFunc
 	var limiterUserID, deviceID, playSessionID string
 	var leaseRev uint64
+	mainStream := isPassivePlaybackStream(r, upstreamPath)
+	if mainStream {
+		if userID, applies := a.playbackLimiterKey(reqCtx, client.ID); applies {
+			limiterUserID = userID
+			deviceID = playbackDeviceID(reqCtx)
+			// Stream routing has translated the client-facing session ID.
+			playSessionID = query.Get("PlaySessionId")
+			leaseRev = a.PlaybackLimiter.PlaybackRevision(limiterUserID, client.ID, deviceID, virtualItemID, playSessionID)
+		}
+	}
+	releaseLease := func() {
+		if leaseRev != 0 {
+			a.PlaybackLimiter.StopPlaybackRevision(limiterUserID, client.ID, deviceID, virtualItemID, playSessionID, leaseRev)
+		}
+	}
+
 	idleMillis := client.timeouts.StreamIdle
 	if idleMillis <= 0 {
 		idleMillis = a.ConfigStore.Snapshot().Timeouts.StreamIdle
@@ -195,18 +211,15 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 	if idleMillis > 0 && r.Method != http.MethodHead {
 		streamCtx, cancelStream = context.WithCancel(streamCtx)
 		defer cancelStream()
-		if userID, applies := a.playbackLimiterKey(reqCtx, client.ID); applies {
-			limiterUserID = userID
-			deviceID = playbackDeviceID(reqCtx)
-			playSessionID = query.Get("PlaySessionId")
-			leaseRev = a.PlaybackLimiter.PlaybackRevision(limiterUserID, client.ID, deviceID, virtualItemID, playSessionID)
-		}
 	}
 
 	resp, err := client.StreamWithMethod(streamCtx, reqCtx, a.Identity, r.Method, upstreamPath, query, streamRequestHeaders(r))
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return // client disconnected or timed out — not a server error
+		}
+		if _, preparationFailed := asPreparationError(err); !preparationFailed {
+			releaseLease()
 		}
 		if a.Logger != nil {
 			a.Logger.Errorf("Stream error: itemId=%s upstream=%s: %s", virtualItemID, upstreamPath, redactURLInError(err))
@@ -215,6 +228,9 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		releaseLease()
+	}
 
 	if !a.isServerAllowed(reqCtx, client.ID) {
 		writeMediaSelectionError(w, errMediaAccessDenied)
@@ -229,7 +245,7 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 		return
 	}
 
-	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && isPassivePlaybackStream(r, upstreamPath) {
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && mainStream {
 		a.notePassiveUpstreamActivity(reqCtx, client.ID, "stream")
 	}
 
@@ -244,9 +260,7 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 				if a.Logger != nil {
 					a.Logger.Warnf("Stream read idle timeout: itemId=%s server=%s", virtualItemID, client.ID)
 				}
-				if leaseRev != 0 {
-					a.PlaybackLimiter.StopPlaybackRevision(limiterUserID, client.ID, deviceID, virtualItemID, playSessionID, leaseRev)
-				}
+				releaseLease()
 			}
 		}()
 		bodyReader = watchdog
@@ -478,13 +492,41 @@ func (a *App) resolvePlaySessionID(query url.Values) (string, bool) {
 	return resolved.ServerID, true
 }
 
-// streamRequestHeaders forwards the client headers needed for seeking and
-// partial content.
+// streamRequestHeaders forwards end-to-end client headers while leaving hop-by-hop,
+// ingress-proxy, browser-origin, identity, and credential headers to the upstream
+// request builder.
 func streamRequestHeaders(r *http.Request) http.Header {
+	excluded := map[string]bool{
+		"Connection": true, "Keep-Alive": true, "Proxy-Connection": true,
+		"Te": true, "Trailer": true, "Transfer-Encoding": true, "Upgrade": true,
+		"Host": true, "Content-Length": true, "Cookie": true,
+		"Forwarded": true, "X-Forwarded-For": true, "X-Forwarded-Host": true,
+		"X-Forwarded-Proto": true, "X-Real-Ip": true,
+		"Origin": true, "Referer": true,
+		"User-Agent": true, "X-Emby-Client": true, "X-Emby-Client-Version": true,
+		"X-Emby-Device-Name": true, "X-Emby-Device-Id": true,
+		"X-Emby-Token": true, "X-Mediabrowser-Token": true, "X-Emby-Authorization": true,
+		"Authorization": true, "Proxy-Authorization": true,
+	}
+	for name, values := range r.Header {
+		if strings.EqualFold(name, "Connection") {
+			for _, value := range values {
+				for _, token := range strings.Split(value, ",") {
+					if token = strings.TrimSpace(token); token != "" {
+						excluded[http.CanonicalHeaderKey(token)] = true
+					}
+				}
+			}
+		}
+	}
+
 	headers := http.Header{}
-	for _, name := range []string{"Range", "Accept", "Accept-Encoding", "Accept-Language"} {
-		if value := r.Header.Get(name); value != "" {
-			headers.Set(name, value)
+	for name, values := range r.Header {
+		if excluded[http.CanonicalHeaderKey(name)] {
+			continue
+		}
+		for _, value := range values {
+			headers.Add(name, value)
 		}
 	}
 	return headers

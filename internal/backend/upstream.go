@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,7 +81,7 @@ func deriveStreamTransport(api http.RoundTripper) http.RoundTripper {
 }
 
 func newStreamHTTPClient(rt http.RoundTripper, followRedirects bool) *http.Client {
-	return &http.Client{Transport: rt, Timeout: 0, CheckRedirect: redirectPolicy(followRedirects)}
+	return &http.Client{Transport: rt, Timeout: 0, CheckRedirect: streamRedirectPolicy(followRedirects)}
 }
 
 func (p *UpstreamPool) refreshUserIDSnapshot() {
@@ -1188,12 +1189,37 @@ func (c *UpstreamClient) StreamWithMethod(ctx context.Context, reqCtx *RequestCo
 	headers := c.identityHeaders(reqCtx, identity)
 	for _, extra := range extraHeaders {
 		for key, values := range extra {
-			for _, v := range values {
-				headers.Set(key, v)
+			if len(values) > 0 {
+				headers[http.CanonicalHeaderKey(key)] = slices.Clone(values)
 			}
 		}
 	}
 	return c.doRequest(ctx, reqCtx, method, path, params, nil, headers, true)
+}
+
+func streamRedirectPolicy(follow bool) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if !follow {
+			return errUpstreamRedirectNotFollowed
+		}
+		if err := checkHTTPRedirect(req, via); err != nil {
+			return err
+		}
+		if err := upstreamSSRFPolicy.checkURLTarget(req.Context(), req.URL); err != nil {
+			return err
+		}
+		// A stream redirect can use the upstream's credentials at the CDN.
+		// net/http may drop Authorization when copying headers to another host.
+		if _, present := req.Header["Authorization"]; !present && len(via) > 0 {
+			if values := via[len(via)-1].Header.Values("Authorization"); len(values) > 0 {
+				if req.Header == nil {
+					req.Header = make(http.Header)
+				}
+				req.Header["Authorization"] = slices.Clone(values)
+			}
+		}
+		return nil
+	}
 }
 
 func redirectPolicy(follow bool) func(*http.Request, []*http.Request) error {
@@ -1638,6 +1664,11 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	}
 	if (resp.StatusCode == 401 || resp.StatusCode == 403) &&
 		!isUpstreamLoginPath(path) && !isCountsRequestContext(ctx) && c.onAuthError != nil {
+		if stream && resp.Request != nil && resp.Request.URL != nil {
+			if source, err := url.Parse(base); err == nil && upstreamRedirectOrigin(source) != upstreamRedirectOrigin(resp.Request.URL) {
+				return resp, nil
+			}
+		}
 		go c.onAuthError(c, observation)
 	}
 	return resp, nil

@@ -9,9 +9,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -157,6 +159,132 @@ func TestUpstreamRedirectNotFollowedStreamIsAnError(t *testing.T) {
 			t.Fatalf("the redirect target was served as a stream: %s", rr.Body.String())
 		}
 	})
+}
+
+func TestUpstreamRedirectStreamPreservesRequest(t *testing.T) {
+	const (
+		source        = "https://127.0.0.1"
+		cdn           = "https://127.0.0.2"
+		streamPath    = "/Videos/item/stream.mp4"
+		redirectQuery = "sig=a%20b&api_key=" + redirectUpstreamToken + "&part=1&part=2"
+		localToken    = "local-proxy-token"
+	)
+	for _, tc := range []struct {
+		name, target string
+		status       int
+		wantRecovery bool
+	}{
+		{"cross-origin media", cdn, http.StatusPartialContent, false},
+		{"cross-origin unauthorized", cdn, http.StatusUnauthorized, false},
+		{"same-origin unauthorized", source, http.StatusUnauthorized, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newUpstreamClient(Config{}, UpstreamConfig{URL: source, SpoofClient: "infuse", FollowRedirects: true}, 0, nil)
+			client.setOnline(redirectUpstreamToken, redirectUpstreamUser)
+			recovery := make(chan struct{}, 1)
+			client.onAuthError = func(*UpstreamClient, uint64) { recovery <- struct{}{} }
+			var paths []string
+			transport := phase7BRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				paths = append(paths, req.URL.Path)
+				assertClientHeaders(t, req.Header, infuseClientHeaderWant(), redirectUpstreamUser, redirectUpstreamToken)
+				if req.URL.Query().Get("api_key") != redirectUpstreamToken || req.Header.Get("If-Range") != `"etag"` ||
+					!slices.Equal(req.Header.Values("X-Custom-Client"), []string{"first", "second"}) {
+					t.Errorf("stream request to %s lost query authentication or client headers", req.URL.Host)
+				}
+				if strings.Contains(req.URL.String(), localToken) || strings.Contains(fmt.Sprint(req.Header), localToken) {
+					t.Error("local proxy token reached the stream transport")
+				}
+				resp := &http.Response{Request: req, Header: make(http.Header), Body: http.NoBody, StatusCode: tc.status}
+				if req.URL.Path == streamPath {
+					resp.StatusCode = http.StatusFound
+					resp.Header.Set("Location", tc.target+"/cdn?"+redirectQuery)
+				} else if req.URL.RawQuery != redirectQuery {
+					t.Error("redirect query changed before reaching the target")
+				}
+				return resp, nil
+			})
+			client.streamHTTPClient = newStreamHTTPClient(transport, true)
+
+			req := httptest.NewRequest(http.MethodGet, streamPath+"?api_key="+localToken, nil)
+			req.Header.Set("User-Agent", "real-client")
+			req.Header.Set("X-Emby-Client", "real-client")
+			req.Header.Set("X-Emby-Token", localToken)
+			req.Header.Set("Authorization", "Bearer "+localToken)
+			req.Header.Set("If-Range", `"etag"`)
+			req.Header.Add("X-Custom-Client", "first")
+			req.Header.Add("X-Custom-Client", "second")
+			ctx := &RequestContext{ProxyToken: localToken, Headers: req.Header}
+			resp, err := client.Stream(req.Context(), ctx, nil, streamPath, req.URL.Query(), streamRequestHeaders(req))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.status || !slices.Equal(paths, []string{streamPath, "/cdn"}) {
+				t.Fatalf("stream returned %d after paths %v", resp.StatusCode, paths)
+			}
+			if tc.wantRecovery {
+				select {
+				case <-recovery:
+				case <-time.After(time.Second):
+					t.Fatal("same-origin 401 did not schedule auth recovery")
+				}
+			} else if tc.status == http.StatusUnauthorized {
+				select {
+				case <-recovery:
+					t.Fatal("cross-origin stream 401 scheduled auth recovery")
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+		})
+	}
+}
+
+func TestUpstreamRedirectStreamRestoresAuthorization(t *testing.T) {
+	const source, cdn1, cdn2 = "https://127.0.0.1/stream", "https://127.0.0.2/cdn1", "https://127.0.0.3/cdn2"
+	authorization := []string{"Bearer upstream-credential", "Basic fixture"}
+	transport := phase7BRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp := &http.Response{Request: req, Body: http.NoBody, Header: make(http.Header)}
+		switch req.URL.String() {
+		case source:
+			resp.StatusCode = http.StatusFound
+			resp.Header.Set("Location", cdn1)
+		case cdn1:
+			if !slices.Equal(req.Header.Values("Authorization"), authorization) {
+				t.Error("first redirect did not preserve the upstream Authorization values")
+			}
+			resp.StatusCode = http.StatusFound
+			resp.Header.Set("Location", cdn2)
+		default:
+			resp.StatusCode = http.StatusPartialContent
+			if !slices.Equal(req.Header.Values("Authorization"), authorization) {
+				t.Error("second redirect did not preserve the upstream Authorization values")
+			}
+		}
+		return resp, nil
+	})
+	req, err := http.NewRequest(http.MethodGet, source, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header["Authorization"] = authorization
+	resp, err := newStreamHTTPClient(transport, true).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent || resp.Request.URL.String() != cdn2 {
+		t.Fatalf("redirect returned %d from %s", resp.StatusCode, resp.Request.URL)
+	}
+}
+
+func TestStreamRedirectPolicyGuards(t *testing.T) {
+	policy := streamRedirectPolicy(true)
+	if err := policy(httptest.NewRequest(http.MethodGet, "http://127.0.0.2/next", nil), make([]*http.Request, 10)); err == nil {
+		t.Fatal("stream redirect policy allowed a tenth hop")
+	}
+	if err := policy(httptest.NewRequest(http.MethodGet, "http://0.0.0.0/blocked", nil), []*http.Request{httptest.NewRequest(http.MethodGet, "http://127.0.0.1/start", nil)}); err == nil || !strings.Contains(err.Error(), "ssrf check:") {
+		t.Fatalf("stream redirect policy did not reject blocked IP, got %v", err)
+	}
 }
 
 // A transport failure is the case that does carry the request this proxy sent:

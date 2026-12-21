@@ -4,10 +4,87 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
+
+func TestStreamRequestHeaders(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/Videos/item/stream.mp4", nil)
+	want := http.Header{}
+	want.Set("If-Range", `"range-tag"`)
+	want.Set("If-None-Match", `"cache-tag"`)
+	want.Add("X-Custom-Client", "first")
+	want.Add("X-Custom-Client", "second")
+	req.Header = want.Clone()
+	req.Header["connection"] = []string{"x-FIRST, , Keep-Alive, ", "X-Second"}
+	for _, name := range []string{
+		"X-First", "X-Second", "Keep-Alive", "Proxy-Connection", "TE", "Trailer",
+		"Transfer-Encoding", "Upgrade", "Host", "Content-Length", "Cookie",
+		"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-Ip",
+		"Origin", "Referer",
+		"User-Agent", "X-Emby-Client", "X-Emby-Client-Version", "X-Emby-Device-Name", "X-Emby-Device-Id",
+		"X-Emby-Token", "X-MediaBrowser-Token", "X-Emby-Authorization", "Authorization", "Proxy-Authorization",
+	} {
+		req.Header.Set(name, "excluded")
+	}
+	before := req.Header.Clone()
+	if got := streamRequestHeaders(req); !reflect.DeepEqual(got, want) {
+		t.Errorf("stream headers = %v, want %v", got, want)
+	}
+	if !reflect.DeepEqual(req.Header, before) {
+		t.Error("streamRequestHeaders modified the incoming headers")
+	}
+}
+
+func TestStreamPassthroughKeepsCapturedIdentityForPlayerEngineUA(t *testing.T) {
+	const (
+		source     = "https://127.0.0.1"
+		localToken = "local-proxy-token"
+		upToken    = "upstream-token"
+		upUser     = "upstream-user"
+	)
+	identity := NewClientIdentityService()
+	captured := make(http.Header)
+	captured.Set("User-Agent", "Hills/1.9.1 (android; 16)")
+	captured.Set("X-Emby-Client", "Hills")
+	captured.Set("X-Emby-Client-Version", "1.9.1")
+	captured.Set("X-Emby-Device-Name", "fuxi")
+	captured.Set("X-Emby-Device-Id", "hills-device")
+
+	client := newUpstreamClient(Config{}, UpstreamConfig{URL: source, SpoofClient: "passthrough", FollowRedirects: true}, 0, nil)
+	client.setOnline(upToken, upUser)
+	identity.saveSuccessfulIdentity(client.serverKey, captured, true, identity.captureEpoch(), "")
+
+	var gotHeader http.Header
+	client.streamHTTPClient = newStreamHTTPClient(phase7BRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		gotHeader = req.Header.Clone()
+		return &http.Response{Request: req, StatusCode: http.StatusPartialContent, Body: http.NoBody, Header: make(http.Header)}, nil
+	}), true)
+
+	req := httptest.NewRequest(http.MethodGet, "/Videos/item/stream.mp4?api_key="+localToken, nil)
+	req.Header.Set("User-Agent", "Lavf/60.16.100")
+	req.Header.Set("Range", "bytes=0-100")
+	req.Header.Set("X-Forwarded-For", "203.0.113.9")
+	req.Header.Set("Origin", "https://eio.example")
+	ctx := &RequestContext{ProxyToken: localToken, Headers: req.Header}
+	resp, err := client.Stream(req.Context(), ctx, identity, "/Videos/item/stream.mp4", req.URL.Query(), streamRequestHeaders(req))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if gotHeader.Get("User-Agent") != "Hills/1.9.1 (android; 16)" || gotHeader.Get("X-Emby-Client") != "Hills" {
+		t.Fatalf("passthrough identity clobbered: UA=%q Client=%q", gotHeader.Get("User-Agent"), gotHeader.Get("X-Emby-Client"))
+	}
+	if gotHeader.Get("Range") != "bytes=0-100" {
+		t.Fatalf("Range header lost: %q", gotHeader.Get("Range"))
+	}
+	if gotHeader.Get("X-Forwarded-For") != "" || gotHeader.Get("Origin") != "" {
+		t.Fatalf("ingress/browser headers leaked upstream: XFF=%q Origin=%q", gotHeader.Get("X-Forwarded-For"), gotHeader.Get("Origin"))
+	}
+}
 
 // TestVideoStreamSwitchesToMediaSourceServer covers the crossover where the named
 // media source lives on another upstream: the stream must be served by that server,
