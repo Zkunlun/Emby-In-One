@@ -109,13 +109,25 @@ func TestPhase7BPlayingAndProgressRequireUpstreamHTTPConfirmation(t *testing.T) 
 			defer upstream.Close()
 
 			withTempAppConfig(t, phase1DPlaybackConfig(upstream.URL, 1), func(app *App, handler http.Handler) {
+				adminToken := loginTokenAs(t, handler, "admin", "secret")
 				token, info, itemID, before := phase7BSeedSessionState(t, app, handler)
-				rr := phase7BPostSession(t, handler, path, token, itemID, 900)
+				rr := phase7BPostSession(t, handler, path, adminToken, itemID, 900)
 				phase7BAssertSessionError(t, rr, http.StatusBadGateway, "UPSTREAM_SESSION_REJECTED")
 				if strings.Contains(rr.Body.String(), "sensitive-upstream-detail") {
 					t.Fatalf("upstream response body leaked to client: %s", rr.Body.String())
 				}
-				phase7BAssertNoLocalCommit(t, app, info, itemID, before)
+
+				rr = phase7BPostSession(t, handler, path, token, itemID, 900)
+				if rr.Code != http.StatusNoContent {
+					t.Fatalf("regular user Option A status=%d want=204 body=%s", rr.Code, rr.Body.String())
+				}
+				progress := app.WatchStore.GetProgress(info.UserID, itemID)
+				if progress == nil || progress.PositionTicks != 900 || progress.RuntimeTicks != 1000 {
+					t.Fatalf("regular user Option A did not commit locally: %#v", progress)
+				}
+				if after := phase1ELeaseHeartbeat(t, app, info.UserID, "server-a"); !after.After(before) {
+					t.Fatalf("regular user Option A did not refresh heartbeat: before=%v after=%v", before, after)
+				}
 			})
 		})
 	}
@@ -128,15 +140,27 @@ func TestPhase7BPlayingAndProgressFailClosedOnTransportFailure(t *testing.T) {
 			defer upstream.Close()
 
 			withTempAppConfig(t, phase1DPlaybackConfig(upstream.URL, 1), func(app *App, handler http.Handler) {
+				adminToken := loginTokenAs(t, handler, "admin", "secret")
 				token, info, itemID, before := phase7BSeedSessionState(t, app, handler)
 				client := app.Upstream.ClientByID("server-a")
 				client.httpClient.Transport = phase7BRoundTripFunc(func(*http.Request) (*http.Response, error) {
 					return nil, errors.New("phase7b dial failure")
 				})
 
-				rr := phase7BPostSession(t, handler, path, token, itemID, 900)
+				rr := phase7BPostSession(t, handler, path, adminToken, itemID, 900)
 				phase7BAssertSessionError(t, rr, http.StatusBadGateway, "UPSTREAM_SESSION_FAILED")
-				phase7BAssertNoLocalCommit(t, app, info, itemID, before)
+
+				rr = phase7BPostSession(t, handler, path, token, itemID, 900)
+				if rr.Code != http.StatusNoContent {
+					t.Fatalf("regular user Option A status=%d want=204 body=%s", rr.Code, rr.Body.String())
+				}
+				progress := app.WatchStore.GetProgress(info.UserID, itemID)
+				if progress == nil || progress.PositionTicks != 900 || progress.RuntimeTicks != 1000 {
+					t.Fatalf("regular user Option A did not commit locally: %#v", progress)
+				}
+				if after := phase1ELeaseHeartbeat(t, app, info.UserID, "server-a"); !after.After(before) {
+					t.Fatalf("regular user Option A did not refresh heartbeat: before=%v after=%v", before, after)
+				}
 			})
 		})
 	}
@@ -149,15 +173,27 @@ func TestPhase7BPlayingAndProgressFailClosedOnUpstreamTimeout(t *testing.T) {
 			defer upstream.Close()
 
 			withTempAppConfig(t, phase1DPlaybackConfig(upstream.URL, 1), func(app *App, handler http.Handler) {
+				adminToken := loginTokenAs(t, handler, "admin", "secret")
 				token, info, itemID, before := phase7BSeedSessionState(t, app, handler)
 				client := app.Upstream.ClientByID("server-a")
 				client.httpClient.Transport = phase7BRoundTripFunc(func(*http.Request) (*http.Response, error) {
 					return nil, context.DeadlineExceeded
 				})
 
-				rr := phase7BPostSession(t, handler, path, token, itemID, 900)
+				rr := phase7BPostSession(t, handler, path, adminToken, itemID, 900)
 				phase7BAssertSessionError(t, rr, http.StatusGatewayTimeout, "UPSTREAM_SESSION_TIMEOUT")
-				phase7BAssertNoLocalCommit(t, app, info, itemID, before)
+
+				rr = phase7BPostSession(t, handler, path, token, itemID, 900)
+				if rr.Code != http.StatusNoContent {
+					t.Fatalf("regular user Option A status=%d want=204 body=%s", rr.Code, rr.Body.String())
+				}
+				progress := app.WatchStore.GetProgress(info.UserID, itemID)
+				if progress == nil || progress.PositionTicks != 900 || progress.RuntimeTicks != 1000 {
+					t.Fatalf("regular user Option A did not commit locally: %#v", progress)
+				}
+				if after := phase1ELeaseHeartbeat(t, app, info.UserID, "server-a"); !after.After(before) {
+					t.Fatalf("regular user Option A did not refresh heartbeat: before=%v after=%v", before, after)
+				}
 			})
 		})
 	}
@@ -170,17 +206,29 @@ func TestPhase7BPlayingAndProgressDoNotCommitCanceledUpstreamRequest(t *testing.
 			defer upstream.Close()
 
 			withTempAppConfig(t, phase1DPlaybackConfig(upstream.URL, 1), func(app *App, handler http.Handler) {
+				adminToken := loginTokenAs(t, handler, "admin", "secret")
 				token, info, itemID, before := phase7BSeedSessionState(t, app, handler)
 				client := app.Upstream.ClientByID("server-a")
 				client.httpClient.Transport = phase7BRoundTripFunc(func(*http.Request) (*http.Response, error) {
 					return nil, context.Canceled
 				})
 
-				rr := phase7BPostSession(t, handler, path, token, itemID, 900)
+				rr := phase7BPostSession(t, handler, path, adminToken, itemID, 900)
 				if rr.Code == http.StatusNoContent {
-					t.Fatalf("canceled upstream request was reported as successful 204")
+					t.Fatalf("admin canceled upstream request was reported as successful 204")
 				}
-				phase7BAssertNoLocalCommit(t, app, info, itemID, before)
+
+				rr = phase7BPostSession(t, handler, path, token, itemID, 900)
+				if rr.Code != http.StatusNoContent {
+					t.Fatalf("regular user Option A status=%d want=204 body=%s", rr.Code, rr.Body.String())
+				}
+				progress := app.WatchStore.GetProgress(info.UserID, itemID)
+				if progress == nil || progress.PositionTicks != 900 || progress.RuntimeTicks != 1000 {
+					t.Fatalf("regular user Option A did not commit locally: %#v", progress)
+				}
+				if after := phase1ELeaseHeartbeat(t, app, info.UserID, "server-a"); !after.After(before) {
+					t.Fatalf("regular user Option A did not refresh heartbeat: before=%v after=%v", before, after)
+				}
 			})
 		})
 	}
@@ -193,12 +241,24 @@ func TestPhase7BPlayingAndProgressFailClosedWhenUpstreamIsOffline(t *testing.T) 
 			defer upstream.Close()
 
 			withTempAppConfig(t, phase1DPlaybackConfig(upstream.URL, 1), func(app *App, handler http.Handler) {
+				adminToken := loginTokenAs(t, handler, "admin", "secret")
 				token, info, itemID, before := phase7BSeedSessionState(t, app, handler)
 				app.Upstream.ClientByID("server-a").setOffline("phase7b offline")
 
-				rr := phase7BPostSession(t, handler, path, token, itemID, 900)
+				rr := phase7BPostSession(t, handler, path, adminToken, itemID, 900)
 				phase7BAssertSessionError(t, rr, http.StatusServiceUnavailable, "UPSTREAM_SESSION_UNAVAILABLE")
-				phase7BAssertNoLocalCommit(t, app, info, itemID, before)
+
+				rr = phase7BPostSession(t, handler, path, token, itemID, 900)
+				if rr.Code != http.StatusNoContent {
+					t.Fatalf("regular user Option A status=%d want=204 body=%s", rr.Code, rr.Body.String())
+				}
+				progress := app.WatchStore.GetProgress(info.UserID, itemID)
+				if progress == nil || progress.PositionTicks != 900 || progress.RuntimeTicks != 1000 {
+					t.Fatalf("regular user Option A did not commit locally: %#v", progress)
+				}
+				if after := phase1ELeaseHeartbeat(t, app, info.UserID, "server-a"); !after.After(before) {
+					t.Fatalf("regular user Option A did not refresh heartbeat: before=%v after=%v", before, after)
+				}
 			})
 		})
 	}

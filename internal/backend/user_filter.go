@@ -2,7 +2,9 @@ package backend
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/url"
@@ -10,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -60,6 +63,12 @@ type userStateFilter struct {
 
 // active reports whether any part of the filter is answered locally.
 func (f userStateFilter) active() bool { return f.favorite || f.played || f.resumable || f.unplayed }
+
+// hasPositiveLocalPredicate reports whether at least one local predicate can
+// narrow the candidate set directly from WatchStore instead of scanning upstreams.
+func (f userStateFilter) hasPositiveLocalPredicate() bool {
+	return f.favorite || f.played || f.resumable
+}
 
 // parseUserStateFilter reads the Filters query parameter. Contradictory or unknown
 // values are kept verbatim in passthrough.
@@ -268,6 +277,720 @@ func (a *App) localUserStateRows(proxyUserID string, f userStateFilter) map[stri
 		matched[row.VirtualItemID] = row
 	}
 	return matched
+}
+
+func (a *App) localVisibleUserStateRows(reqCtx *RequestContext, f userStateFilter) ([]WatchProgress, error) {
+	var rows []WatchProgress
+	err := a.withVisibleWatchScope(reqCtx, true, func(scope mediaAccessScope) error {
+		var readErr error
+		switch {
+		case f.favorite:
+			rows, readErr = a.WatchStore.GetVisibleFavoriteItems(scope)
+		case f.resumable:
+			rows, readErr = a.WatchStore.GetVisibleResumableItems(scope)
+		default:
+			rows, readErr = a.WatchStore.GetVisiblePlayedItems(scope)
+		}
+		return readErr
+	})
+	if err != nil {
+		a.logVisibleWatchReadError(err)
+		return nil, err
+	}
+	matched := make([]WatchProgress, 0, len(rows))
+	for _, row := range rows {
+		if !satisfiesUserState(row, f) || (f.unplayed && row.Played) {
+			continue
+		}
+		matched = append(matched, row)
+	}
+	return matched, nil
+}
+
+const maxBatchIDsQueryBytes = 4096
+
+func chunkBatchIDs(ids []string, maxCount, maxEncodedBytes int) [][]string {
+	if len(ids) == 0 {
+		return nil
+	}
+	if maxCount <= 0 {
+		maxCount = maxBatchIDCount
+	}
+	var chunks [][]string
+	var current []string
+	currentBytes := 0
+	for _, id := range ids {
+		encodedLen := len(url.QueryEscape(id))
+		// Account for URL-encoded comma ("%2C", 3 bytes) separating IDs.
+		sepLen := 0
+		if len(current) > 0 {
+			sepLen = 3
+		}
+		if len(current) > 0 && (len(current) >= maxCount || (maxEncodedBytes > 0 && currentBytes+sepLen+encodedLen > maxEncodedBytes)) {
+			chunks = append(chunks, current)
+			current = nil
+			currentBytes = 0
+			sepLen = 0
+		}
+		current = append(current, id)
+		currentBytes += sepLen + encodedLen
+	}
+	if len(current) > 0 {
+		chunks = append(chunks, current)
+	}
+	return chunks
+}
+
+func ensureExactLookupFilterFields(query, clientQuery url.Values) {
+	var extra []string
+	if strings.TrimSpace(firstQueryValue(clientQuery, "SearchTerm", "searchTerm", "searchterm")) != "" {
+		extra = append(extra, "OriginalTitle", "SeriesName")
+	}
+	if len(splitGenresQuery(clientQuery)) > 0 {
+		extra = append(extra, "Genres")
+	}
+	if _, hasYears := parseYearsQuery(clientQuery); hasYears {
+		extra = append(extra, "ProductionYear")
+	}
+	if len(extra) > 0 {
+		ensureItemFields(query, extra)
+	}
+}
+
+func splitGenresQuery(values url.Values) []string {
+	key := queryKey(values, "Genres")
+	if key == "" {
+		return nil
+	}
+	var out []string
+	for _, raw := range values[key] {
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '|' }) {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
+}
+
+func parseYearsQuery(values url.Values) (map[int]bool, bool) {
+	key := queryKey(values, "Years")
+	if key == "" {
+		return nil, false
+	}
+	years := make(map[int]bool)
+	hasAny := false
+	for _, raw := range values[key] {
+		for _, part := range strings.Split(raw, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			hasAny = true
+			if y, err := strconv.Atoi(trimmed); err == nil {
+				years[y] = true
+			}
+		}
+	}
+	if !hasAny {
+		return nil, false
+	}
+	return years, true
+}
+
+func itemHasAnyGenre(item map[string]any, wanted []string) bool {
+	switch raw := item["Genres"].(type) {
+	case []string:
+		for _, g := range raw {
+			if containsFilter(wanted, g) {
+				return true
+			}
+		}
+	case []any:
+		for _, entry := range raw {
+			if g, ok := entry.(string); ok && containsFilter(wanted, g) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func filterItemsByExactQueryPredicates(items []map[string]any, clientQuery url.Values) []map[string]any {
+	includeTypes := splitQueryList(clientQuery.Get(queryKey(clientQuery, "IncludeItemTypes")))
+	excludeTypes := splitQueryList(clientQuery.Get(queryKey(clientQuery, "ExcludeItemTypes")))
+	mediaTypes := queryMediaTypes(clientQuery)
+	searchTerm := strings.ToLower(strings.TrimSpace(firstQueryValue(clientQuery, "SearchTerm", "searchTerm", "searchterm")))
+	genres := splitGenresQuery(clientQuery)
+	years, hasYears := parseYearsQuery(clientQuery)
+	if len(includeTypes) == 0 && len(excludeTypes) == 0 && len(mediaTypes) == 0 && searchTerm == "" && len(genres) == 0 && !hasYears {
+		return items
+	}
+	kept := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		if len(includeTypes) > 0 && !containsFilter(includeTypes, itemText(item, "Type")) {
+			continue
+		}
+		if len(excludeTypes) > 0 && containsFilter(excludeTypes, itemText(item, "Type")) {
+			continue
+		}
+		if len(mediaTypes) > 0 && !itemMatchesMediaTypes(item, mediaTypes) {
+			continue
+		}
+		if searchTerm != "" {
+			matched := false
+			for _, field := range []string{"Name", "OriginalTitle", "SortName", "SeriesName"} {
+				if strings.Contains(strings.ToLower(itemText(item, field)), searchTerm) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		if len(genres) > 0 && !itemHasAnyGenre(item, genres) {
+			continue
+		}
+		if hasYears {
+			year, ok := numericInt(item["ProductionYear"])
+			if !ok || !years[year] {
+				continue
+			}
+		}
+		kept = append(kept, item)
+	}
+	return kept
+}
+
+func (a *App) filterParentScopedRawItems(
+	ctx context.Context,
+	reqCtx *RequestContext,
+	parent *routeResolution,
+	rawItems []map[string]any,
+	recursive bool,
+	ancestorCache map[string]bool,
+) (kept []map[string]any, needFallback bool, canceled bool) {
+	if len(rawItems) == 0 {
+		return rawItems, false, false
+	}
+	toCheck := make([]string, 0)
+	queued := make(map[string]struct{})
+	for _, item := range rawItems {
+		rawParent, _ := item["ParentId"].(string)
+		if rawParent == parent.OriginalID {
+			continue
+		}
+		if !recursive {
+			continue
+		}
+		origID := mergeWireItemID(item)
+		if origID == "" {
+			continue
+		}
+		if _, checked := ancestorCache[origID]; checked {
+			continue
+		}
+		if _, dup := queued[origID]; dup {
+			continue
+		}
+		queued[origID] = struct{}{}
+		toCheck = append(toCheck, origID)
+	}
+
+	if len(toCheck) > 0 {
+		timeout := time.Duration(a.ConfigStore.Snapshot().Timeouts.Global) * time.Millisecond
+		if timeout <= 0 {
+			timeout = 15 * time.Second
+		}
+		ancCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+
+		var ancMu sync.Mutex
+		var fallback atomic.Bool
+		var wasCanceled atomic.Bool
+		jobs := make(chan string, len(toCheck))
+		for _, id := range toCheck {
+			jobs <- id
+		}
+		close(jobs)
+
+		workers := min(len(toCheck), 4)
+		var wg sync.WaitGroup
+		uid := parent.Client.clientUserID()
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for origID := range jobs {
+					if ancCtx.Err() != nil {
+						return
+					}
+					if !a.isServerAllowed(reqCtx, parent.ServerID) {
+						wasCanceled.Store(true)
+						cancel()
+						return
+					}
+					ancQuery := url.Values{}
+					if uid != "" {
+						ancQuery.Set("UserId", uid)
+					}
+					ancPayload, err := parent.Client.RequestJSON(ancCtx, reqCtx, a.Identity, http.MethodGet, "/Items/"+url.PathEscape(origID)+"/Ancestors", ancQuery, nil)
+					if err != nil {
+						if ctx.Err() != nil {
+							wasCanceled.Store(true)
+						} else {
+							fallback.Store(true)
+						}
+						cancel()
+						return
+					}
+					ancList, ok := ancPayload.([]any)
+					if !ok {
+						fallback.Store(true)
+						cancel()
+						return
+					}
+					isMember := false
+					for _, entry := range ancList {
+						if m, ok := entry.(map[string]any); ok && mergeWireItemID(m) == parent.OriginalID {
+							isMember = true
+							break
+						}
+					}
+					ancMu.Lock()
+					ancestorCache[origID] = isMember
+					ancMu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+
+		if wasCanceled.Load() || ctx.Err() != nil {
+			return nil, false, true
+		}
+		if fallback.Load() {
+			return nil, true, false
+		}
+	}
+
+	kept = make([]map[string]any, 0, len(rawItems))
+	for _, item := range rawItems {
+		rawParent, _ := item["ParentId"].(string)
+		if rawParent == parent.OriginalID {
+			kept = append(kept, item)
+			continue
+		}
+		if !recursive {
+			continue
+		}
+		origID := mergeWireItemID(item)
+		if origID != "" && ancestorCache[origID] {
+			kept = append(kept, item)
+		}
+	}
+	return kept, false, false
+}
+
+func (a *App) fetchContainerFallbackItems(ctx context.Context, reqCtx *RequestContext, parent *routeResolution, baseQuery url.Values, rawQuery url.Values, wanted map[string]bool) ([]map[string]any, bool, error) {
+	scanQuery := cloneValues(baseQuery)
+	deleteQueryKeysInsensitive(scanQuery, "StartIndex", "Limit", "Ids", "ItemIds")
+	removePathScopedItemsUserQuery(scanQuery)
+	fullSources := requestMergeFields(scanQuery)
+	ensureSortFields(scanQuery)
+	prepareNativeItemSort(scanQuery)
+	ensureExactLookupFilterFields(scanQuery, rawQuery)
+
+	const pageLimit = localFilterScanLimit
+	startIndex := 0
+	seenRawIDs := make(map[string]struct{})
+	matched := make([]map[string]any, 0, len(wanted))
+	matchedIDs := make(map[string]struct{}, len(wanted))
+
+	for {
+		if ctx.Err() != nil {
+			return nil, fullSources, ctx.Err()
+		}
+		pageQuery := cloneValues(scanQuery)
+		pageQuery.Set("StartIndex", strconv.Itoa(startIndex))
+		pageQuery.Set("Limit", strconv.Itoa(pageLimit))
+		payload, err := parent.Client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Users/"+parent.Client.clientUserID()+"/Items", pageQuery, nil)
+		if err != nil {
+			return nil, fullSources, err
+		}
+		a.watchLifecycleMu.RLock()
+		scope := a.mediaAccessScopeLocked(reqCtx)
+		_, allowed := scope.allowed[parent.ServerID]
+		a.watchLifecycleMu.RUnlock()
+		if !allowed {
+			return nil, fullSources, errMediaAccessDenied
+		}
+
+		pageItems := asItems(payload)
+		if len(pageItems) == 0 {
+			break
+		}
+		newOnPage := 0
+		for _, item := range pageItems {
+			id := mergeWireItemID(item)
+			if id != "" {
+				if _, dup := seenRawIDs[id]; dup {
+					continue
+				}
+				seenRawIDs[id] = struct{}{}
+				newOnPage++
+			}
+			if wanted == nil {
+				matched = append(matched, item)
+			} else if id != "" && wanted[id] {
+				matched = append(matched, item)
+				matchedIDs[id] = struct{}{}
+			}
+		}
+		if wanted != nil && len(matchedIDs) >= len(wanted) {
+			break
+		}
+		if newOnPage == 0 {
+			break
+		}
+		startIndex += len(pageItems)
+		total := 0
+		if m, ok := payload.(map[string]any); ok {
+			if n, ok := numericInt64(m["TotalRecordCount"]); ok && n > 0 {
+				total = int(n)
+			}
+		}
+		if total > 0 && startIndex >= total {
+			break
+		}
+	}
+	return matched, fullSources, nil
+}
+
+func (a *App) fallbackContainerLocalUserFilter(w http.ResponseWriter, r *http.Request, reqCtx *RequestContext, filter userStateFilter, baseQuery url.Values, parent *routeResolution, budget *batchItemBudget, wanted map[string]bool) {
+	rawItems, fullSources, err := a.fetchContainerFallbackItems(r.Context(), reqCtx, parent, baseQuery, r.URL.Query(), wanted)
+	if err != nil {
+		if errors.Is(err, errMediaAccessDenied) {
+			a.requireServerAccess(w, r, parent)
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream items request failed"})
+		return
+	}
+	if !a.requireServerAccess(w, r, parent) {
+		return
+	}
+	if hidden := a.hiddenLibrariesFor(reqCtx); len(hidden) > 0 {
+		filteredResults := []upstreamItemsResult{{ServerID: parent.ServerID, Items: rawItems}}
+		dropHiddenLibraryViews(filteredResults, hidden)
+		rawItems = filteredResults[0].Items
+	}
+	rawItems = filterItemsByExactQueryPredicates(rawItems, r.URL.Query())
+	items := a.rewriteMergeResponseItems(r, rawItems, parent.ServerID, fullSources, budget)
+	kept, recency := a.filterItemsByLocalUserState(r, items, filter)
+	localItemSort(kept, r.URL.Query(), recency)
+	a.writePagedUserItems(w, r, kept)
+}
+
+func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, reqCtx *RequestContext, filter userStateFilter, baseQuery url.Values, parent *routeResolution) {
+	rows, err := a.localVisibleUserStateRows(reqCtx, filter)
+	if err != nil || len(rows) == 0 {
+		a.writePagedUserItems(w, r, nil)
+		return
+	}
+
+	query := cloneValues(baseQuery)
+	deleteQueryKeysInsensitive(query, "StartIndex", "Limit", "Ids", "ItemIds")
+	removePathScopedItemsUserQuery(query)
+	query.Set("StartIndex", "0")
+	query.Set("Limit", strconv.Itoa(maxBatchIDCount))
+	mergeFullSources := requestMergeFields(query)
+	ensureSortFields(query)
+	prepareNativeItemSort(query)
+	if parent != nil {
+		ensureItemFields(query, []string{"ParentId"})
+	}
+	ensureExactLookupFilterFields(query, r.URL.Query())
+
+	if parent != nil {
+		a.watchLifecycleMu.RLock()
+		scope := a.mediaAccessScopeLocked(reqCtx)
+		var originalIDs []string
+		wantedOrig := make(map[string]bool)
+		for _, row := range rows {
+			resolved := a.IDStore.ResolveVirtualID(row.VirtualItemID)
+			for _, inst := range authorizedMediaInstances(scope, resolved) {
+				if inst.ServerID != parent.ServerID || inst.OriginalID == "" {
+					continue
+				}
+				if !wantedOrig[inst.OriginalID] {
+					wantedOrig[inst.OriginalID] = true
+					originalIDs = append(originalIDs, inst.OriginalID)
+				}
+			}
+		}
+		a.watchLifecycleMu.RUnlock()
+		if len(originalIDs) == 0 || parent.Client == nil || !parent.Client.IsOnline() {
+			a.writePagedUserItems(w, r, nil)
+			return
+		}
+
+		recursive := strings.EqualFold(strings.TrimSpace(firstQueryValue(r.URL.Query(), "Recursive", "recursive")), "true")
+		ancestorCache := make(map[string]bool)
+		allItems := make([]map[string]any, 0, len(originalIDs))
+		seenIDs := make(map[string]struct{}, len(originalIDs))
+		hidden := a.hiddenLibrariesFor(reqCtx)
+		budget := &batchItemBudget{}
+		for _, chunk := range chunkBatchIDs(originalIDs, maxBatchIDCount, maxBatchIDsQueryBytes) {
+			chunkQuery := cloneValues(query)
+			chunkQuery.Set("Ids", strings.Join(chunk, ","))
+			payload, batchFullSources, reqErr := a.requestBatchItemsManaged(r.Context(), reqCtx, parent.Client, chunkQuery, budget)
+			if reqErr != nil {
+				if errors.Is(reqErr, errBatchItemBudgetExhausted) && len(allItems) > 0 {
+					if !a.requireServerAccess(w, r, parent) {
+						return
+					}
+					break
+				}
+				writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream items request failed"})
+				return
+			}
+			if !a.requireServerAccess(w, r, parent) {
+				return
+			}
+			rawItems := asItems(payload)
+			rawItems, needFallback, canceled := a.filterParentScopedRawItems(r.Context(), reqCtx, parent, rawItems, recursive, ancestorCache)
+			if canceled {
+				if !a.requireServerAccess(w, r, parent) {
+					return
+				}
+				return
+			}
+			if needFallback {
+				if !a.requireServerAccess(w, r, parent) {
+					return
+				}
+				a.fallbackContainerLocalUserFilter(w, r, reqCtx, filter, query, parent, budget, wantedOrig)
+				return
+			}
+			if len(hidden) > 0 {
+				filteredResults := []upstreamItemsResult{{ServerID: parent.ServerID, Items: rawItems}}
+				dropHiddenLibraryViews(filteredResults, hidden)
+				rawItems = filteredResults[0].Items
+			}
+			rawItems = filterItemsByExactQueryPredicates(rawItems, r.URL.Query())
+			items := a.rewriteMergeResponseItems(r, rawItems, parent.ServerID, mergeFullSources || batchFullSources, budget)
+			for _, item := range items {
+				id := itemID(item)
+				if id != "" {
+					if _, dup := seenIDs[id]; dup {
+						continue
+					}
+					seenIDs[id] = struct{}{}
+				}
+				allItems = append(allItems, item)
+			}
+		}
+		kept, recency := a.filterItemsByLocalUserState(r, allItems, filter)
+		localItemSort(kept, r.URL.Query(), recency)
+		a.writePagedUserItems(w, r, kept)
+		return
+	}
+
+	type exactTargetCandidate struct {
+		serverID   string
+		originalID string
+		client     *UpstreamClient
+	}
+	type exactRowTarget struct {
+		candidates []exactTargetCandidate
+		nextIdx    int
+	}
+
+	a.watchLifecycleMu.RLock()
+	scope := a.mediaAccessScopeLocked(reqCtx)
+	targets := make([]*exactRowTarget, 0, len(rows))
+	for _, row := range rows {
+		resolved := a.IDStore.ResolveVirtualID(row.VirtualItemID)
+		instances := authorizedMediaInstances(scope, resolved)
+		var candidates []exactTargetCandidate
+		for _, inst := range instances {
+			if a.Upstream == nil {
+				break
+			}
+			client := a.Upstream.ClientByID(inst.ServerID)
+			if client == nil || !client.IsOnline() {
+				continue
+			}
+			candidates = append(candidates, exactTargetCandidate{
+				serverID:   inst.ServerID,
+				originalID: inst.OriginalID,
+				client:     client,
+			})
+		}
+		if len(candidates) > 0 {
+			targets = append(targets, &exactRowTarget{candidates: candidates})
+		}
+	}
+	a.watchLifecycleMu.RUnlock()
+
+	if len(targets) == 0 {
+		a.writePagedUserItems(w, r, nil)
+		return
+	}
+
+	cfg := a.ConfigStore.Snapshot()
+	globalTimeout := time.Duration(cfg.Timeouts.Global) * time.Millisecond
+	if globalTimeout <= 0 {
+		globalTimeout = 15 * time.Second
+	}
+
+	type serverIDGroup struct {
+		client            *UpstreamClient
+		originalIDs       []string
+		seen              map[string]struct{}
+		targetsByOriginal map[string][]*exactRowTarget
+	}
+
+	var collected []upstreamItemsResult
+	budgetsByServer := make(map[string]*batchItemBudget)
+	remaining := targets
+	for len(remaining) > 0 {
+		groups := make(map[string]*serverIDGroup)
+		var groupOrder []string
+		for _, target := range remaining {
+			if target.nextIdx >= len(target.candidates) {
+				continue
+			}
+			cand := target.candidates[target.nextIdx]
+			target.nextIdx++
+			g, ok := groups[cand.serverID]
+			if !ok {
+				g = &serverIDGroup{
+					client:            cand.client,
+					seen:              make(map[string]struct{}),
+					targetsByOriginal: make(map[string][]*exactRowTarget),
+				}
+				groups[cand.serverID] = g
+				groupOrder = append(groupOrder, cand.serverID)
+			}
+			if _, dup := g.seen[cand.originalID]; !dup {
+				g.seen[cand.originalID] = struct{}{}
+				g.originalIDs = append(g.originalIDs, cand.originalID)
+			}
+			g.targetsByOriginal[cand.originalID] = append(g.targetsByOriginal[cand.originalID], target)
+		}
+		if len(groupOrder) == 0 {
+			break
+		}
+
+		tasks := make([]upstreamTask, 0, len(groupOrder))
+		for idx, serverID := range groupOrder {
+			g := groups[serverID]
+			c := g.client
+			serverBudget := budgetsByServer[serverID]
+			if serverBudget == nil {
+				serverBudget = &batchItemBudget{}
+				budgetsByServer[serverID] = serverBudget
+			}
+			chunks := chunkBatchIDs(g.originalIDs, maxBatchIDCount, maxBatchIDsQueryBytes)
+			tasks = append(tasks, upstreamTask{
+				index: idx,
+				fn: func(bgCtx context.Context) upstreamItemsResult {
+					serverItems := make([]map[string]any, 0, len(g.originalIDs))
+					seenWire := make(map[string]struct{}, len(g.originalIDs))
+					allFullSources := len(chunks) > 0
+					for _, chunk := range chunks {
+						chunkQuery := cloneValues(query)
+						chunkQuery.Set("Ids", strings.Join(chunk, ","))
+						payload, chunkFullSources, reqErr := a.requestBatchItemsManaged(bgCtx, reqCtx, c, chunkQuery, serverBudget)
+						if reqErr != nil {
+							if errors.Is(reqErr, errBatchItemBudgetExhausted) && len(serverItems) > 0 {
+								break
+							}
+							return upstreamItemsResult{Err: reqErr}
+						}
+						allFullSources = allFullSources && (mergeFullSources || chunkFullSources)
+						for _, item := range asItems(payload) {
+							wireID := mergeWireItemID(item)
+							if wireID != "" {
+								if _, dup := seenWire[wireID]; dup {
+									continue
+								}
+								seenWire[wireID] = struct{}{}
+							}
+							serverItems = append(serverItems, item)
+						}
+					}
+					return upstreamItemsResult{
+						ServerID:     c.ID,
+						Items:        serverItems,
+						FullSources:  allFullSources,
+						RequestScope: reqCtx,
+						BatchBudget:  serverBudget,
+					}
+				},
+			})
+		}
+
+		roundCollected := a.aggregateUpstreams(r.Context(), aggregationConfig{
+			globalTimeout:      globalTimeout,
+			cancelOnParentDone: true,
+		}, tasks)
+		if r.Context().Err() != nil {
+			return
+		}
+
+		clientQuery := r.URL.Query()
+		returnedByServer := make(map[string]map[string]struct{}, len(roundCollected))
+		for _, res := range roundCollected {
+			matched := filterItemsByExactQueryPredicates(res.Items, clientQuery)
+			res.Items = matched
+			collected = append(collected, res)
+			set := make(map[string]struct{}, len(matched))
+			for _, item := range matched {
+				if wireID := mergeWireItemID(item); wireID != "" {
+					set[wireID] = struct{}{}
+				}
+			}
+			returnedByServer[res.ServerID] = set
+		}
+
+		var nextRemaining []*exactRowTarget
+		for _, serverID := range groupOrder {
+			g := groups[serverID]
+			returned := returnedByServer[serverID]
+			for origID, assigned := range g.targetsByOriginal {
+				if returned != nil {
+					if _, found := returned[origID]; found {
+						continue
+					}
+				}
+				for _, target := range assigned {
+					if target.nextIdx < len(target.candidates) {
+						nextRemaining = append(nextRemaining, target)
+					}
+				}
+			}
+		}
+		remaining = nextRemaining
+	}
+
+	if len(collected) == 0 {
+		if r.Context().Err() == nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "All available upstream media requests failed"})
+		}
+		return
+	}
+	collected = a.hydrateMergeResults(r, collected)
+	if hidden := a.hiddenLibrariesFor(reqCtx); len(hidden) > 0 {
+		dropHiddenLibraryViews(collected, hidden)
+	}
+	merged := a.mergedItemsPayload(collected, a.clientFacingUserIDFor(r), reqCtx)
+	items := filterItemsByExactQueryPredicates(asItems(merged), r.URL.Query())
+	kept, recency := a.filterItemsByLocalUserState(r, items, filter)
+	localItemSort(kept, r.URL.Query(), recency)
+	a.writePagedUserItems(w, r, kept)
 }
 
 func satisfiesUserState(p WatchProgress, f userStateFilter) bool {

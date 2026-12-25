@@ -2,8 +2,10 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -52,14 +54,19 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		clearRootMediaParent(query)
-		// A regular user's state filter cannot be forwarded to the shared upstream
-		// account. Fetch the candidate set across allowed servers, then filter/page it
-		// locally using virtual IDs.
-		results := a.fetchItemsAcrossUpstreams(r.Context(), requestContextFrom(r.Context()), "/Items", query, nil)
-		if hidden := a.hiddenLibrariesFor(requestContextFrom(r.Context())); len(hidden) > 0 {
+		reqCtx := requestContextFrom(r.Context())
+		if filter.hasPositiveLocalPredicate() {
+			a.serveExactLocalUserFilter(w, r, reqCtx, filter, query, nil)
+			return
+		}
+		// A regular user's IsUnplayed-only filter cannot be forwarded to the shared
+		// upstream account. Fetch the candidate set across allowed servers, then
+		// filter/page it locally using virtual IDs.
+		results := a.fetchItemsAcrossUpstreams(r.Context(), reqCtx, "/Items", query, nil)
+		if hidden := a.hiddenLibrariesFor(reqCtx); len(hidden) > 0 {
 			dropHiddenLibraryViews(results, hidden)
 		}
-		merged := a.mergedItemsPayload(results, a.clientFacingUserIDFor(r), requestContextFrom(r.Context()))
+		merged := a.mergedItemsPayload(results, a.clientFacingUserIDFor(r), reqCtx)
 		items := asItems(merged)
 		kept, recency := a.filterItemsByLocalUserState(r, items, filter)
 		localItemSort(kept, r.URL.Query(), recency)
@@ -73,16 +80,21 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	clearRootMediaParent(query)
 	// Fetch bounded candidates from each source and paginate the combined result.
 	filter, localFilter := a.localUserStateIntersect(w, r, query)
+	isBatch := hasBatchItemIDs(query)
+	if isBatch && localFilter {
+		ensureExactLookupFilterFields(query, r.URL.Query())
+	}
 	requestMergedCandidateSet(query)
 	if nativeSort && !localFilter {
 		prepareNativeItemSort(query)
 	}
 	reqCtx := requestContextFrom(r.Context())
-	var clients []*UpstreamClient
-	if hasBatchItemIDs(query) {
-		clients = a.allowedClients(reqCtx)
-	} else {
-		clients = a.aggregatedClients(reqCtx)
+	clients := a.allowedClients(reqCtx)
+	var batchScope mediaAccessScope
+	if isBatch && localFilter {
+		a.watchLifecycleMu.RLock()
+		batchScope = a.mediaAccessScopeLocked(reqCtx)
+		a.watchLifecycleMu.RUnlock()
 	}
 
 	cfg := a.ConfigStore.Snapshot()
@@ -94,7 +106,13 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	tasks := make([]upstreamTask, 0, len(clients))
 	for i, client := range clients {
 		c := client
-		serverQuery, ok := translateBatchIDQueryForServer(query, c.ID, a.IDStore)
+		var serverQuery url.Values
+		var ok bool
+		if isBatch && localFilter {
+			serverQuery, ok = translateAllBatchIDsForServer(query, c.ID, batchScope, a.IDStore)
+		} else {
+			serverQuery, ok = translateBatchIDQueryForServer(query, c.ID, a.IDStore)
+		}
 		if !ok {
 			continue
 		}
@@ -106,7 +124,11 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 				var payload any
 				var err error
 				if hasBatchItemIDs(serverQuery) {
-					payload, fullSources, err = a.requestBatchItems(bgCtx, reqCtx, c, serverQuery, budget)
+					if localFilter {
+						payload, fullSources, err = a.requestChunkedBatchItems(bgCtx, reqCtx, c, serverQuery, budget)
+					} else {
+						payload, fullSources, err = a.requestBatchItems(bgCtx, reqCtx, c, serverQuery, budget)
+					}
 				} else {
 					payload, err = c.RequestJSON(bgCtx, reqCtx, a.Identity, http.MethodGet, "/Items", serverQuery, nil)
 				}
@@ -132,6 +154,11 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if isBatch && localFilter {
+		for i := range collected {
+			collected[i].Items = filterItemsByExactQueryPredicates(collected[i].Items, r.URL.Query())
+		}
+	}
 	collected = a.hydrateMergeResults(r, collected)
 	if hidden := a.hiddenLibrariesFor(reqCtx); len(hidden) > 0 {
 		dropHiddenLibraryViews(collected, hidden)
@@ -150,6 +177,23 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	a.writePagedUserItems(w, r, items)
 }
 
+func batchQueryIDSet(query url.Values) map[string]bool {
+	wanted := make(map[string]bool)
+	for key, values := range query {
+		if !isItemIDsKey(key) {
+			continue
+		}
+		for _, value := range values {
+			for _, id := range splitQueryList(value) {
+				if id != "" {
+					wanted[id] = true
+				}
+			}
+		}
+	}
+	return wanted
+}
+
 func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	query := cloneValues(r.URL.Query())
 	parentID := firstQueryValue(query, "ParentId", "parentId", "parentid")
@@ -165,34 +209,55 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		if !a.requireServerAccess(w, r, resolved) {
 			return
 		}
+		deleteQueryKeysInsensitive(query, "ParentId")
 		query.Set("ParentId", resolved.OriginalID)
-		query.Del("parentId")
-		query.Del("parentid")
 		// A user-state filter is answered from the local record: the upstream still
 		// scopes the query to the requested container, but it no longer decides which
 		// of that container's items the user sees.
 		filter, localFilter := a.prepareLocalUserFilter(w, r, query)
 		isBatch := hasBatchItemIDs(query)
+		reqCtx := requestContextFrom(r.Context())
+		if localFilter && !isBatch && filter.hasPositiveLocalPredicate() {
+			removePathScopedItemsUserQuery(query)
+			a.serveExactLocalUserFilter(w, r, reqCtx, filter, query, resolved)
+			return
+		}
 		if isBatch && !localFilter {
 			requestMergedCandidateSet(query)
 			if hasNativeItemSort(r.URL.Query()) {
 				prepareNativeItemSort(query)
 			}
 		}
+		if isBatch && localFilter {
+			ensureItemFields(query, []string{"ParentId"})
+			ensureExactLookupFilterFields(query, r.URL.Query())
+		}
 		fullSources := requestMergeFields(query)
 		removePathScopedItemsUserQuery(query)
-		reqCtx := requestContextFrom(r.Context())
 		var payload any
 		var err error
 		var budget *batchItemBudget
+		var translated url.Values
 		if isBatch {
-			translated, ok := translateBatchIDQueryForServer(query, resolved.ServerID, a.IDStore)
+			var ok bool
+			if localFilter {
+				a.watchLifecycleMu.RLock()
+				scope := a.mediaAccessScopeLocked(reqCtx)
+				translated, ok = translateAllBatchIDsForServer(query, resolved.ServerID, scope, a.IDStore)
+				a.watchLifecycleMu.RUnlock()
+			} else {
+				translated, ok = translateBatchIDQueryForServer(query, resolved.ServerID, a.IDStore)
+			}
 			if !ok {
 				a.writePagedUserItems(w, r, nil)
 				return
 			}
 			budget = &batchItemBudget{}
-			payload, fullSources, err = a.requestBatchItems(r.Context(), reqCtx, resolved.Client, translated, budget)
+			if localFilter {
+				payload, fullSources, err = a.requestChunkedBatchItems(r.Context(), reqCtx, resolved.Client, translated, budget)
+			} else {
+				payload, fullSources, err = a.requestBatchItems(r.Context(), reqCtx, resolved.Client, translated, budget)
+			}
 		} else {
 			payload, err = resolved.Client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Users/"+resolved.Client.clientUserID()+"/Items", query, nil)
 		}
@@ -206,11 +271,44 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rawItems := asItems(payload)
+		if isBatch && localFilter {
+			recursive := strings.EqualFold(strings.TrimSpace(firstQueryValue(r.URL.Query(), "Recursive", "recursive")), "true")
+			ancestorCache := make(map[string]bool)
+			var needFallback, canceled bool
+			rawItems, needFallback, canceled = a.filterParentScopedRawItems(r.Context(), reqCtx, resolved, rawItems, recursive, ancestorCache)
+			if canceled {
+				if !a.requireServerAccess(w, r, resolved) {
+					return
+				}
+				return
+			}
+			if needFallback {
+				if !a.requireServerAccess(w, r, resolved) {
+					return
+				}
+				var scanErr error
+				rawItems, fullSources, scanErr = a.fetchContainerFallbackItems(r.Context(), reqCtx, resolved, query, r.URL.Query(), batchQueryIDSet(translated))
+				if scanErr != nil {
+					if errors.Is(scanErr, errMediaAccessDenied) {
+						a.requireServerAccess(w, r, resolved)
+						return
+					}
+					writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream items request failed"})
+					return
+				}
+				if !a.requireServerAccess(w, r, resolved) {
+					return
+				}
+			}
+		}
 		if isBatch {
 			if hidden := a.hiddenLibrariesFor(reqCtx); len(hidden) > 0 {
 				filteredResults := []upstreamItemsResult{{ServerID: resolved.ServerID, Items: rawItems}}
 				dropHiddenLibraryViews(filteredResults, hidden)
 				rawItems = filteredResults[0].Items
+			}
+			if localFilter {
+				rawItems = filterItemsByExactQueryPredicates(rawItems, r.URL.Query())
 			}
 		}
 		items := a.rewriteMergeResponseItems(r, rawItems, resolved.ServerID, fullSources, budget)
@@ -243,6 +341,10 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filter, localFilter := a.prepareLocalUserFilter(w, r, query)
+	if localFilter && filter.hasPositiveLocalPredicate() {
+		a.serveExactLocalUserFilter(w, r, requestContextFrom(r.Context()), filter, query, nil)
+		return
+	}
 	nativeSort := hasNativeItemSort(r.URL.Query())
 	if !localFilter {
 		if strings.TrimSpace(query.Get("SearchTerm")) != "" && !nativeSort {
@@ -305,9 +407,8 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		if !a.requireServerAccess(w, r, resolved) {
 			return
 		}
+		deleteQueryKeysInsensitive(query, "ParentId")
 		query.Set("ParentId", resolved.OriginalID)
-		query.Del("parentId")
-		query.Del("parentid")
 		query.Set("UserId", resolved.Client.clientUserID())
 		fullSources := requestMergeFields(query)
 		payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet, "/Users/"+resolved.Client.clientUserID()+"/Items/Latest", query, nil)
@@ -333,7 +434,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 	}
 	clearRootMediaParent(query)
 	reqCtx := requestContextFrom(r.Context())
-	clients := a.aggregatedClients(reqCtx)
+	clients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
 	globalTimeout := time.Duration(cfg.Timeouts.Global) * time.Millisecond
 	if globalTimeout <= 0 {
@@ -471,7 +572,7 @@ func removePathScopedItemsUserQuery(query url.Values) {
 }
 
 func (a *App) fetchItemsAcrossUpstreams(ctx context.Context, reqCtx *RequestContext, pathTemplate string, query url.Values, body any) []upstreamItemsResult {
-	clients := a.aggregatedClients(reqCtx)
+	clients := a.allowedClients(reqCtx)
 	if len(clients) == 0 {
 		return nil
 	}
@@ -769,9 +870,7 @@ func isRootMediaParent(value string) bool {
 
 func clearRootMediaParent(query url.Values) {
 	if isRootMediaParent(firstQueryValue(query, "ParentId", "parentId", "parentid")) {
-		query.Del("ParentId")
-		query.Del("parentId")
-		query.Del("parentid")
+		deleteQueryKeysInsensitive(query, "ParentId")
 	}
 }
 
@@ -779,7 +878,7 @@ func clearRootMediaParent(query url.Values) {
 // authorized sources becomes 502. Empty successful pages and zero accessible
 // online sources retain their existing successful empty-list contract.
 func (a *App) failAllMediaListUpstreams(w http.ResponseWriter, r *http.Request, successful []upstreamItemsResult) bool {
-	if len(successful) > 0 || len(a.aggregatedClients(requestContextFrom(r.Context()))) == 0 {
+	if len(successful) > 0 || len(a.allowedClients(requestContextFrom(r.Context()))) == 0 {
 		return false
 	}
 	if r.Context().Err() != nil {
@@ -795,5 +894,147 @@ func firstQueryValue(values url.Values, keys ...string) string {
 			return value
 		}
 	}
+	if len(values) == 0 || len(keys) == 0 {
+		return ""
+	}
+	sortedKeys := make([]string, 0, len(values))
+	for k := range values {
+		sortedKeys = append(sortedKeys, k)
+	}
+	sort.Strings(sortedKeys)
+	for _, key := range keys {
+		for _, k := range sortedKeys {
+			if strings.EqualFold(k, key) {
+				for _, v := range values[k] {
+					if v != "" {
+						return v
+					}
+				}
+			}
+		}
+	}
 	return ""
+}
+
+// translateAllBatchIDsForServer expands each requested virtual ID to all
+// authorized original IDs on serverID so parent-scoped local-filter batch
+// lookups do not drop a same-server merged sibling belonging to the parent.
+func translateAllBatchIDsForServer(values url.Values, serverID string, scope mediaAccessScope, idStore *IDStore) (url.Values, bool) {
+	if idStore == nil {
+		return translateBatchIDQueryForServer(values, serverID, nil)
+	}
+	cloned := cloneValues(values)
+	for key, rawValues := range cloned {
+		if !isBatchIDQueryKey(key) {
+			continue
+		}
+		translatedValues := make([]string, 0, len(rawValues))
+		for _, raw := range rawValues {
+			parts := strings.Split(raw, ",")
+			if len(parts) > maxBatchIDCount {
+				return nil, false
+			}
+			translatedParts := make([]string, 0, len(parts))
+			seen := make(map[string]struct{}, len(parts))
+			for _, part := range parts {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				resolved := idStore.ResolveVirtualID(part)
+				if resolved == nil {
+					if translated, ok := translateVirtualIDForServer(part, serverID, idStore); ok {
+						if _, dup := seen[translated]; !dup {
+							seen[translated] = struct{}{}
+							translatedParts = append(translatedParts, translated)
+						}
+					}
+					continue
+				}
+				for _, inst := range authorizedMediaInstances(scope, resolved) {
+					if inst.ServerID != serverID || inst.OriginalID == "" {
+						continue
+					}
+					if _, dup := seen[inst.OriginalID]; dup {
+						continue
+					}
+					seen[inst.OriginalID] = struct{}{}
+					translatedParts = append(translatedParts, inst.OriginalID)
+				}
+			}
+			if len(translatedParts) == 0 {
+				return nil, false
+			}
+			translatedValues = append(translatedValues, strings.Join(translatedParts, ","))
+		}
+		cloned[key] = translatedValues
+	}
+	return cloned, true
+}
+
+// requestChunkedBatchItems splits expanded Ids/ItemIds queries into bounded
+// chunks (by count and encoded query byte size) while sharing one per-server
+// budget across all chunks.
+func (a *App) requestChunkedBatchItems(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values, budget *batchItemBudget) (any, bool, error) {
+	ids := make([]string, 0)
+	seen := make(map[string]struct{})
+	for key, values := range query {
+		if !isItemIDsKey(key) {
+			continue
+		}
+		for _, raw := range values {
+			for _, id := range splitQueryList(raw) {
+				if id == "" {
+					continue
+				}
+				if _, dup := seen[id]; dup {
+					continue
+				}
+				seen[id] = struct{}{}
+				ids = append(ids, id)
+			}
+		}
+	}
+	chunks := chunkBatchIDs(ids, maxBatchIDCount, maxBatchIDsQueryBytes)
+	if len(chunks) <= 1 {
+		return a.requestBatchItemsManaged(ctx, reqCtx, client, query, budget)
+	}
+
+	baseQuery := cloneValues(query)
+	for key := range baseQuery {
+		if isItemIDsKey(key) {
+			baseQuery.Del(key)
+		}
+	}
+	combined := make([]map[string]any, 0, len(ids))
+	seenItems := make(map[string]struct{}, len(ids))
+	allFullSources := true
+	for _, chunk := range chunks {
+		chunkQuery := cloneValues(baseQuery)
+		chunkQuery.Set("Ids", strings.Join(chunk, ","))
+		payload, fullSources, err := a.requestBatchItemsManaged(ctx, reqCtx, client, chunkQuery, budget)
+		if err != nil {
+			if errors.Is(err, errBatchItemBudgetExhausted) && len(combined) > 0 {
+				break
+			}
+			return nil, false, err
+		}
+		if !fullSources {
+			allFullSources = false
+		}
+		for _, item := range asItems(payload) {
+			if id := mergeWireItemID(item); id != "" {
+				if _, dup := seenItems[id]; dup {
+					continue
+				}
+				seenItems[id] = struct{}{}
+			}
+			combined = append(combined, item)
+		}
+	}
+	return map[string]any{
+		"Items":            toAnySlice(combined),
+		"TotalRecordCount": len(combined),
+		"StartIndex":       0,
+	}, allFullSources, nil
 }

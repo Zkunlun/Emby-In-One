@@ -75,17 +75,36 @@ func TestPhase7HPlayingAndProgressPreparationFailureRemainFailClosed(t *testing.
 			defer upstream.Close()
 
 			withTempAppConfig(t, phase1DPlaybackConfig(upstream.URL, 1), func(app *App, handler http.Handler) {
+				adminToken := loginTokenAs(t, handler, "admin", "secret")
 				token, info, itemID, before := phase7BSeedSessionState(t, app, handler)
 				phase7HClearUpstreamUserIdentity(app.Upstream.ClientByID("server-a"))
 
-				rr := phase1ESessionPost(t, handler, path, token, "xbox-001", map[string]any{
+				adminRR := phase1ESessionPost(t, handler, path, adminToken, "xbox-001", map[string]any{
 					"ItemId":        itemID,
 					"UserId":        info.UserID,
 					"PositionTicks": int64(900),
 					"RunTimeTicks":  int64(1000),
 				})
-				phase7HAssertPreparationError(t, rr)
-				phase7BAssertNoLocalCommit(t, app, info, itemID, before)
+				phase7HAssertPreparationError(t, adminRR)
+
+				rr := phase1ESessionPost(t, handler, path, token, "xbox-001", map[string]any{
+					"ItemId":        itemID,
+					"UserId":        info.UserID,
+					"PlaySessionId": "play-a",
+					"MediaSourceId": "ms-a",
+					"PositionTicks": int64(900),
+					"RunTimeTicks":  int64(1000),
+				})
+				if rr.Code != http.StatusNoContent {
+					t.Fatalf("regular Option A status=%d want=204 body=%s", rr.Code, rr.Body.String())
+				}
+				progress := app.WatchStore.GetProgress(info.UserID, itemID)
+				if progress == nil || progress.PositionTicks != 900 || progress.RuntimeTicks != 1000 {
+					t.Fatalf("regular Option A did not commit locally on missing-upstream-auth-state: %#v", progress)
+				}
+				if after := phase1ELeaseHeartbeat(t, app, info.UserID, "server-a"); !after.After(before) {
+					t.Fatalf("regular Option A did not refresh heartbeat: before=%v after=%v", before, after)
+				}
 				if got := sessionHits.Load(); got != 0 {
 					t.Fatalf("preparation failure reached upstream session endpoint: hits=%d", got)
 				}

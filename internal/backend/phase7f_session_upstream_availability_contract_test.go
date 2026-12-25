@@ -26,6 +26,7 @@ func TestPhase7FPlayingAndProgressShareUnavailableSemantics(t *testing.T) {
 				defer upstream.Close()
 
 				withTempAppConfig(t, phase1DPlaybackConfig(upstream.URL, 1), func(app *App, handler http.Handler) {
+					adminToken := loginTokenAs(t, handler, "admin", "secret")
 					token, info, itemID, before := phase7BSeedSessionState(t, app, handler)
 					switch availability {
 					case "offline":
@@ -34,9 +35,20 @@ func TestPhase7FPlayingAndProgressShareUnavailableSemantics(t *testing.T) {
 						phase7FRemoveUpstreamClient(app, "server-a")
 					}
 
+					adminRR := phase7BPostSession(t, handler, endpoint, adminToken, itemID, 900)
+					phase7BAssertSessionError(t, adminRR, http.StatusServiceUnavailable, upstreamSessionUnavailableCode)
+
 					rr := phase7BPostSession(t, handler, endpoint, token, itemID, 900)
-					phase7BAssertSessionError(t, rr, http.StatusServiceUnavailable, upstreamSessionUnavailableCode)
-					phase7BAssertNoLocalCommit(t, app, info, itemID, before)
+					if rr.Code != http.StatusNoContent {
+						t.Fatalf("regular user Option A status=%d want=204 body=%s", rr.Code, rr.Body.String())
+					}
+					progress := app.WatchStore.GetProgress(info.UserID, itemID)
+					if progress == nil || progress.PositionTicks != 900 || progress.RuntimeTicks != 1000 {
+						t.Fatalf("regular user Option A did not commit locally: %#v", progress)
+					}
+					if after := phase1ELeaseHeartbeat(t, app, info.UserID, "server-a"); !after.After(before) {
+						t.Fatalf("regular user Option A did not refresh heartbeat: before=%v after=%v", before, after)
+					}
 				})
 			})
 		}

@@ -13,24 +13,24 @@ import (
 
 // App is the main application struct holding all shared dependencies.
 type App struct {
-	Version           string
-	ConfigStore       *ConfigStore
-	Logger            *Logger
-	IDStore           *IDStore
-	Identity          *ClientIdentityService
-	Auth              *AuthManager
-	Upstream          *UpstreamPool
-	UserStore         *UserStore
-	WatchStore        *WatchStore
-	HiddenLibraries   *HiddenLibraryStore
-	ActivityStore     *UpstreamActivityStore
-	UALibrary         *UALibrary
-	clientPreferences *clientPreferencesStore
-	libraryCache      *upstreamLibraryCache
-	sourceProbeCache  detailProbeCache
-	PlaybackLimiter   *PlaybackLimiter
-	playbackRoutes    *playbackRouteStore
-	watchPlayback     playbackWatchCache
+	Version            string
+	ConfigStore        *ConfigStore
+	Logger             *Logger
+	IDStore            *IDStore
+	Identity           *ClientIdentityService
+	Auth               *AuthManager
+	Upstream           *UpstreamPool
+	UserStore          *UserStore
+	WatchStore         *WatchStore
+	HiddenLibraries    *HiddenLibraryStore
+	ActivityStore      *UpstreamActivityStore
+	UALibrary          *UALibrary
+	clientPreferences  *clientPreferencesStore
+	libraryCache       *upstreamLibraryCache
+	sourceProbeCache   detailProbeCache
+	PlaybackLimiter    *PlaybackLimiter
+	playbackRoutes     *playbackRouteStore
+	watchPlayback      playbackWatchCache
 	loginLimiter       loginRateLimiter
 	noticeThrottle     noticeThrottle
 	imageFlight        imageFlightGroup
@@ -127,6 +127,17 @@ func NewApp() (*App, error) {
 	}
 	app.installIdentityLifecycle()
 	app.Upstream = NewUpstreamPool(configStore.Snapshot(), logger, uaLibrary)
+	app.Upstream.SetRetryAuthorizer(func(reqCtx *RequestContext, serverID string) bool {
+		if reqCtx == nil || reqCtx.ProxyUser == nil {
+			return true
+		}
+		app.watchLifecycleMu.RLock()
+		defer app.watchLifecycleMu.RUnlock()
+		if reqCtx.ProxyUser.Role == "admin" {
+			return app.Auth == nil || reqCtx.ProxyToken == "" || app.Auth.ValidateToken(reqCtx.ProxyToken) != nil
+		}
+		return app.requestAuthorizationValidLocked(reqCtx) && app.mediaAccessScopeLocked(reqCtx).allows(serverID)
+	})
 	app.Upstream.LoginAll()
 	success = true
 	return app, nil

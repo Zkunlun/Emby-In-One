@@ -37,7 +37,6 @@ export interface Upstream extends CustomFields {
   spoofClient?: Spoof;
   residentProfileId?: string;
   followRedirects?: boolean;
-  aggregationDisabled?: boolean;
   priorityMetadata?: boolean;
   proxyId?: string | null;
   assignedUsers?: number;
@@ -54,7 +53,7 @@ export interface Upstream extends CustomFields {
 export type UpstreamForm = {
   name: string; url: string; authType: 'apiKey' | 'password'; username: string; password: string; apiKey: string;
   playbackMode: PlaybackMode; proxyId: string | null; spoofClient: Spoof; residentProfileId: string; followRedirects: boolean;
-  aggregationDisabled: boolean; priorityMetadata: boolean; maxConcurrent: string; streamingUrlsText: string;
+  priorityMetadata: boolean; maxConcurrent: string; streamingUrlsText: string;
   keepaliveEnabled: boolean; keepaliveDays: string;
 } & Required<CustomFields>;
 
@@ -64,7 +63,7 @@ export function upstreamForm(source?: Upstream): UpstreamForm {
     username: source?.username ?? '', password: source?.password ?? '', apiKey: source?.apiKey ?? '',
     playbackMode: source?.playbackMode ?? '', proxyId: proxyDisabled(source?.playbackMode) ? null : source?.proxyId ?? null,
     spoofClient: source?.spoofClient ?? 'none', residentProfileId: source?.residentProfileId ?? '',
-    followRedirects: source?.followRedirects ?? true, aggregationDisabled: source?.aggregationDisabled ?? false,
+    followRedirects: source?.followRedirects ?? true,
     priorityMetadata: source?.priorityMetadata ?? false, maxConcurrent: String(source?.maxConcurrent ?? 0),
     streamingUrlsText: (source?.streamingUrls?.length ? source.streamingUrls : source?.streamingUrl ? [source.streamingUrl] : []).join('\n'),
     keepaliveEnabled: source?.keepaliveEnabled ?? false,

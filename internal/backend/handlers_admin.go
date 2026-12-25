@@ -22,7 +22,6 @@ type adminUpstreamInput struct {
 	SpoofClient         *string   `json:"spoofClient"`
 	ResidentProfileID   *string   `json:"residentProfileId"`
 	FollowRedirects     *bool     `json:"followRedirects"`
-	AggregationDisabled *bool     `json:"aggregationDisabled"`
 	ProxyID             *string   `json:"proxyId"`
 	PriorityMetadata    *bool     `json:"priorityMetadata"`
 	CustomUserAgent     *string   `json:"customUserAgent"`
@@ -67,17 +66,16 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 			online++
 		}
 		upstream = append(upstream, map[string]any{
-			"id":                  client.ID,
-			"index":               client.serverIndexValue(),
-			"name":                client.Name,
-			"url":                 sanitizeUpstreamURL(client.BaseURL),
-			"online":              health.online,
-			"latencyMs":           health.latencyMs,
-			"lastCheckAt":         health.lastCheckAt,
-			"lastError":           health.lastError,
-			"playbackMode":        client.Config.PlaybackMode,
-			"aggregationDisabled": client.Config.AggregationDisabled,
-			"residentProfileId":   client.Config.ResidentProfileID,
+			"id":                client.ID,
+			"index":             client.serverIndexValue(),
+			"name":              client.Name,
+			"url":               sanitizeUpstreamURL(client.BaseURL),
+			"online":            health.online,
+			"latencyMs":         health.latencyMs,
+			"lastCheckAt":       health.lastCheckAt,
+			"lastError":         health.lastError,
+			"playbackMode":      client.Config.PlaybackMode,
+			"residentProfileId": client.Config.ResidentProfileID,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -215,7 +213,6 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 			"spoofClient":         upstream.SpoofClient,
 			"residentProfileId":   upstream.ResidentProfileID,
 			"followRedirects":     upstream.FollowRedirects,
-			"aggregationDisabled": upstream.AggregationDisabled,
 			"proxyId":             valueOrNil(upstream.ProxyID),
 			"priorityMetadata":    upstream.PriorityMetadata,
 			"customUserAgent":     upstream.CustomUserAgent,
@@ -303,35 +300,6 @@ func parsePathUpstream(r *http.Request, cfg *Config) (int, *UpstreamConfig, bool
 		return idx, &cfg.Upstream[idx], true
 	}
 	return -1, nil, false
-}
-
-func (a *App) handleAdminUpstreamAggregation(w http.ResponseWriter, r *http.Request) {
-	a.grantCapacityMu.Lock()
-	defer a.grantCapacityMu.Unlock()
-
-	cfg := a.ConfigStore.Snapshot()
-	index, existing, ok := parsePathUpstream(r, &cfg)
-	if !ok {
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-	var body struct {
-		AggregationDisabled *bool `json:"aggregationDisabled"`
-	}
-	if err := decodeJSONBody(r, &body); err != nil || body.AggregationDisabled == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "aggregationDisabled must be a boolean"})
-		return
-	}
-	nextCfg := cfg
-	nextCfg.Upstream = append([]UpstreamConfig(nil), cfg.Upstream...)
-	nextCfg.Upstream[index].AggregationDisabled = *body.AggregationDisabled
-	if err := a.commitConfigSettingsOnly(nextCfg); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save aggregation settings"})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"success": true, "id": existing.ID, "index": index, "aggregationDisabled": *body.AggregationDisabled,
-	})
 }
 
 func (a *App) validateUpstreamAssignedCapacity(upstream UpstreamConfig, maxConcurrentSubmitted bool) error {
@@ -936,15 +904,52 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	a.grantCapacityMu.Lock()
-	defer a.grantCapacityMu.Unlock()
-
 	cfg := a.ConfigStore.Snapshot()
 	if strings.EqualFold(input.Username, cfg.Admin.Username) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名与管理员冲突"})
 		return
 	}
 	normalizedAllowed, limits, unknownServerID := adminUserGrantContext(cfg, input.AllowedServers)
+	if unknownServerID != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"code":     "UNKNOWN_UPSTREAM",
+			"message":  "未知的上游服务器",
+			"serverId": unknownServerID,
+		})
+		return
+	}
+	a.watchLifecycleMu.RLock()
+	pending := a.lifecyclePending
+	a.watchLifecycleMu.RUnlock()
+	if !pending {
+		if err := a.UserStore.precheckCreate(input.Username, normalizedAllowed, limits); err != nil {
+			if writeAdminUpstreamCapacityError(w, cfg, err) {
+				return
+			}
+			if strings.Contains(err.Error(), "already exists") {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名已存在"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+	}
+	// Hash password outside grantCapacityMu, watchLifecycleMu, and UserStore.mu.
+	hashed, err := HashPassword(input.Password)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	a.grantCapacityMu.Lock()
+	defer a.grantCapacityMu.Unlock()
+
+	cfg = a.ConfigStore.Snapshot()
+	if strings.EqualFold(input.Username, cfg.Admin.Username) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名与管理员冲突"})
+		return
+	}
+	normalizedAllowed, limits, unknownServerID = adminUserGrantContext(cfg, input.AllowedServers)
 	if unknownServerID != "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"code":     "UNKNOWN_UPSTREAM",
@@ -961,7 +966,7 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	user, err := a.UserStore.CreateWithServerLimits(input.Username, input.Password, normalizedAllowed, limits)
+	user, err := a.UserStore.createWithServerLimitsPrehashed(input.Username, input.Password, hashed, normalizedAllowed, limits)
 	if err != nil {
 		if writeAdminUpstreamCapacityError(w, cfg, err) {
 			return
@@ -993,6 +998,61 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
+	if input.Password != nil && *input.Password != "" {
+		if err := validatePassword("password", *input.Password); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+	}
+	prehashed := ""
+	if input.Password != nil {
+		cfg := a.ConfigStore.Snapshot()
+		if input.Username != nil && strings.EqualFold(*input.Username, cfg.Admin.Username) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名与管理员冲突"})
+			return
+		}
+		var preNormalizedAllowed *[]string
+		preLimits := ServerGrantLimits(nil)
+		if input.AllowedServers != nil {
+			normalized, currentLimits, unknownServerID := adminUserGrantContext(cfg, *input.AllowedServers)
+			if unknownServerID != "" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"code":     "UNKNOWN_UPSTREAM",
+					"message":  "未知的上游服务器",
+					"serverId": unknownServerID,
+				})
+				return
+			}
+			preNormalizedAllowed = &normalized
+			preLimits = currentLimits
+		}
+		a.watchLifecycleMu.RLock()
+		pending := a.lifecyclePending
+		a.watchLifecycleMu.RUnlock()
+		if !pending {
+			if err := a.UserStore.precheckUpdate(id, input.Username, preNormalizedAllowed, preLimits); err != nil {
+				if writeAdminUpstreamCapacityError(w, cfg, err) {
+					return
+				}
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			sourceSet := configuredSourceIDs(cfg)
+			for source, libraries := range input.HiddenLibraries {
+				if source != "" && libraries != nil && len(*libraries) > 0 && !sourceSet[source] {
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "hidden library source is no longer configured", "cleanupPending": false})
+					return
+				}
+			}
+		}
+		// Hash password outside grantCapacityMu, watchLifecycleMu, and UserStore.mu.
+		hashed, err := HashPassword(*input.Password)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		prehashed = hashed
+	}
 	a.grantCapacityMu.Lock()
 	defer a.grantCapacityMu.Unlock()
 
@@ -1000,12 +1060,6 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 	if input.Username != nil {
 		if strings.EqualFold(*input.Username, cfg.Admin.Username) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名与管理员冲突"})
-			return
-		}
-	}
-	if input.Password != nil && *input.Password != "" {
-		if err := validatePassword("password", *input.Password); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
 	}
@@ -1026,7 +1080,7 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	a.watchLifecycleMu.Lock()
 	defer a.watchLifecycleMu.Unlock()
-	if err := a.updateUserLifecycleLocked(id, input.Username, input.Password, input.Enabled,
+	if err := a.updateUserLifecycleLocked(id, input.Username, input.Password, prehashed, input.Enabled,
 		normalizedAllowed, limits, input.HiddenLibraries); err != nil {
 		if writeAdminUpstreamCapacityError(w, cfg, err) {
 			return

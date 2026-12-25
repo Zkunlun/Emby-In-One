@@ -60,8 +60,21 @@ func newFilterStub(t *testing.T, items []map[string]any) *filterStubUpstream {
 // would, then the paging the proxy asked for.
 func filterStubPage(items []map[string]any, query url.Values) ([]map[string]any, int) {
 	filters := query.Get("Filters")
+	var wantedIDs map[string]bool
+	if rawIDs := splitQueryList(query.Get("Ids")); len(rawIDs) > 0 {
+		wantedIDs = make(map[string]bool, len(rawIDs))
+		for _, id := range rawIDs {
+			wantedIDs[id] = true
+		}
+	}
 	matching := make([]map[string]any, 0, len(items))
 	for _, item := range items {
+		if len(wantedIDs) > 0 {
+			id, _ := item["Id"].(string)
+			if !wantedIDs[id] {
+				continue
+			}
+		}
 		if filterStubMatches(item, filters, query.Get("ParentId")) {
 			matching = append(matching, item)
 		}
@@ -661,8 +674,19 @@ func TestPrepareLocalUserFilterStripsCaseVariantPagingKeys(t *testing.T) {
 			t.Fatalf("status = %d body=%s", rr.Code, rr.Body.String())
 		}
 		forwarded := stub.lastItemRequest(t)
-		if forwarded.Has("startindex") || forwarded.Has("limit") || forwarded.Get("StartIndex") != "0" || forwarded.Get("Limit") != "5000" {
-			t.Fatalf("forwarded paging query retained lowercase keys: %v", forwarded)
+		if forwarded.Has("startindex") || forwarded.Has("limit") || forwarded.Get("StartIndex") != "0" || forwarded.Get("Limit") != strconv.Itoa(maxBatchIDCount) {
+			t.Fatalf("forwarded paging query for exact lookup unexpected: %v", forwarded)
+		}
+
+		rrUnplayed := doJSONRequest(t, handler, http.MethodGet,
+			"/Users/"+app.Auth.ProxyUserID()+"/Items?Filters=IsUnplayed&startindex=10&limit=5",
+			nil, userToken)
+		if rrUnplayed.Code != http.StatusOK {
+			t.Fatalf("unplayed status = %d body=%s", rrUnplayed.Code, rrUnplayed.Body.String())
+		}
+		forwardedUnplayed := stub.lastItemRequest(t)
+		if forwardedUnplayed.Has("startindex") || forwardedUnplayed.Has("limit") || forwardedUnplayed.Get("StartIndex") != "0" || forwardedUnplayed.Get("Limit") != "5000" {
+			t.Fatalf("forwarded paging query for IsUnplayed retained lowercase keys: %v", forwardedUnplayed)
 		}
 	})
 }

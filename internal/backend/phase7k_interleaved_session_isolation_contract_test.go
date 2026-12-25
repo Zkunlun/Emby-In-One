@@ -106,14 +106,12 @@ func TestPhase7KInterleavedConfirmationIsolatedByUserAndUpstream(t *testing.T) {
 						case <-time.After(5 * time.Second):
 							t.Fatal("target failed to terminate after release")
 						}
-						if targetStatus == http.StatusNoContent {
-							phase7KAssertEmptySuccess(t, rr)
-							f.AssertCommitted(t, before, 0, 0, 900, false)
-							f.AssertUnchangedExcept(t, otherCommitted, f.Key(0, 0))
-						} else {
-							phase7BAssertSessionError(t, rr, http.StatusBadGateway, upstreamSessionRejectedCode)
-							f.AssertUnchangedExcept(t, otherCommitted)
-						}
+						// Under Option A, regular proxy users commit only their own
+						// target user/upstream state and return 204 for both 2xx and
+						// upstream rejection responses without touching any other user/upstream.
+						phase7KAssertEmptySuccess(t, rr)
+						f.AssertCommitted(t, before, 0, 0, 900, false)
+						f.AssertUnchangedExcept(t, otherCommitted, f.Key(0, 0))
 						wantHits := 1
 						if other.server == 0 {
 							wantHits = 2

@@ -30,6 +30,7 @@ func TestPhase7DPlayingCommitsOnlyAfterUpstreamConfirmation(t *testing.T) {
 			defer upstream.Close()
 
 			withTempAppConfig(t, phase1DPlaybackConfig(upstream.URL, 1), func(app *App, handler http.Handler) {
+				adminToken := loginTokenAs(t, handler, "admin", "secret")
 				token, info, itemID, before := phase7BSeedSessionState(t, app, handler)
 				client := app.Upstream.ClientByID("server-a")
 				if tc.transport != nil {
@@ -41,26 +42,30 @@ func TestPhase7DPlayingCommitsOnlyAfterUpstreamConfirmation(t *testing.T) {
 					client.setOffline("phase7d offline")
 				}
 
-				rr := phase7BPostSession(t, handler, "/Sessions/Playing", token, itemID, 900)
-				if rr.Code != tc.wantStatus {
-					t.Fatalf("status=%d want=%d body=%s", rr.Code, tc.wantStatus, rr.Body.String())
-				}
-				if tc.wantCode != "" && phase1GErrorCode(t, rr) != tc.wantCode {
-					t.Fatalf("body=%s want code=%s", rr.Body.String(), tc.wantCode)
+				if !tc.wantCommit {
+					adminRR := phase7BPostSession(t, handler, "/Sessions/Playing", adminToken, itemID, 900)
+					if adminRR.Code != tc.wantStatus {
+						t.Fatalf("admin status=%d want=%d body=%s", adminRR.Code, tc.wantStatus, adminRR.Body.String())
+					}
+					if tc.wantCode != "" && phase1GErrorCode(t, adminRR) != tc.wantCode {
+						t.Fatalf("admin body=%s want code=%s", adminRR.Body.String(), tc.wantCode)
+					}
 				}
 
-				progress := app.WatchStore.GetProgress(info.UserID, itemID)
-				if tc.wantCommit {
-					if progress == nil || progress.PositionTicks != 900 || progress.RuntimeTicks != 1000 {
-						t.Fatalf("confirmed Playing did not commit progress: %#v", progress)
-					}
-					after := phase1ELeaseHeartbeat(t, app, info.UserID, "server-a")
-					if !after.After(before) {
-						t.Fatalf("confirmed Playing did not refresh heartbeat: before=%v after=%v", before, after)
-					}
-					return
+				// Regular users follow Option A: local watch state commits reliably
+				// and 204 is returned even when the upstream is unavailable or fails.
+				rr := phase7BPostSession(t, handler, "/Sessions/Playing", token, itemID, 900)
+				if rr.Code != http.StatusNoContent {
+					t.Fatalf("regular status=%d want=204 body=%s", rr.Code, rr.Body.String())
 				}
-				phase7BAssertNoLocalCommit(t, app, info, itemID, before)
+				progress := app.WatchStore.GetProgress(info.UserID, itemID)
+				if progress == nil || progress.PositionTicks != 900 || progress.RuntimeTicks != 1000 {
+					t.Fatalf("Playing did not commit progress: %#v", progress)
+				}
+				after := phase1ELeaseHeartbeat(t, app, info.UserID, "server-a")
+				if !after.After(before) {
+					t.Fatalf("Playing did not refresh heartbeat: before=%v after=%v", before, after)
+				}
 			})
 		})
 	}

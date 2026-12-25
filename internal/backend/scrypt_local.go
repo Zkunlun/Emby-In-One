@@ -51,10 +51,11 @@ func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
 
 func smix(block []byte, r, N int) {
 	x := bytesToWords(block)
+	y := make([]uint32, len(x))
 	v := make([]uint32, len(x)*N)
 	for i := 0; i < N; i++ {
 		copy(v[i*len(x):(i+1)*len(x)], x)
-		blockMix(x, r)
+		blockMix(x, y, r)
 	}
 	for i := 0; i < N; i++ {
 		j := int(integerify(x, r) & uint64(N-1))
@@ -62,7 +63,7 @@ func smix(block []byte, r, N int) {
 		for k := range x {
 			x[k] ^= v[base+k]
 		}
-		blockMix(x, r)
+		blockMix(x, y, r)
 	}
 	wordsToBytes(x, block)
 }
@@ -86,19 +87,16 @@ func integerify(x []uint32, r int) uint64 {
 	return uint64(x[index]) | uint64(x[index+1])<<32
 }
 
-func blockMix(b []uint32, r int) {
-	x := make([]uint32, 16)
-	copy(x, b[(2*r-1)*16:2*r*16])
-	y := make([]uint32, len(b))
-	tmp := make([]uint32, 16)
+func blockMix(b, y []uint32, r int) {
+	var x [16]uint32
+	copy(x[:], b[(2*r-1)*16:2*r*16])
 	for i := 0; i < 2*r; i++ {
 		start := i * 16
 		for j := 0; j < 16; j++ {
-			tmp[j] = x[j] ^ b[start+j]
+			x[j] ^= b[start+j]
 		}
-		salsa208(tmp)
-		copy(x, tmp)
-		copy(y[start:start+16], x)
+		salsa208(&x)
+		copy(y[start:start+16], x[:])
 	}
 	for i := 0; i < r; i++ {
 		copy(b[i*16:(i+1)*16], y[(i*2)*16:(i*2+1)*16])
@@ -106,9 +104,8 @@ func blockMix(b []uint32, r int) {
 	}
 }
 
-func salsa208(inout []uint32) {
-	x := make([]uint32, 16)
-	copy(x, inout)
+func salsa208(inout *[16]uint32) {
+	x := *inout
 	for i := 0; i < 4; i++ {
 		x[4] ^= bits.RotateLeft32(x[0]+x[12], 7)
 		x[8] ^= bits.RotateLeft32(x[4]+x[0], 9)
@@ -150,7 +147,7 @@ func salsa208(inout []uint32) {
 		x[14] ^= bits.RotateLeft32(x[13]+x[12], 13)
 		x[15] ^= bits.RotateLeft32(x[14]+x[13], 18)
 	}
-	for i := range inout {
+	for i := 0; i < 16; i++ {
 		inout[i] += x[i]
 	}
 }

@@ -1,5 +1,42 @@
 # Emby-In-One 更新日志
 
+## V1.5.3
+
+发布日期：以 GitHub Release 页面为准（V1.5.3）
+
+> 彻底修复普通用户观影进度/已看/收藏频繁上报失败、收藏列表与继续观看显示为空（含超过 5000 条媒体库截断以及不支持批量 `Ids=` 查询的第三方 Emby 上游）、管理后台新建/修改/删除用户突发性能毛刺，并彻底移除「不参与聚合（`aggregationDisabled`）」功能，确保所有上游节点统一参与聚合。
+
+### 观影状态可靠性与保号隔离
+
+- **普通用户本地优先可靠落库（Option A）与保号严格分离**：
+  - 普通代理用户在 `Playing` / `Progress` / `Stopped` / `PlayedItems` / `FavoriteItems` / `UserData` 及 `HideFromResume` 链路下，仍会尝试转发上游（含跨服/同服合并条目回退与 401/403 同步恢复重试）；即使上游离线、超时或返回错误，仍可靠落盘本地 SQLite `WatchStore` 并返回 `204` 或本地合成的 Emby `UserItemDataDto` `200`。
+  - **保号严格分离**：`scheduleKeepaliveVerification` 仅在上游明确返回 `2xx` 时触发，本地兜底绝不伪造保号成功。
+  - **乱序与撤权防护**：引入全局单调写入序号、淘汰水位线、`played`/`position` 交叉定序及合并规范 ID 双轨校验，阻断迟到旧请求覆盖新状态；跨源回退与 401 重试响应体排空后均强制复核实时授权，管理员错误响应与日志统一脱敏。
+- **客户端协议兼容**：
+  - 兼容 `PlaybackInfo` 后跳过 `/Sessions/Playing` 的隐式启动（带代次与单源校验，防止被替代旧会话或多源缓存淘汰误抢写）。
+  - 补齐 `Stopped` 与 `UserData` 浮点 Tick 规范化、空 JSON 请求体保留 `Content-Type`。
+- **上游 401/403 同步单飞恢复重试**：
+  - `UpstreamClient` 引入可等待的 `authDone` singleflight 恢复机制，在拿到全新非空 Token 且通过重放前授权复核后透明单次重试，消除上游会话过期引发的间歇 `502`/`503`。
+
+### 收藏与继续观看查询修复
+
+- **精确查询替代 5000 条截断扫描**：
+  - `IsFavorite` / `IsPlayed` / `IsResumable` 等正向本地筛选改为直接查询本地 `WatchStore` 可见记录再按 `Ids=` 字节与数量分片回源拉取元数据，彻底消除超过 5000 条片库时的截断与收藏显示为空。
+  - 严格保留 `ParentId` 容器归属（非递归校验直接父级、递归通过 `/Ancestors` 校验并在不可用时自动跨页分页回退，无 5000 条上限截断）、同服/跨服合并兄弟展开与回退、`IncludeItemTypes`/`ExcludeItemTypes`/`MediaTypes`/`Genres`/`Years`/`SearchTerm` 本地二次筛选及 `PersonIds` 跨分片保留。
+- **兼容忽略 `Ids=` 批量参数的第三方上游**：
+  - `requestBatchItems` / `requestBatchItemsManaged` 新增伪成功 `200` 检测（当上游忽略 `Ids=` 返回根媒体库文件夹等外来条目时，拒绝外来条目并自动回退逐条 `GET /Users/{uid}/Items/{id}`，受控 4 并发拉取并共享预算）。
+  - 在 `UpstreamClient` 维护带 10 分钟 TTL 与重连代次隔离的 `detailOnly` 运行时能力缓存，首次探测后后续收藏与继续观看直走逐条详情接口；同时移除 `media_resume.go` 列表请求中的 `MediaSources` 字段并支持续播同服合并兄弟关联。
+
+### 管理后台性能优化与功能清理
+
+- **新建/修改/删除用户突发性能开销优化**：
+  - 优化 `scrypt_local.go` 热循环实现零额外内存分配（`BenchmarkScryptKeyAuthParams` 实测分配次数 `-99.25%`、内存 `-68%`，RFC 7914 向量逐字节一致）。
+  - 将 `HashPassword` 移出全局与存储锁；收窄用户生命周期锁集合（不再阻塞 `IDStore.mu` 与 `ActivityStore.mu`）；改为单锁内存原地同步替代全表重载，并在未变更时跳过 `captured-headers.json` 落盘。
+- **彻底移除「不参与聚合（`aggregationDisabled`）」功能**：
+  - 删除后端配置字段、YAML 序列化、`PATCH /admin/api/upstream/{id}/aggregation` 路由、`aggregatedClients` / `aggregatedWatchScopeLocked` / `resolveWatchBrowseRoute` 等全部关联逻辑，以及前端面板开关/筛选/徽章和对应文档（旧版 `config.yaml` 残留的 `aggregationDisabled` 行升级时自动安全忽略）。
+
+---
+
 ## V1.5.2
 
 发布日期：以 GitHub Release 页面为准（V1.5.2）

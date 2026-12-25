@@ -85,14 +85,17 @@ func TestPhase7KFailedSessionCannotCommitAnyUserOrUpstreamState(t *testing.T) {
 						phase7HCorruptUpstreamBaseURL(client)
 					}
 					rr := phase1ESessionPost(t, f.Handler, path, f.Users[userIndex].Token, phase7KDeviceID, f.Body(userIndex, serverIndex, 700))
-					if tc.name == "auth preparation" {
-						phase7HAssertPreparationError(t, rr)
-					} else if tc.name == "URL preparation" {
+					if tc.name == "URL preparation" {
 						phase7HAssertClientInputPreparationError(t, rr)
+						f.AssertUnchangedExcept(t, before)
 					} else {
-						phase7BAssertSessionError(t, rr, tc.wantStatus, tc.wantCode)
+						// Under Option A, regular proxy users commit locally on upstream
+						// failure/offline/missing-auth-state, isolated strictly to the
+						// authenticated user and target upstream.
+						phase7KAssertEmptySuccess(t, rr)
+						f.AssertCommitted(t, before, userIndex, serverIndex, 700, false)
+						f.AssertUnchangedExcept(t, before, f.Key(userIndex, serverIndex))
 					}
-					f.AssertUnchangedExcept(t, before)
 					wantHits := 0
 					if tc.name == "HTTP rejection" {
 						wantHits = 1

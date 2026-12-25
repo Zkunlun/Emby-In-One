@@ -10,7 +10,7 @@ Authenticated clients call `GET /Items/Counts` (also `/emby/Items/Counts`; `HEAD
 
 ## Scope and Fields
 
-- **Authorization & liveness**: Queries only authorized, online upstreams with `aggregationDisabled` unset. If no eligible upstream exists, returns `200` with zeroed core counts.
+- **Authorization & liveness**: Queries all authorized, online upstreams. If no eligible upstream exists, returns `200` with zeroed core counts.
 - **Required core fields**: `MovieCount`, `SeriesCount`, `EpisodeCount`. Upstreams missing or returning invalid values for any core field are treated as failed for that request and skipped.
 - **Optional official fields**: `AlbumCount`, `ArtistCount`, `BookCount`, `BoxSetCount`, `GameCount`, `GameSystemCount`, `ItemCount`, `MusicVideoCount`, `ProgramCount`, `SongCount`, `TrailerCount`. An optional field is included **only when every successful upstream returned a valid nonnegative integer for it** (absent sources are never fabricated as `0`). Malformed optional fields do not invalidate the core three counts.
 - **Aggregation**: Sums per-source counts without cross-source deduplication, using `*big.Int` to prevent `int64` overflow across sources.
@@ -26,7 +26,7 @@ Authenticated clients call `GET /Items/Counts` (also `/emby/Items/Counts`; `HEAD
 | Condition | Client result |
 | --- | --- |
 | At least one authorized online upstream succeeds | `200` with core 3 counts + shared valid optional fields |
-| No authorized / online / aggregation-enabled upstreams | `200` with `{"MovieCount":0,"SeriesCount":0,"EpisodeCount":0}` |
+| No authorized / online upstreams | `200` with `{"MovieCount":0,"SeriesCount":0,"EpisodeCount":0}` |
 | All authorized online upstreams fail | `502` |
 | Unauthenticated, invalid token, or mid-flight revocation | `401` |
 | `UserId` targets another user or a raw upstream user ID | `403` |

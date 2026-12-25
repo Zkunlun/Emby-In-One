@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 )
@@ -47,6 +48,23 @@ func (e *sessionUpstreamError) Error() string {
 	default:
 		return "upstream session request failed"
 	}
+}
+
+func (e *sessionUpstreamError) LogDetail() string {
+	if e == nil {
+		return ""
+	}
+	if e.Kind == sessionUpstreamFailureRejected && e.UpstreamStatus > 0 {
+		return fmt.Sprintf("upstream session request was rejected (status %d)", e.UpstreamStatus)
+	}
+	return e.Error()
+}
+
+func sessionUpstreamErrorLogDetail(err error) string {
+	if sessionErr, ok := asSessionUpstreamError(err); ok {
+		return sessionErr.LogDetail()
+	}
+	return redactURLInError(err)
 }
 
 func (e *sessionUpstreamError) Unwrap() error {

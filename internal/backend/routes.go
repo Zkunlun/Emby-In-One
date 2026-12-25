@@ -39,7 +39,6 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/api/upstream", a.withContext(a.requireAdmin(a.handleAdminUpstreamList)))
 	mux.HandleFunc("POST /admin/api/upstream", a.withContext(a.requireAdmin(a.withAdminMutation(a.handleAdminUpstreamCreate))))
 	mux.HandleFunc("PUT /admin/api/upstream/{id}", a.withContext(a.requireAdmin(a.withAdminMutation(a.handleAdminUpstreamUpdate))))
-	mux.HandleFunc("PATCH /admin/api/upstream/{id}/aggregation", a.withContext(a.requireAdmin(a.withAdminMutation(a.handleAdminUpstreamAggregation))))
 	mux.HandleFunc("POST /admin/api/upstream/reorder", a.withContext(a.requireAdmin(a.withAdminMutation(a.handleAdminUpstreamReorder))))
 	mux.HandleFunc("DELETE /admin/api/upstream/{id}", a.withContext(a.requireAdmin(a.withAdminMutation(a.handleAdminUpstreamDelete))))
 	mux.HandleFunc("POST /admin/api/upstream/{id}/reconnect", a.withContext(a.requireAdmin(a.withAdminMutation(a.handleAdminUpstreamReconnect))))

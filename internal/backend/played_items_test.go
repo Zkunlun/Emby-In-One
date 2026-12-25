@@ -130,14 +130,30 @@ func TestPlayedItemsFailedForwardDoesNotWriteLocalState(t *testing.T) {
 	defer upstream.Close()
 
 	withTempAppConfig(t, singleUpstreamConfig(upstream.URL), func(app *App, handler http.Handler) {
+		adminToken := loginTokenAs(t, handler, "admin", "secret")
 		token := createRegularUser(t, handler)
 		virtualItem := app.IDStore.GetOrCreateVirtualID("item-a", app.Upstream.Clients()[0].ID)
-		rr := doAuthJSON(t, handler, http.MethodPost, "/Users/"+app.Auth.ProxyUserID()+"/PlayedItems/"+virtualItem, nil, token)
-		if rr.Code != http.StatusInternalServerError {
-			t.Fatalf("failed PlayedItems forward status = %d, want 500 (body=%s)", rr.Code, rr.Body.String())
+
+		// Admin preserves strict upstream-required contract.
+		adminRR := doAuthJSON(t, handler, http.MethodPost, "/Users/"+app.Auth.ProxyUserID()+"/PlayedItems/"+virtualItem, nil, adminToken)
+		if adminRR.Code != http.StatusInternalServerError {
+			t.Fatalf("admin failed PlayedItems forward status = %d, want 500 (body=%s)", adminRR.Code, adminRR.Body.String())
 		}
-		if progress := app.WatchStore.GetProgress(watchUserID(t, app, "child"), virtualItem); progress != nil {
-			t.Fatalf("local watched state was written after failed upstream forward: %#v", progress)
+
+		// Regular users follow Option A: persist locally and return synthesized 200 DTO.
+		rr := doAuthJSON(t, handler, http.MethodPost, "/Users/"+app.Auth.ProxyUserID()+"/PlayedItems/"+virtualItem, nil, token)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("regular failed PlayedItems forward status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+		}
+		var dto map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &dto); err != nil {
+			t.Fatalf("decode synthesized PlayedItems DTO: %v", err)
+		}
+		if dto["ItemId"] != virtualItem || dto["Played"] != true {
+			t.Fatalf("synthesized PlayedItems DTO = %#v", dto)
+		}
+		if progress := app.WatchStore.GetProgress(watchUserID(t, app, "child"), virtualItem); progress == nil || !progress.Played {
+			t.Fatalf("local watched state was not persisted under Option A: %#v", progress)
 		}
 	})
 }

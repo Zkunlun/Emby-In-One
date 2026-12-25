@@ -111,7 +111,6 @@ type UpstreamConfig struct {
 	SpoofClient         string
 	ResidentProfileID   string
 	FollowRedirects     bool
-	AggregationDisabled bool
 	ProxyID             string
 	PriorityMetadata    bool
 	StreamingURL        string   // first entry of StreamingURLs; kept as the single-value view
@@ -629,8 +628,6 @@ func assignListField(cfg *Config, listName string, index int, key, value string)
 			upstream.ResidentProfileID = parseStringValue(value)
 		case "followRedirects":
 			upstream.FollowRedirects = parseBoolValue(value)
-		case "aggregationDisabled":
-			upstream.AggregationDisabled = parseBoolValue(value)
 		case "proxyId":
 			upstream.ProxyID = parseStringValue(value)
 		case "priorityMetadata":
@@ -782,9 +779,6 @@ func renderConfigYAML(cfg *Config) string {
 			}
 			if !upstream.FollowRedirects {
 				fmt.Fprintf(&b, "    followRedirects: false\n")
-			}
-			if upstream.AggregationDisabled {
-				fmt.Fprintf(&b, "    aggregationDisabled: true\n")
 			}
 			if upstream.ProxyID != "" {
 				fmt.Fprintf(&b, "    proxyId: %s\n", yamlStr(upstream.ProxyID))

@@ -19,7 +19,6 @@ const countsCoreJSON = `{"MovieCount":4,"SeriesCount":2,"EpisodeCount":9}`
 type countsUpstream struct {
 	id        string
 	offline   bool
-	disabled  bool
 	noUserID  bool
 	transport testRoundTripper
 }
@@ -30,7 +29,7 @@ func newCountsApp(allowed []string, sources ...countsUpstream) *App {
 	for _, source := range sources {
 		upstream := UpstreamConfig{
 			ID: source.id, Name: source.id, URL: "http://" + source.id + ".invalid",
-			SpoofClient: "none", AggregationDisabled: source.disabled,
+			SpoofClient: "none",
 		}
 		userID := "real-" + source.id
 		if source.noUserID {
@@ -229,7 +228,6 @@ func TestMediaCountsScope(t *testing.T) {
 		{id: "a", transport: countsStaticReply(200, countsCoreJSON)},
 		{id: "b", transport: unexpected},
 		{id: "offline", offline: true, transport: unexpected},
-		{id: "disabled", disabled: true, transport: unexpected},
 		{id: "missing-user", noUserID: true, transport: unexpected},
 	}
 	for _, tc := range []struct {
@@ -237,8 +235,8 @@ func TestMediaCountsScope(t *testing.T) {
 		allowed []string
 		want    map[string]int64
 	}{
-		{"eligible only", []string{"a", "offline", "disabled"}, map[string]int64{"MovieCount": 4, "SeriesCount": 2, "EpisodeCount": 9}},
-		{"none eligible", []string{"offline", "disabled", "missing-user"}, map[string]int64{"MovieCount": 0, "SeriesCount": 0, "EpisodeCount": 0}},
+		{"eligible only", []string{"a", "offline"}, map[string]int64{"MovieCount": 4, "SeriesCount": 2, "EpisodeCount": 9}},
+		{"none eligible", []string{"offline", "missing-user"}, map[string]int64{"MovieCount": 0, "SeriesCount": 0, "EpisodeCount": 0}},
 		{"no grants", nil, map[string]int64{"MovieCount": 0, "SeriesCount": 0, "EpisodeCount": 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

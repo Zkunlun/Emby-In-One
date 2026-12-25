@@ -192,7 +192,7 @@ func (a *App) handleUserObject(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleUserViews(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
-	onlineClients := a.aggregatedClients(reqCtx)
+	onlineClients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
 	multiSource := len(onlineClients) > 1
 	hidden := a.hiddenLibrariesFor(reqCtx)

@@ -25,6 +25,7 @@ type playbackWatchSharedState struct {
 	TerminalSession     playbackWatchSession
 	Session             playbackWatchSession
 	Active              bool
+	ImplicitStarted     bool
 	Detached            bool
 	PendingStopped      bool
 	RebasedFromRevision int64
@@ -47,6 +48,7 @@ type playbackWatchAdmission struct {
 	UserRevision         int64
 	Token                string
 	RestartedSameContext bool
+	ImplicitStart        bool
 	seriesResumeHidden   bool
 }
 
@@ -108,6 +110,56 @@ func (cache *playbackWatchCache) sharedState(key playbackWatchSharedKey, now tim
 	return state
 }
 
+// preloadedEntryKeyLocked locates a non-closed, non-superseded
+// PlaybackInfo-preloaded entry that unambiguously proves (user, device,
+// playSession, server, item, version). Entries populated only by finishFetch
+// lack PlaybackInfoPreloaded and cannot authorize an implicit start.
+func (cache *playbackWatchCache) preloadedEntryKeyLocked(key playbackWatchCacheKey) (playbackWatchCacheKey, playbackWatchSession, bool) {
+	isEligible := func(entry *playbackWatchCacheEntry) bool {
+		return entry != nil && entry.PlaybackInfoPreloaded && !entry.Closed && !entry.Superseded && entry.Runtime.Source.valid()
+	}
+	if entry := cache.entries[key]; isEligible(entry) {
+		if key.Session.Source.MediaSourceID != "" {
+			if entry.Runtime.matches(key.Session.Source) {
+				return key, key.Session, true
+			}
+			return key, key.Session, false
+		}
+		if entry.Runtime.SingleMediaSource && entry.Runtime.matches(key.Session.Source) {
+			resolved := key.Session
+			resolved.Source.MediaSourceID = entry.Runtime.Source.MediaSourceID
+			return key, resolved, true
+		}
+		return key, key.Session, false
+	}
+	if key.Session.Source.MediaSourceID == "" {
+		var matchedKey playbackWatchCacheKey
+		var matchedMediaID string
+		for candidate, entry := range cache.entries {
+			if !isEligible(entry) || !samePlaybackWatchScope(key, candidate) {
+				continue
+			}
+			id := entry.Runtime.Source.MediaSourceID
+			if !entry.Runtime.SingleMediaSource {
+				return key, key.Session, false // Never infer uniqueness from surviving cache cardinality.
+			}
+			if id == "" || !entry.Runtime.matches(candidate.Session.Source) {
+				continue
+			}
+			if matchedMediaID != "" && matchedMediaID != id {
+				return key, key.Session, false // Ambiguous: multiple preloaded versions.
+			}
+			matchedKey, matchedMediaID = candidate, id
+		}
+		if matchedMediaID != "" {
+			resolved := key.Session
+			resolved.Source.MediaSourceID = matchedMediaID
+			return matchedKey, resolved, true
+		}
+	}
+	return key, key.Session, false
+}
+
 // Capture ordering and the old generation before any lifecycle request leaves.
 // A pending/failed Started does not replace the current owner or clear positions.
 func (cache *playbackWatchCache) admit(key playbackWatchCacheKey, kind playbackWatchEventKind) *playbackWatchAdmission {
@@ -122,13 +174,11 @@ func (cache *playbackWatchCache) admit(key playbackWatchCacheKey, kind playbackW
 	cache.prune(now)
 	sharedKey := playbackWatchSharedKey{UserID: session.ProxyUserID, ItemID: key.VirtualItemID}
 	state := cache.shared[sharedKey]
+	implicitStart := false
 	if kind == playbackWatchStarted {
 		state = cache.sharedState(sharedKey, now)
-	} else if state == nil {
-		return nil
-	}
-	if kind != playbackWatchStarted {
-		if !state.Active || !samePlaybackWatchIdentity(session, state.Session) {
+	} else if state != nil && state.Active {
+		if !samePlaybackWatchIdentity(session, state.Session) {
 			return nil
 		}
 		if session.Source.MediaSourceID == "" {
@@ -141,6 +191,24 @@ func (cache *playbackWatchCache) admit(key playbackWatchCacheKey, kind playbackW
 			return nil
 		}
 		key = cache.activeKey(key)
+	} else {
+		// Allow Progress/Stopped directly after PlaybackInfo (without Started),
+		// unless this exact session already terminated or a newer generation was
+		// claimed by another session. Bare Progress or finishFetch-only entries
+		// remain rejected.
+		if state != nil && state.TerminalSequence > 0 && samePlaybackWatchIdentity(session, state.TerminalSession) {
+			return nil
+		}
+		entryKey, resolvedSession, ok := cache.preloadedEntryKeyLocked(key)
+		if !ok {
+			return nil
+		}
+		if preloaded := cache.entries[entryKey]; state != nil && preloaded.PreloadGeneration < state.Generation && !samePlaybackWatchIdentity(resolvedSession, state.Session) {
+			return nil
+		}
+		key, session = entryKey, resolvedSession
+		state = cache.sharedState(sharedKey, now)
+		implicitStart = true
 	}
 	entry := cache.entries[key]
 	if entry != nil && entry.Closed && kind != playbackWatchStarted {
@@ -172,6 +240,7 @@ func (cache *playbackWatchCache) admit(key playbackWatchCacheKey, kind playbackW
 		SharedKey: sharedKey, State: state, ResetRevision: state.ResetRevision,
 		Generation: state.Generation, Sequence: state.NextSequence, VisibilitySeq: cache.visibilitySeq, Kind: kind, Session: session,
 		RestartedSameContext: kind == playbackWatchStarted && state.Active && samePlaybackWatchIdentity(session, state.Session),
+		ImplicitStart:        implicitStart,
 		Snapshot:             playbackWatchSnapshot{Key: key, Entry: entry, Value: value, Sequence: entry.NextSequence},
 	}
 }
@@ -192,6 +261,7 @@ func (cache *playbackWatchCache) commitAdmitted(admission *playbackWatchAdmissio
 	if state != admission.State || state.ResetRevision != admission.ResetRevision || entry != snapshot.Entry {
 		return nil
 	}
+	implicitClaimed := false
 	if event.Kind == playbackWatchStarted {
 		if event.Failed {
 			return nil
@@ -203,12 +273,32 @@ func (cache *playbackWatchCache) commitAdmitted(admission *playbackWatchAdmissio
 			state.Generation != admission.ConfirmedGeneration || state.Session != session {
 			return nil
 		}
+	} else if admission.ImplicitStart {
+		if !state.Active {
+			if entry.Superseded ||
+				(state.TerminalSequence > 0 && samePlaybackWatchIdentity(session, state.TerminalSession)) ||
+				(state.Generation > admission.Generation && !samePlaybackWatchIdentity(session, state.Session)) ||
+				state.Generation != admission.Generation {
+				return nil
+			}
+			if !cache.claimStartedLocked(admission, state, entry, session) {
+				return nil
+			}
+			implicitClaimed = true
+		} else if state.Session != session ||
+			(state.Generation != admission.Generation &&
+				!(state.Generation == admission.Generation+1 &&
+					state.StartedSequence > 0 &&
+					admission.Sequence > state.StartedSequence &&
+					(state.TerminalSequence == 0 || admission.Sequence > state.TerminalSequence))) {
+			return nil
+		}
 	} else if !state.Active || state.Generation != admission.Generation || state.Session != session {
 		return nil
 	}
 	state.Seen = time.Now()
-	stale := admission.Sequence < state.LastCommitted ||
-		(event.Kind != playbackWatchStarted && admission.Sequence == state.LastCommitted)
+	stale := !implicitClaimed && (admission.Sequence < state.LastCommitted ||
+		(event.Kind != playbackWatchStarted && admission.Sequence == state.LastCommitted))
 	admission.seriesResumeHidden = cache.isSeriesHiddenBefore(admission.SharedKey.UserID, metadata.SeriesVirtualID, admission.VisibilitySeq)
 	var err error
 	if !stale {
@@ -259,6 +349,7 @@ func (cache *playbackWatchCache) claimStartedLocked(admission *playbackWatchAdmi
 	state.StartedSequence = admission.Sequence
 	state.LastCommitted = admission.Sequence
 	state.Session, state.Active = session, true
+	state.ImplicitStarted = admission.ImplicitStart
 	state.PendingStopped = false
 	state.Detached = false
 	state.RebasedFromRevision, state.RebasedRevision = -1, -1
@@ -268,6 +359,19 @@ func (cache *playbackWatchCache) claimStartedLocked(admission *playbackWatchAdmi
 	entry.Position = playbackPositionCandidate{}
 	entry.Closed, entry.Active = false, true
 	entry.LastCommitted = 0
+	for peerKey, peer := range cache.entries {
+		if peer == nil {
+			continue
+		}
+		if peerKey.VirtualItemID == admission.SharedKey.ItemID &&
+			peerKey.Session.ProxyUserID == admission.SharedKey.UserID &&
+			!samePlaybackWatchScope(admission.Snapshot.Key, peerKey) {
+			peer.PlaybackInfoPreloaded = false
+			peer.Superseded = true
+			peer.Closed = true
+			peer.Position = playbackPositionCandidate{}
+		}
+	}
 	return true
 }
 
@@ -367,8 +471,14 @@ func (a *App) stopAdmittedPlaybackLease(r *http.Request, serverID, playSessionID
 	defer a.watchPlayback.mu.Unlock()
 	state := a.watchPlayback.shared[playbackWatchSharedKey{UserID: lease.UserID, ItemID: a.IDStore.CanonicalMergeID(lease.ItemID)}]
 	if state != nil && state.Active && state.Session.Source.ServerID == serverID {
-		if admission == nil || admission.State != state || admission.ResetRevision != state.ResetRevision ||
-			admission.Generation != state.Generation || admission.Session.PlaySessionID != playSessionID {
+		sameAdmission := admission != nil && admission.State == state &&
+			admission.ResetRevision == state.ResetRevision &&
+			admission.Session.PlaySessionID == playSessionID
+		matchedGeneration := sameAdmission && (admission.Generation == state.Generation ||
+			(admission.ImplicitStart && state.Session == admission.Session &&
+				admission.Generation+1 == state.Generation &&
+				admission.Sequence > state.StartedSequence))
+		if !matchedGeneration {
 			return false
 		}
 	}

@@ -41,25 +41,41 @@ func TestUserDataDualWriteHappensAfterForward(t *testing.T) {
 	defer upstream.Close()
 
 	withTempAppConfig(t, singleUpstreamConfig(upstream.URL), func(app *App, handler http.Handler) {
+		adminToken := loginTokenAs(t, handler, "admin", "secret")
 		userToken := createRegularUser(t, handler)
 		virtualItem := app.IDStore.GetOrCreateVirtualID("item-a", app.Upstream.Clients()[0].ID)
 
-		rr := doAuthJSON(t, handler, http.MethodPost, "/Users/"+app.Auth.ProxyUserID()+"/Items/"+virtualItem+"/UserData",
-			map[string]any{"Played": true}, userToken)
-		if rr.Code != http.StatusInternalServerError {
-			t.Fatalf("UserData status = %d, want 500 (body=%s)", rr.Code, rr.Body.String())
+		// Admin preserves strict upstream-required contract.
+		adminRR := doAuthJSON(t, handler, http.MethodPost, "/Users/"+app.Auth.ProxyUserID()+"/Items/"+virtualItem+"/UserData",
+			map[string]any{"Played": true}, adminToken)
+		if adminRR.Code != http.StatusInternalServerError {
+			t.Fatalf("admin UserData status = %d, want 500 (body=%s)", adminRR.Code, adminRR.Body.String())
 		}
 
-		// The upstream rejected the change, so nothing may have been recorded locally.
-		if progress := app.WatchStore.GetProgress(watchUserID(t, app, "child"), virtualItem); progress != nil {
-			t.Fatalf("local watch record written despite a failed forward: %#v", progress)
+		// Regular users follow Option A: persist locally and return synthesized 200 DTO.
+		rr := doAuthJSON(t, handler, http.MethodPost, "/Users/"+app.Auth.ProxyUserID()+"/Items/"+virtualItem+"/UserData",
+			map[string]any{"Played": true}, userToken)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("regular UserData status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+		}
+		var dto map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &dto); err != nil {
+			t.Fatalf("decode synthesized UserData DTO: %v", err)
+		}
+		if dto["ItemId"] != virtualItem || dto["Played"] != true {
+			t.Fatalf("synthesized UserData DTO = %#v", dto)
+		}
+
+		progress := app.WatchStore.GetProgress(watchUserID(t, app, "child"), virtualItem)
+		if progress == nil || !progress.Played {
+			t.Fatalf("local watch record not persisted under Option A: %#v", progress)
 		}
 		played, err := app.WatchStore.GetPlayedItems(watchUserID(t, app, "child"))
 		if err != nil {
 			t.Fatalf("GetPlayedItems: %v", err)
 		}
-		if len(played) != 0 {
-			t.Fatalf("local played list is not empty after a failed forward: %#v", played)
+		if len(played) != 1 || played[0].VirtualItemID != virtualItem {
+			t.Fatalf("local played list = %#v, want [%s]", played, virtualItem)
 		}
 	})
 }
@@ -127,21 +143,33 @@ func TestUserDataFailedForwardDoesNotCreateSkeletonRecord(t *testing.T) {
 	defer upstream.Close()
 
 	withTempAppConfig(t, singleUpstreamConfig(upstream.URL), func(app *App, handler http.Handler) {
+		adminToken := loginTokenAs(t, handler, "admin", "secret")
 		userToken := createRegularUser(t, handler)
 		virtualItem := app.IDStore.GetOrCreateVirtualID("item-a", app.Upstream.Clients()[0].ID)
 
 		for i := 0; i < 3; i++ {
 			rr := doAuthJSON(t, handler, http.MethodPost, "/Users/"+app.Auth.ProxyUserID()+"/Items/"+virtualItem+"/UserData",
-				map[string]any{"Played": true}, userToken)
+				map[string]any{"Played": true}, adminToken)
 			if rr.Code != http.StatusInternalServerError {
-				t.Fatalf("attempt %d: status = %d, want 500", i, rr.Code)
+				t.Fatalf("admin attempt %d: status = %d, want 500", i, rr.Code)
 			}
 		}
 		if got := atomic.LoadInt32(&attempts); got != 3 {
-			t.Fatalf("upstream saw %d forward(s), want 3", got)
+			t.Fatalf("upstream saw %d admin forward(s), want 3", got)
 		}
 		if progress := app.WatchStore.GetProgress(watchUserID(t, app, "child"), virtualItem); progress != nil {
-			t.Fatalf("skeleton record created by failed forwards: %#v", progress)
+			t.Fatalf("skeleton record created by admin failed forwards: %#v", progress)
+		}
+
+		// Regular user under Option A persists a properly routed record (non-empty ServerID/OriginalItemID).
+		rr := doAuthJSON(t, handler, http.MethodPost, "/Users/"+app.Auth.ProxyUserID()+"/Items/"+virtualItem+"/UserData",
+			map[string]any{"Played": true}, userToken)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("regular Option A status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+		}
+		progress := app.WatchStore.GetProgress(watchUserID(t, app, "child"), virtualItem)
+		if progress == nil || !progress.Played || progress.ServerID == "" || progress.OriginalItemID != "item-a" {
+			t.Fatalf("Option A record missing valid route metadata: %#v", progress)
 		}
 	})
 }

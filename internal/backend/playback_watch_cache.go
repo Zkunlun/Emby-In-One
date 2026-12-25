@@ -16,18 +16,21 @@ type playbackWatchCacheKey struct {
 }
 
 type playbackWatchCacheEntry struct {
-	Metadata      WatchProgress
-	Runtime       playbackRuntimeCandidate
-	Position      playbackPositionCandidate
-	Live          bool
-	Closed        bool
-	Active        bool
-	FetchAttempts int
-	Fetching      bool
-	LastFetch     time.Time
-	Seen          time.Time
-	NextSequence  uint64
-	LastCommitted uint64
+	Metadata              WatchProgress
+	Runtime               playbackRuntimeCandidate
+	Position              playbackPositionCandidate
+	Live                  bool
+	Closed                bool
+	Active                bool
+	PlaybackInfoPreloaded bool
+	PreloadGeneration     uint64
+	Superseded            bool
+	FetchAttempts         int
+	Fetching              bool
+	LastFetch             time.Time
+	Seen                  time.Time
+	NextSequence          uint64
+	LastCommitted         uint64
 }
 
 type playbackWatchSnapshot struct {
@@ -42,12 +45,36 @@ type playbackWatchSeriesHidden struct {
 	Seen     time.Time
 }
 
+type userStateMutationSeq struct {
+	played   uint64
+	favorite uint64
+	position uint64
+	seen     time.Time
+}
+
+func (s *userStateMutationSeq) maxSeq() uint64 {
+	if s == nil {
+		return 0
+	}
+	m := s.played
+	if s.favorite > m {
+		m = s.favorite
+	}
+	if s.position > m {
+		m = s.position
+	}
+	return m
+}
+
 type playbackWatchCache struct {
-	mu            sync.Mutex
-	entries       map[playbackWatchCacheKey]*playbackWatchCacheEntry
-	shared        map[playbackWatchSharedKey]*playbackWatchSharedState
-	seriesHidden  map[playbackWatchSharedKey]playbackWatchSeriesHidden
-	visibilitySeq uint64
+	mu                  sync.Mutex
+	entries             map[playbackWatchCacheKey]*playbackWatchCacheEntry
+	shared              map[playbackWatchSharedKey]*playbackWatchSharedState
+	seriesHidden        map[playbackWatchSharedKey]playbackWatchSeriesHidden
+	userStateSeq        map[playbackWatchSharedKey]*userStateMutationSeq
+	nextUserStateSeq    uint64
+	evictedUserStateSeq uint64
+	visibilitySeq       uint64
 }
 
 func (cache *playbackWatchCache) leaseMetadata(lease PlaybackLeaseSnapshot) WatchProgress {
@@ -77,6 +104,11 @@ func (cache *playbackWatchCache) prune(now time.Time) {
 	for key, entry := range cache.seriesHidden {
 		if now.Sub(entry.Seen) > activeStreamTTL {
 			delete(cache.seriesHidden, key)
+		}
+	}
+	for key, entry := range cache.userStateSeq {
+		if now.Sub(entry.seen) > activeStreamTTL {
+			cache.evictUserStateSeqLocked(key, entry)
 		}
 	}
 }
@@ -384,6 +416,139 @@ func (cache *playbackWatchCache) remember(key playbackWatchCacheKey, metadata Wa
 	}
 	if runtime.Source.valid() {
 		entry.Runtime = runtime
+		entry.PlaybackInfoPreloaded = true
+		entry.Superseded = false
+		if state := cache.shared[playbackWatchSharedKey{UserID: key.Session.ProxyUserID, ItemID: key.VirtualItemID}]; state != nil {
+			entry.PreloadGeneration = state.Generation
+		} else {
+			entry.PreloadGeneration = 0
+		}
 	}
 	entry.Live = entry.Live || live
+}
+
+func (cache *playbackWatchCache) evictUserStateSeqLocked(key playbackWatchSharedKey, entry *userStateMutationSeq) {
+	if maxSeq := entry.maxSeq(); maxSeq > cache.evictedUserStateSeq {
+		cache.evictedUserStateSeq = maxSeq
+	}
+	delete(cache.userStateSeq, key)
+}
+
+func (cache *playbackWatchCache) ensureUserStateSeqRoomLocked(now time.Time, protect playbackWatchSharedKey) {
+	for key, entry := range cache.userStateSeq {
+		if key != protect && now.Sub(entry.seen) > activeStreamTTL {
+			cache.evictUserStateSeqLocked(key, entry)
+		}
+	}
+	if len(cache.userStateSeq) < playbackWatchCacheLimit {
+		return
+	}
+	var oldestKey playbackWatchSharedKey
+	var oldest *userStateMutationSeq
+	for candidate, val := range cache.userStateSeq {
+		if candidate == protect {
+			continue
+		}
+		if oldest == nil || val.seen.Before(oldest.seen) {
+			oldestKey, oldest = candidate, val
+		}
+	}
+	if oldest != nil {
+		cache.evictUserStateSeqLocked(oldestKey, oldest)
+	}
+}
+
+func (cache *playbackWatchCache) beginUserStateMutation(userID, itemID string) uint64 {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	cache.nextUserStateSeq++
+	return cache.nextUserStateSeq
+}
+
+func (cache *playbackWatchCache) userStateAspectAllowedForKeyLocked(userID, itemID, aspect string, seq uint64) bool {
+	if itemID == "" {
+		return true
+	}
+	entry := cache.userStateSeq[playbackWatchSharedKey{UserID: userID, ItemID: itemID}]
+	if entry == nil {
+		return seq > cache.evictedUserStateSeq
+	}
+	var committed uint64
+	switch aspect {
+	case "played":
+		committed = entry.played
+	case "favorite":
+		committed = entry.favorite
+	case "position":
+		committed = entry.position
+	default:
+		return true
+	}
+	if committed == 0 {
+		return seq > cache.evictedUserStateSeq
+	}
+	return seq >= committed
+}
+
+// userStateAspectAllowedLocked checks whether seq is not older than the last
+// committed sequence for aspect across both initial and current canonical keys.
+// Absent keys reject sequences at or below the eviction watermark.
+// Must be called with cache.mu held.
+func (cache *playbackWatchCache) userStateAspectAllowedLocked(userID, initialItemID, currentItemID, aspect string, seq uint64) bool {
+	if seq == 0 {
+		return true
+	}
+	if !cache.userStateAspectAllowedForKeyLocked(userID, initialItemID, aspect, seq) {
+		return false
+	}
+	if currentItemID != initialItemID && !cache.userStateAspectAllowedForKeyLocked(userID, currentItemID, aspect, seq) {
+		return false
+	}
+	return true
+}
+
+func (cache *playbackWatchCache) recordUserStateAspectKeyLocked(userID, itemID, aspect string, seq uint64, now time.Time, protect playbackWatchSharedKey) {
+	if itemID == "" {
+		return
+	}
+	if cache.userStateSeq == nil {
+		cache.userStateSeq = make(map[playbackWatchSharedKey]*userStateMutationSeq)
+	}
+	key := playbackWatchSharedKey{UserID: userID, ItemID: itemID}
+	entry := cache.userStateSeq[key]
+	if entry == nil {
+		cache.ensureUserStateSeqRoomLocked(now, protect)
+		entry = &userStateMutationSeq{seen: now}
+		cache.userStateSeq[key] = entry
+	}
+	entry.seen = now
+	switch aspect {
+	case "played":
+		if seq > entry.played {
+			entry.played = seq
+		}
+	case "favorite":
+		if seq > entry.favorite {
+			entry.favorite = seq
+		}
+	case "position":
+		if seq > entry.position {
+			entry.position = seq
+		}
+	}
+}
+
+// recordUserStateAspectLocked records seq as committed for aspect on both the
+// current canonical key and (if changed by a merge during I/O) the initial key.
+// Must be called with cache.mu held after the DB write succeeds.
+func (cache *playbackWatchCache) recordUserStateAspectLocked(userID, initialItemID, currentItemID, aspect string, seq uint64) {
+	if seq == 0 {
+		return
+	}
+	now := time.Now()
+	protect := playbackWatchSharedKey{UserID: userID, ItemID: currentItemID}
+	cache.recordUserStateAspectKeyLocked(userID, currentItemID, aspect, seq, now, playbackWatchSharedKey{})
+	if initialItemID != "" && initialItemID != currentItemID {
+		cache.recordUserStateAspectKeyLocked(userID, initialItemID, aspect, seq, now, protect)
+	}
 }

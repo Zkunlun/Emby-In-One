@@ -153,10 +153,34 @@ func (s *UserStore) Create(username, password string, allowedServers []string) (
 }
 
 // CreateWithServerLimits creates a user and all of its explicit upstream grants
-// atomically with respect to authorization capacity. The store write lock covers
-// both the capacity check and the SQLite transaction, so concurrent creators
-// cannot both observe the same final free slot and over-allocate it.
+// atomically with respect to authorization capacity. Password hashing runs
+// outside the store lock after a fast read-locked precheck; the store write lock
+// then re-validates uniqueness and capacity alongside the SQLite transaction, so
+// concurrent creators cannot both observe the same final free slot and
+// over-allocate it.
 func (s *UserStore) CreateWithServerLimits(username, password string, allowedServers []string, limits ServerGrantLimits) (*User, error) {
+	allowedServers = uniqueServerIDs(allowedServers)
+	if err := s.precheckCreate(username, allowedServers, limits); err != nil {
+		return nil, err
+	}
+	hashed, err := HashPassword(password)
+	if err != nil {
+		return nil, fmt.Errorf("hash password: %w", err)
+	}
+	return s.createWithServerLimitsPrehashed(username, password, hashed, allowedServers, limits)
+}
+
+func (s *UserStore) precheckCreate(username string, allowedServers []string, limits ServerGrantLimits) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if _, exists := s.byName[strings.ToLower(username)]; exists {
+		return fmt.Errorf("username already exists")
+	}
+	return s.validateCreateCapacityLocked(allowedServers, limits)
+}
+
+func (s *UserStore) createWithServerLimitsPrehashed(username, password, hashed string, allowedServers []string, limits ServerGrantLimits) (*User, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -168,10 +192,8 @@ func (s *UserStore) CreateWithServerLimits(username, password string, allowedSer
 	if err := s.validateCreateCapacityLocked(allowedServers, limits); err != nil {
 		return nil, err
 	}
-
-	hashed, err := HashPassword(password)
-	if err != nil {
-		return nil, fmt.Errorf("hash password: %w", err)
+	if hashed == "" {
+		return nil, fmt.Errorf("hash password: missing precomputed hash")
 	}
 
 	id := randomHex(16)
@@ -208,8 +230,8 @@ func (s *UserStore) CreateWithServerLimits(username, password string, allowedSer
 }
 
 // validateCreateCapacityLocked checks every distinct requested grant against the
-// current in-memory assignment count. The caller must hold s.mu for writing and
-// must keep it held until the create transaction and in-memory insert complete.
+// current in-memory assignment count. The caller must hold s.mu for reading
+// (fast-fail precheck) or writing (authoritative check held until commit).
 func (s *UserStore) validateCreateCapacityLocked(allowedServers []string, limits ServerGrantLimits) error {
 	seen := make(map[string]struct{}, len(allowedServers))
 	for _, serverID := range allowedServers {
@@ -354,14 +376,86 @@ func (s *UserStore) Update(id string, username *string, password *string, enable
 // UpdateWithServerLimits updates a user and any explicit upstream grant changes
 // atomically with respect to authorization capacity. Only newly added grants are
 // capacity-checked; grants the user already owns do not consume another slot.
+// When password is non-nil, hashing runs outside the store write lock.
 func (s *UserStore) UpdateWithServerLimits(id string, username *string, password *string, enabled *bool, allowedServers *[]string, limits ServerGrantLimits) error {
+	prehashed := ""
+	if password != nil {
+		if err := s.precheckUpdate(id, username, allowedServers, limits); err != nil {
+			return err
+		}
+		value, err := HashPassword(*password)
+		if err != nil {
+			return fmt.Errorf("hash password: %w", err)
+		}
+		prehashed = value
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.updateWithServerLimitsLocked(id, username, password, enabled, allowedServers, limits, nil)
+	return s.updateWithServerLimitsLocked(id, username, password, prehashed, enabled, allowedServers, limits, nil)
+}
+
+func (s *UserStore) precheckUpdate(id string, username *string, allowedServers *[]string, limits ServerGrantLimits) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	user, ok := s.users[id]
+	if !ok {
+		return fmt.Errorf("user not found: %s", id)
+	}
+	if username != nil && strings.ToLower(*username) != strings.ToLower(user.Username) {
+		if _, exists := s.byName[strings.ToLower(*username)]; exists {
+			return fmt.Errorf("username already exists")
+		}
+	}
+	if allowedServers != nil {
+		normalizedAllowed := uniqueServerIDs(*allowedServers)
+		addedServers, _ := diffServerIDs(user.AllowedServers, normalizedAllowed)
+		if err := s.validateAddedServerCapacityLocked(addedServers, limits); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func diffServerIDs(current, next []string) (added []string, removed []string) {
+	oldAllowed := uniqueServerIDs(current)
+	oldSet := make(map[string]struct{}, len(oldAllowed))
+	for _, serverID := range oldAllowed {
+		oldSet[serverID] = struct{}{}
+	}
+	newSet := make(map[string]struct{}, len(next))
+	for _, serverID := range next {
+		newSet[serverID] = struct{}{}
+		if _, alreadyOwned := oldSet[serverID]; !alreadyOwned {
+			added = append(added, serverID)
+		}
+	}
+	for _, serverID := range oldAllowed {
+		if _, kept := newSet[serverID]; !kept {
+			removed = append(removed, serverID)
+		}
+	}
+	return added, removed
+}
+
+func (s *UserStore) validateAddedServerCapacityLocked(addedServers []string, limits ServerGrantLimits) error {
+	for _, serverID := range addedServers {
+		limit, limited := limits[serverID]
+		if !limited || limit <= 0 {
+			continue
+		}
+		assigned := s.countUsersForServerLocked(serverID)
+		if assigned >= limit {
+			return newUpstreamCapacityFullError(serverID, limit, assigned)
+		}
+	}
+	return nil
 }
 
 // after runs SQL only inside this transaction, with participating stores locked.
-func (s *UserStore) updateWithServerLimitsLocked(id string, username *string, password *string, enabled *bool, allowedServers *[]string, limits ServerGrantLimits, after func() error) error {
+// When password is non-nil, prehashed must contain the precomputed scrypt hash so
+// hashing never runs while store or lifecycle locks are held.
+func (s *UserStore) updateWithServerLimitsLocked(id string, username *string, password *string, prehashed string, enabled *bool, allowedServers *[]string, limits ServerGrantLimits, after func() error) error {
 
 	user, ok := s.users[id]
 	if !ok {
@@ -379,33 +473,9 @@ func (s *UserStore) updateWithServerLimitsLocked(id string, username *string, pa
 	var removedServers []string
 	if allowedServers != nil {
 		normalizedAllowed = uniqueServerIDs(*allowedServers)
-		oldAllowed := uniqueServerIDs(user.AllowedServers)
-		oldSet := make(map[string]struct{}, len(oldAllowed))
-		for _, serverID := range oldAllowed {
-			oldSet[serverID] = struct{}{}
-		}
-		newSet := make(map[string]struct{}, len(normalizedAllowed))
-		for _, serverID := range normalizedAllowed {
-			newSet[serverID] = struct{}{}
-			if _, alreadyOwned := oldSet[serverID]; !alreadyOwned {
-				addedServers = append(addedServers, serverID)
-			}
-		}
-		for _, serverID := range oldAllowed {
-			if _, kept := newSet[serverID]; !kept {
-				removedServers = append(removedServers, serverID)
-			}
-		}
-
-		for _, serverID := range addedServers {
-			limit, limited := limits[serverID]
-			if !limited || limit <= 0 {
-				continue
-			}
-			assigned := s.countUsersForServerLocked(serverID)
-			if assigned >= limit {
-				return newUpstreamCapacityFullError(serverID, limit, assigned)
-			}
+		addedServers, removedServers = diffServerIDs(user.AllowedServers, normalizedAllowed)
+		if err := s.validateAddedServerCapacityLocked(addedServers, limits); err != nil {
+			return err
 		}
 	}
 
@@ -416,15 +486,14 @@ func (s *UserStore) updateWithServerLimitsLocked(id string, username *string, pa
 	hashed := ""
 	secret := ""
 	if password != nil {
-		value, err := HashPassword(*password)
-		if err != nil {
-			return fmt.Errorf("hash password: %w", err)
+		if prehashed == "" {
+			return fmt.Errorf("hash password: missing precomputed hash")
 		}
 		valueSecret, err := s.secrets.encrypt(id, *password)
 		if err != nil {
 			return fmt.Errorf("encrypt password: %w", err)
 		}
-		hashed = value
+		hashed = prehashed
 		secret = valueSecret
 	}
 
@@ -509,6 +578,7 @@ func uniqueServerIDs(serverIDs []string) []string {
 		seen[serverID] = struct{}{}
 		unique = append(unique, serverID)
 	}
+	sort.Strings(unique)
 	return unique
 }
 

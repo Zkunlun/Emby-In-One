@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,6 +16,8 @@ import (
 const maxBatchDetailRequests = 64
 
 const maxBatchItemRequests = maxBatchDetailRequests + 2
+
+const maxBatchDetailConcurrency = 4
 
 var errBatchItemBudgetExhausted = errors.New("upstream item lookup budget exhausted or closed")
 
@@ -26,9 +29,43 @@ type batchItemBudget struct {
 	stopped  bool
 }
 
+func (b *batchItemBudget) reserve() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stopped || b.requests >= maxBatchItemRequests {
+		return false
+	}
+	b.requests++
+	return true
+}
+
+func (b *batchItemBudget) remaining() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stopped {
+		return 0
+	}
+	rem := maxBatchItemRequests - b.requests
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+func (b *batchItemBudget) stop() {
+	b.mu.Lock()
+	b.stopped = true
+	b.mu.Unlock()
+}
+
 func upstreamStatusIs(err error, status int) bool {
 	var response *upstreamHTTPStatusError
 	return errors.As(err, &response) && response.StatusCode == status
+}
+
+func shouldFallbackBatchStatus(err error) bool {
+	return upstreamStatusIs(err, http.StatusBadRequest) ||
+		upstreamStatusIs(err, http.StatusMethodNotAllowed)
 }
 
 func hasBatchItemIDs(query url.Values) bool {
@@ -48,14 +85,114 @@ func isItemIDsKey(key string) bool {
 	return strings.EqualFold(key, "Ids") || strings.EqualFold(key, "ItemIds")
 }
 
+func extractWantedBatchIDs(query url.Values) map[string]bool {
+	wanted := make(map[string]bool)
+	for name, values := range query {
+		if !isItemIDsKey(name) {
+			continue
+		}
+		for _, value := range values {
+			for _, id := range splitQueryList(value) {
+				if id != "" {
+					wanted[id] = true
+				}
+			}
+		}
+	}
+	return wanted
+}
+
+func expandSameServerAliasIDs(wanted map[string]bool, serverID string, idStore *IDStore) map[string]bool {
+	if len(wanted) == 0 || idStore == nil || serverID == "" {
+		return wanted
+	}
+	var expanded map[string]bool
+	add := func(alias string) {
+		if alias == "" || wanted[alias] || expanded[alias] {
+			return
+		}
+		if expanded == nil {
+			expanded = make(map[string]bool, len(wanted)+2)
+			for existing := range wanted {
+				expanded[existing] = true
+			}
+		}
+		expanded[alias] = true
+	}
+	for id := range wanted {
+		if _, resolved, ok := idStore.ResolveOriginalIDForServer(id, serverID); ok && resolved != nil {
+			for _, other := range resolved.OtherInstances {
+				if other.ServerID == serverID {
+					add(other.OriginalID)
+				}
+			}
+		}
+		for _, gid := range idStore.MergeGroupsForItem(serverID, id) {
+			group := idStore.ResolveMergeGroup(gid)
+			if group == nil {
+				continue
+			}
+			for _, member := range group.Members {
+				if member.Ref.ServerID == serverID {
+					add(member.Ref.ItemID)
+				}
+			}
+			for _, legacy := range group.LegacyItems {
+				if legacy.ServerID == serverID {
+					add(legacy.OriginalID)
+				}
+			}
+		}
+	}
+	if expanded != nil {
+		return expanded
+	}
+	return wanted
+}
+
+// inspectBatchIDsPayload detects upstreams that answer HTTP 200 on /Items or
+// /Users/{uid}/Items while ignoring Ids= (for example returning root
+// CollectionFolder libraries). Any foreign or identity-less item rejects the
+// whole payload so unrelated records are never returned.
+func inspectBatchIDsPayload(payload any, wanted map[string]bool) (any, bool) {
+	if len(wanted) == 0 {
+		return payload, false
+	}
+	for _, item := range asItems(payload) {
+		id := mergeWireItemID(item)
+		if id == "" || !wanted[id] {
+			return nil, true
+		}
+	}
+	return payload, false
+}
+
+func emptyItemsPayload() map[string]any {
+	return map[string]any{
+		"Items":            []any{},
+		"TotalRecordCount": 0,
+		"StartIndex":       0,
+	}
+}
+
 // query carries IDs already translated into this client's namespace. Return
 // whether all results are detail DTOs so callers can skip duplicate hydration.
-func (a *App) requestBatchItems(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values, budget *batchItemBudget) (_ any, _ bool, retErr error) {
-	budget.mu.Lock()
-	defer budget.mu.Unlock()
+func (a *App) requestBatchItems(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values, budget *batchItemBudget) (any, bool, error) {
+	return a.requestBatchItemsMode(ctx, reqCtx, client, query, budget, false)
+}
+
+// requestBatchItemsManaged is for EIO-managed callers that enforce ParentId,
+// Genres, Years, SearchTerm, Filters, type filters, and sorting locally.
+// During detail fallback it ignores unsupported list query parameters and caps
+// IDs to the remaining budget instead of failing the entire list.
+func (a *App) requestBatchItemsManaged(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values, budget *batchItemBudget) (any, bool, error) {
+	return a.requestBatchItemsMode(ctx, reqCtx, client, query, budget, true)
+}
+
+func (a *App) requestBatchItemsMode(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values, budget *batchItemBudget, relaxed bool) (_ any, _ bool, retErr error) {
 	defer func() {
 		if retErr != nil {
-			budget.stopped = true
+			budget.stop()
 		}
 	}()
 	if err := ctx.Err(); err != nil {
@@ -64,81 +201,258 @@ func (a *App) requestBatchItems(ctx context.Context, reqCtx *RequestContext, cli
 	if !a.isServerAllowed(reqCtx, client.ID) {
 		return nil, false, errMediaAccessDenied
 	}
-	fetch := func(ctx context.Context, path string, params url.Values) (any, error) {
-		if budget.stopped || budget.requests >= maxBatchItemRequests {
+	fetch := func(callCtx context.Context, path string, params url.Values) (any, error) {
+		if !budget.reserve() {
 			return nil, errBatchItemBudgetExhausted
 		}
-		budget.requests++
-		return client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, path, params, nil)
+		return client.RequestJSON(callCtx, reqCtx, a.Identity, http.MethodGet, path, params, nil)
 	}
+
 	rootQuery := cloneValues(query)
 	removePathScopedItemsUserQuery(rootQuery)
 	userID := client.clientUserID()
 	if userID != "" {
 		rootQuery.Set("UserId", userID)
 	}
-	payload, err := fetch(ctx, "/Items", rootQuery)
-	if !upstreamStatusIs(err, http.StatusBadRequest) || userID == "" {
-		return payload, false, err
-	}
-	if ctx.Err() != nil || !a.isServerAllowed(reqCtx, client.ID) {
-		return nil, false, err
-	}
 	userPath := "/Users/" + url.PathEscape(userID) + "/Items"
 	userQuery := cloneValues(query)
 	removePathScopedItemsUserQuery(userQuery)
-	payload, err = fetch(ctx, userPath, userQuery)
-	if !upstreamStatusIs(err, http.StatusBadRequest) {
+	wantedIDs := expandSameServerAliasIDs(extractWantedBatchIDs(userQuery), client.ID, a.IDStore)
+
+	detailOnly, capGen := client.batchIDsCapability()
+	if userID != "" && detailOnly {
+		if ids, detailQuery, ok := batchDetailQuery(userQuery, relaxed); ok {
+			return a.fetchBatchDetailItems(ctx, reqCtx, client, userPath, query, ids, detailQuery, budget, relaxed, true, false, capGen)
+		}
+	}
+
+	payload, err := fetch(ctx, "/Items", rootQuery)
+	step1Ignored := false
+	step1FallbackStatus := false
+	if err == nil {
+		payload, step1Ignored = inspectBatchIDsPayload(payload, wantedIDs)
+		if !step1Ignored {
+			return payload, false, nil
+		}
+	} else {
+		step1FallbackStatus = shouldFallbackBatchStatus(err)
+	}
+	if userID == "" || (!step1Ignored && !step1FallbackStatus) {
+		if step1Ignored {
+			return emptyItemsPayload(), false, nil
+		}
 		return payload, false, err
 	}
-	ids, detailQuery, ok := batchDetailQuery(userQuery)
-	if !ok {
+	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	if len(ids) > maxBatchItemRequests-budget.requests {
-		return nil, false, errBatchItemBudgetExhausted
+	if !a.isServerAllowed(reqCtx, client.ID) {
+		return nil, false, errMediaAccessDenied
 	}
+
+	payload, err = fetch(ctx, userPath, userQuery)
+	step2Ignored := false
+	step2FallbackStatus := false
+	if err == nil {
+		payload, step2Ignored = inspectBatchIDsPayload(payload, wantedIDs)
+		if !step2Ignored {
+			return payload, false, nil
+		}
+	} else {
+		step2FallbackStatus = shouldFallbackBatchStatus(err)
+	}
+	if !step2Ignored && !step2FallbackStatus {
+		return payload, false, err
+	}
+
+	ids, detailQuery, ok := batchDetailQuery(userQuery, relaxed)
+	if !ok {
+		if step2Ignored {
+			return emptyItemsPayload(), false, nil
+		}
+		return nil, false, err
+	}
+	markDetailOnlyOnSuccess := step2Ignored || (step1FallbackStatus && step2FallbackStatus)
+	return a.fetchBatchDetailItems(ctx, reqCtx, client, userPath, query, ids, detailQuery, budget, relaxed, false, markDetailOnlyOnSuccess, capGen)
+}
+
+func (a *App) fetchBatchDetailItems(
+	ctx context.Context,
+	reqCtx *RequestContext,
+	client *UpstreamClient,
+	userPath string,
+	query url.Values,
+	ids []string,
+	detailQuery url.Values,
+	budget *batchItemBudget,
+	relaxed bool,
+	alreadyDetailOnly bool,
+	markDetailOnlyOnSuccess bool,
+	capGen uint64,
+) (any, bool, error) {
+	rem := budget.remaining()
+	if !relaxed {
+		if len(ids) > rem {
+			return nil, false, errBatchItemBudgetExhausted
+		}
+	} else {
+		if rem <= 0 {
+			return nil, false, errBatchItemBudgetExhausted
+		}
+		if len(ids) > rem {
+			ids = ids[:rem]
+		}
+	}
+
 	timeout := time.Duration(a.ConfigStore.Snapshot().Timeouts.Global) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
 	detailCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	items := make([]map[string]any, 0, len(ids))
-	succeeded, notFound := 0, 0
-	var lastBadRequest error
-	for _, id := range ids {
+
+	slots := make([]map[string]any, len(ids))
+	var (
+		mu             sync.Mutex
+		succeeded      int
+		notFound       int
+		lastBadRequest error
+		fatalErr       error
+	)
+
+	recordFatal := func(err error) {
+		mu.Lock()
+		if fatalErr == nil {
+			fatalErr = err
+		}
+		mu.Unlock()
+		cancel()
+	}
+
+	fetchOne := func(idx int, id string) bool {
+		if err := detailCtx.Err(); err != nil {
+			recordFatal(err)
+			return false
+		}
+		if !a.isServerAllowed(reqCtx, client.ID) {
+			recordFatal(errMediaAccessDenied)
+			return false
+		}
+		if !budget.reserve() {
+			recordFatal(errBatchItemBudgetExhausted)
+			return false
+		}
+		value, err := client.RequestJSON(detailCtx, reqCtx, a.Identity, http.MethodGet, userPath+"/"+url.PathEscape(id), detailQuery, nil)
+		switch {
+		case upstreamStatusIs(err, http.StatusNotFound):
+			mu.Lock()
+			notFound++
+			mu.Unlock()
+			return true
+		case upstreamStatusIs(err, http.StatusBadRequest):
+			mu.Lock()
+			lastBadRequest = err
+			mu.Unlock()
+			return true
+		case err != nil:
+			recordFatal(err)
+			return false
+		}
+		item, ok := value.(map[string]any)
+		if !ok || mergeWireItemID(item) != id {
+			return true
+		}
+		mu.Lock()
+		succeeded++
+		mu.Unlock()
+		if batchDetailTypeMatches(query, item, relaxed) {
+			slots[idx] = item
+		}
+		return true
+	}
+
+	startIdx := 0
+	if !alreadyDetailOnly && len(ids) > 1 {
+		// Probe the first item sequentially before fanning out so an upstream
+		// error or early client cancellation aborts after a single detail call.
+		if !fetchOne(0, ids[0]) {
+			mu.Lock()
+			err := fatalErr
+			mu.Unlock()
+			if err == nil {
+				err = detailCtx.Err()
+			}
+			return nil, false, err
+		}
 		if err := detailCtx.Err(); err != nil {
 			return nil, false, err
 		}
 		if !a.isServerAllowed(reqCtx, client.ID) {
 			return nil, false, errMediaAccessDenied
 		}
-		value, err := fetch(detailCtx, userPath+"/"+url.PathEscape(id), detailQuery)
-		switch {
-		case upstreamStatusIs(err, http.StatusNotFound):
-			notFound++
-			continue
-		case upstreamStatusIs(err, http.StatusBadRequest):
-			lastBadRequest = err
-			continue
-		case err != nil:
-			return nil, false, err
+		startIdx = 1
+	}
+
+	remaining := len(ids) - startIdx
+	if remaining > 0 {
+		workers := min(maxBatchDetailConcurrency, remaining)
+		nextIdx := int64(startIdx) - 1
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				defer wg.Done()
+				for {
+					if detailCtx.Err() != nil {
+						return
+					}
+					idx := int(atomic.AddInt64(&nextIdx, 1))
+					if idx >= len(ids) {
+						return
+					}
+					if !fetchOne(idx, ids[idx]) {
+						return
+					}
+				}
+			}()
 		}
-		succeeded++
-		item, ok := value.(map[string]any)
-		if ok && mergeWireItemID(item) == id && batchDetailTypeMatches(query, itemText(item, "Type")) {
-			items = append(items, item)
-		}
+		wg.Wait()
+	}
+
+	if fatalErr != nil {
+		return nil, false, fatalErr
+	}
+	if err := detailCtx.Err(); err != nil {
+		return nil, false, err
+	}
+	if !a.isServerAllowed(reqCtx, client.ID) {
+		return nil, false, errMediaAccessDenied
 	}
 	if succeeded == 0 && notFound == 0 && lastBadRequest != nil {
 		return nil, false, lastBadRequest
+	}
+	if succeeded > 0 && markDetailOnlyOnSuccess {
+		client.markDetailOnlyBatchIDsIfGen(capGen)
+	}
+
+	items := make([]map[string]any, 0, len(ids))
+	for _, item := range slots {
+		if item != nil {
+			items = append(items, item)
+		}
+	}
+	if relaxed {
+		return map[string]any{
+			"Items":            toAnySlice(items),
+			"TotalRecordCount": len(items),
+			"StartIndex":       0,
+		}, true, nil
 	}
 	sortItemMetadata(items, query, true)
 	return paginateItems(items, query), true, nil
 }
 
-func batchDetailQuery(query url.Values) ([]string, url.Values, bool) {
+func batchDetailQuery(query url.Values, relaxed bool) ([]string, url.Values, bool) {
 	detail := make(url.Values)
 	ids := make([]string, 0)
 	seen := make(map[string]bool)
@@ -146,7 +460,7 @@ func batchDetailQuery(query url.Values) ([]string, url.Values, bool) {
 	for name, values := range query {
 		switch strings.ToLower(name) {
 		case "ids", "itemids":
-			if idKey {
+			if !relaxed && idKey {
 				return nil, nil, false
 			}
 			idKey = true
@@ -169,21 +483,92 @@ func batchDetailQuery(query url.Values) ([]string, url.Values, bool) {
 			"x-emby-client", "x-emby-client-version", "x-emby-device-name", "x-emby-device-id",
 			"x-emby-language", "x-emby-authorization", "user-agent", "reqformat":
 			// Fields are a list selector. Paging, type filters and sorting are local.
+		case "parentid", "genres", "years", "searchterm", "mediatypes",
+			"collapseboxsetitems", "groupitemsintocollections", "userid":
+			if !relaxed {
+				return nil, nil, false
+			}
+			// Explicit allowlist of parameters that EIO's managed callers
+			// enforce locally (ParentId, Genres, Years, SearchTerm, MediaTypes)
+			// or that are presentation/user-scoping hints.
 		default:
-			// Item detail cannot enforce arbitrary list filters such as ParentId,
-			// SearchTerm or Filters. Preserve the upstream error in this case.
+			// Never bypass unsupported list filters such as PersonIds, Studios,
+			// Tags, OfficialRatings, or unstripped Filters (e.g. Likes) even
+			// in managed mode.
 			return nil, nil, false
 		}
 	}
-	for _, key := range splitQueryList(query.Get(queryKey(query, "SortBy"))) {
-		if _, supported := localItemLess(key, false); !supported {
-			return nil, nil, false
+	if !relaxed {
+		for _, key := range splitQueryList(query.Get(queryKey(query, "SortBy"))) {
+			if _, supported := localItemLess(key, false); !supported {
+				return nil, nil, false
+			}
 		}
+		return ids, detail, len(ids) > 0 && len(ids) <= maxBatchDetailRequests
 	}
-	return ids, detail, len(ids) > 0 && len(ids) <= maxBatchDetailRequests
+	return ids, detail, len(ids) > 0
 }
 
-func batchDetailTypeMatches(query url.Values, kind string) bool {
+func queryMediaTypes(query url.Values) []string {
+	var out []string
+	for key, values := range query {
+		if !strings.EqualFold(key, "MediaTypes") {
+			continue
+		}
+		for _, raw := range values {
+			out = append(out, splitQueryList(raw)...)
+		}
+	}
+	return out
+}
+
+func itemMatchesMediaTypes(item map[string]any, mediaTypes []string) bool {
+	if len(mediaTypes) == 0 {
+		return true
+	}
+	mediaType := strings.TrimSpace(itemText(item, "MediaType"))
+	if mediaType != "" {
+		for _, wanted := range mediaTypes {
+			if strings.EqualFold(mediaType, wanted) {
+				return true
+			}
+		}
+		return false
+	}
+	kind := strings.TrimSpace(itemText(item, "Type"))
+	for _, wanted := range mediaTypes {
+		switch strings.ToLower(wanted) {
+		case "video":
+			switch strings.ToLower(kind) {
+			case "movie", "episode", "video", "musicvideo", "trailer":
+				return true
+			}
+		case "audio":
+			switch strings.ToLower(kind) {
+			case "audio", "musictrack", "audiobook":
+				return true
+			}
+		case "photo":
+			if strings.EqualFold(kind, "photo") {
+				return true
+			}
+		case "book":
+			if strings.EqualFold(kind, "book") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func batchDetailTypeMatches(query url.Values, item map[string]any, relaxed bool) bool {
+	if !itemMatchesMediaTypes(item, queryMediaTypes(query)) {
+		return false
+	}
+	if relaxed {
+		return true
+	}
+	kind := itemText(item, "Type")
 	included := splitQueryList(query.Get(queryKey(query, "IncludeItemTypes")))
 	excluded := splitQueryList(query.Get(queryKey(query, "ExcludeItemTypes")))
 	return (len(included) == 0 || containsFilter(included, kind)) && !containsFilter(excluded, kind)

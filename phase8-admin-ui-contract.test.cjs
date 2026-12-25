@@ -258,12 +258,11 @@ test('network capture prefill strips metadata and UA usage locks the delete acti
 });
 test('rendered rows show health, capacity and keyboard reordering boundaries', () => {
   const markup = render(Upstreams, { filter: '全部' }, {
-    upstream: [node, { ...secondNode, aggregationDisabled: true, streamingUrlStates: [{ url: 'fixture', state: 'dead' }] }],
+    upstream: [node, { ...secondNode, streamingUrlStates: [{ url: 'fixture', state: 'dead' }] }],
     'upstream-activity': { enabled: true, items: [{ serverId: 'b', keepaliveEnabled: true, keepaliveDays: 20, status: 'warning', remainingDays: 2 }] }
   });
   assert.match(markup, /2 \/ 3/);
   assert.match(markup, /0 \/ 不限/);
-  assert.match(markup, /不参与聚合/);
   assert.match(markup, /剩.*2.*天/);
   assert.match(markup, /data-state="dead"/);
   assert.match(markup, /<button[^>]*disabled=""[^>]*>上移<\/button>/);

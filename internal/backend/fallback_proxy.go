@@ -276,12 +276,7 @@ func (a *App) resolveFallbackTarget(r *http.Request, reqCtx *RequestContext) (*U
 			}
 		}
 	}
-	var online []*UpstreamClient
-	if len(constraints) == 0 {
-		online = a.aggregatedClients(reqCtx)
-	} else {
-		online = a.allowedClients(reqCtx)
-	}
+	online := a.allowedClients(reqCtx)
 	var target *UpstreamClient
 	for _, client := range online {
 		matches := true

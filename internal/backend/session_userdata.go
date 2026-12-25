@@ -2,10 +2,13 @@ package backend
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net/http"
 	"net/url"
 	"strings"
@@ -222,13 +225,18 @@ func (a *App) recordSessionWatchEvent(r *http.Request, virtualItemID string, bod
 // enrichWatchProgressMetadata fetches item details from upstream and populates
 // metadata fields on the WatchProgress (type, series info, name, etc.).
 func (a *App) enrichWatchProgressMetadata(r *http.Request, reqCtx *RequestContext, p *WatchProgress, originalItemID string, serverID string) {
+	if a.Upstream == nil {
+		return
+	}
 	client := a.Upstream.ClientByID(serverID)
 	if client == nil || !client.IsOnline() || originalItemID == "" {
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), playbackWatchMetadataTimeout)
+	defer cancel()
 	q := url.Values{}
 	q.Set("Fields", "ProviderIds")
-	payload, err := client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Users/"+client.clientUserID()+"/Items/"+originalItemID, q, nil)
+	payload, err := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Users/"+client.clientUserID()+"/Items/"+originalItemID, q, nil)
 	if err != nil {
 		return
 	}
@@ -446,6 +454,48 @@ func (a *App) handleStoppedPreparationError(w http.ResponseWriter, r *http.Reque
 	return true
 }
 
+// normalizeTickFields converts integral floating-point/decimal JSON numbers
+// (e.g. 12345.0) in the specified Emby tick fields to exact int64 values before
+// forwarding upstream or parsing locally, while leaving non-numeric, negative,
+// overflowing, and non-integral values untouched for validation.
+func normalizeTickFields(body map[string]any, fields ...string) {
+	if body == nil {
+		return
+	}
+	for _, field := range fields {
+		raw, exists := body[field]
+		if !exists || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case json.Number:
+			if _, err := v.Int64(); err == nil {
+				continue
+			}
+			if r, ok := new(big.Rat).SetString(v.String()); ok && r.IsInt() && r.Num().IsInt64() {
+				if n := r.Num().Int64(); n >= 0 {
+					body[field] = n
+				}
+			}
+		case float64:
+			const exactIntegerLimit = 1 << 53
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v < exactIntegerLimit && math.Trunc(v) == v {
+				body[field] = int64(v)
+			}
+		}
+	}
+}
+
+// normalizeSessionTickFields normalizes tick fields on Sessions/Playing* payloads.
+func normalizeSessionTickFields(body map[string]any) {
+	normalizeTickFields(body, "PositionTicks", "RunTimeTicks", "PlaybackStartTimeTicks")
+}
+
+func isClientInputPreparationError(err error) bool {
+	prep, ok := asPreparationError(err)
+	return ok && prep.Kind != "missing-upstream-auth-state"
+}
+
 func (a *App) handleSessionPlaying(w http.ResponseWriter, r *http.Request) {
 	payload, err := decodeOptionalJSON(r)
 	if err != nil {
@@ -472,38 +522,55 @@ func (a *App) handleSessionPlaying(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
 		return
 	}
+	normalizeSessionTickFields(body)
 	r = a.admitSessionWatchRequest(r, virtualItemID, body, serverID, playbackWatchStarted)
 	if a.playbackDeviceIDRequired(requestContextFrom(r.Context()), serverID) {
 		writePlaybackDeviceIDRequired(w)
 		return
 	}
+	regular := isRegularProxyUser(r)
 	client, available := a.sessionUpstreamClient(serverID)
 	if !available {
-		writeSessionUpstreamUnavailable(w)
-		return
-	}
-	if err := a.forwardNoContent(r, client, http.MethodPost, "/Sessions/Playing", nil, body); err != nil {
-		// A preparation failure means the request never left the process, so the
-		// client gets the preparation status and no local progress is recorded for
-		// a play event that was never announced upstream.
-		if status, ok := preparationErrorStatus(err); ok {
-			writeJSON(w, status, preparationErrorBody(err))
+		if !regular {
+			writeSessionUpstreamUnavailable(w)
 			return
 		}
 		if a.Logger != nil {
-			a.Logger.Warnf("Sessions/Playing upstream error (server %s): %v", serverID, err)
+			a.Logger.Warnf("Sessions/Playing upstream unavailable (server %s), persisting locally", serverID)
 		}
-		if !writeSessionUpstreamError(w, err) {
-			writeJSON(w, http.StatusBadGateway, map[string]any{
-				"code":    upstreamSessionFailedCode,
-				"message": "Upstream session request failed",
-			})
-		}
+		a.recordSessionWatchEvent(r, virtualItemID, body, serverID, playbackWatchStarted)
+		a.heartbeatPlaybackLease(requestContextFrom(r.Context()), serverID)
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if err := a.forwardNoContent(r, client, http.MethodPost, "/Sessions/Playing", nil, body); err != nil {
+		// A client-input preparation failure means the request never left the
+		// process and reflects invalid request construction; preserve it without
+		// recording local progress.
+		if status, ok := preparationErrorStatus(err); ok {
+			if !regular || isClientInputPreparationError(err) {
+				writeJSON(w, status, preparationErrorBody(err))
+				return
+			}
+		}
+		if a.Logger != nil {
+			a.Logger.Warnf("Sessions/Playing upstream error (server %s): %s", serverID, sessionUpstreamErrorLogDetail(err))
+		}
+		if !regular {
+			if !writeSessionUpstreamError(w, err) {
+				writeJSON(w, http.StatusBadGateway, map[string]any{
+					"code":    upstreamSessionFailedCode,
+					"message": "Upstream session request failed",
+				})
+			}
+			return
+		}
+	}
 
-	// Local watch state and the lease heartbeat commit only after the upstream
-	// has confirmed the Playing event with a 2xx response.
+	// Regular proxy users follow Option A (local-first reliable watch state):
+	// commit local watch state and lease heartbeat even when the upstream is
+	// unavailable or rejects the session update. Administrators keep strict
+	// upstream-confirmation semantics above.
 	a.recordSessionWatchEvent(r, virtualItemID, body, serverID, playbackWatchStarted)
 	a.heartbeatPlaybackLease(requestContextFrom(r.Context()), serverID)
 	w.WriteHeader(http.StatusNoContent)
@@ -535,38 +602,54 @@ func (a *App) handleSessionPlayingProgress(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
 		return
 	}
+	normalizeSessionTickFields(body)
 	r = a.admitSessionWatchRequest(r, virtualItemID, body, serverID, playbackWatchProgress)
 	if a.playbackDeviceIDRequired(requestContextFrom(r.Context()), serverID) {
 		writePlaybackDeviceIDRequired(w)
 		return
 	}
+	regular := isRegularProxyUser(r)
 	client, available := a.sessionUpstreamClient(serverID)
+	upstreamConfirmed := false
 	if !available {
-		writeSessionUpstreamUnavailable(w)
-		return
-	}
-	if err := a.forwardNoContent(r, client, http.MethodPost, "/Sessions/Playing/Progress", nil, body); err != nil {
-		if status, ok := preparationErrorStatus(err); ok {
-			writeJSON(w, status, preparationErrorBody(err))
+		if !regular {
+			writeSessionUpstreamUnavailable(w)
 			return
 		}
 		if a.Logger != nil {
-			a.Logger.Warnf("Sessions/Playing/Progress upstream error (server %s): %v", serverID, err)
+			a.Logger.Warnf("Sessions/Playing/Progress upstream unavailable (server %s), persisting locally", serverID)
 		}
-		if !writeSessionUpstreamError(w, err) {
-			writeJSON(w, http.StatusBadGateway, map[string]any{
-				"code":    upstreamSessionFailedCode,
-				"message": "Upstream session request failed",
-			})
+	} else if err := a.forwardNoContent(r, client, http.MethodPost, "/Sessions/Playing/Progress", nil, body); err != nil {
+		if status, ok := preparationErrorStatus(err); ok {
+			if !regular || isClientInputPreparationError(err) {
+				writeJSON(w, status, preparationErrorBody(err))
+				return
+			}
 		}
-		return
+		if a.Logger != nil {
+			a.Logger.Warnf("Sessions/Playing/Progress upstream error (server %s): %s", serverID, sessionUpstreamErrorLogDetail(err))
+		}
+		if !regular {
+			if !writeSessionUpstreamError(w, err) {
+				writeJSON(w, http.StatusBadGateway, map[string]any{
+					"code":    upstreamSessionFailedCode,
+					"message": "Upstream session request failed",
+				})
+			}
+			return
+		}
+	} else {
+		upstreamConfirmed = true
 	}
 
-	// Local watch state and the lease heartbeat commit only after the upstream
-	// has confirmed the Progress event with a 2xx response.
+	// Regular proxy users commit local watch state and lease heartbeat even on
+	// upstream failure/offline. Keepalive verification strictly requires an
+	// upstream 2xx confirmation so offline local saves never spoof upstream activity.
 	a.recordSessionWatchEvent(r, virtualItemID, body, serverID, playbackWatchProgress)
-	if upstreamItemID, ticks, played := sessionKeepalivePayloadFlags(body); ticks > 0 {
-		a.scheduleKeepaliveVerification(requestContextFrom(r.Context()), serverID, upstreamItemID, "verified_progress", ticks, played)
+	if upstreamConfirmed {
+		if upstreamItemID, ticks, played := sessionKeepalivePayloadFlags(body); ticks > 0 {
+			a.scheduleKeepaliveVerification(requestContextFrom(r.Context()), serverID, upstreamItemID, "verified_progress", ticks, played)
+		}
 	}
 	a.heartbeatPlaybackLease(requestContextFrom(r.Context()), serverID)
 	w.WriteHeader(http.StatusNoContent)
@@ -599,6 +682,7 @@ func (a *App) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
 		return
 	}
+	normalizeSessionTickFields(body)
 	r = a.admitSessionWatchRequest(r, virtualItemID, body, serverID, playbackWatchStopped)
 	if a.playbackDeviceIDRequired(requestContextFrom(r.Context()), serverID) {
 		// Preserve the terminal handler shape. Without an admitted device/session
@@ -623,7 +707,7 @@ func (a *App) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request
 			return
 		}
 		if a.Logger != nil {
-			a.Logger.Warnf("Sessions/Playing/Stopped upstream error (server %s): %v", serverID, err)
+			a.Logger.Warnf("Sessions/Playing/Stopped upstream error (server %s): %s", serverID, sessionUpstreamErrorLogDetail(err))
 		}
 	}
 	if stoppedConfirmed {
@@ -829,9 +913,247 @@ func (a *App) handlePlayedItemRemoveCompat(w http.ResponseWriter, r *http.Reques
 	a.handlePlayedItemState(w, r, http.MethodPost, false, true)
 }
 
+type userStateForwardCandidate struct {
+	ServerID   string
+	OriginalID string
+	Client     *UpstreamClient
+}
+
+func (a *App) onlineUserStateCandidates(resolved *routeResolution) []userStateForwardCandidate {
+	if resolved == nil || a.Upstream == nil {
+		return nil
+	}
+	candidates := make([]userStateForwardCandidate, 0, len(resolved.OtherInstances)+1)
+	if resolved.Client != nil && resolved.Client.IsOnline() {
+		candidates = append(candidates, userStateForwardCandidate{
+			ServerID:   resolved.ServerID,
+			OriginalID: resolved.OriginalID,
+			Client:     resolved.Client,
+		})
+	}
+	for _, other := range resolved.OtherInstances {
+		if other.ServerID == "" || other.OriginalID == "" {
+			continue
+		}
+		client := a.Upstream.ClientByID(other.ServerID)
+		if client == nil || !client.IsOnline() {
+			continue
+		}
+		candidates = append(candidates, userStateForwardCandidate{
+			ServerID:   other.ServerID,
+			OriginalID: other.OriginalID,
+			Client:     client,
+		})
+	}
+	return candidates
+}
+
+var errWatchAuthorizationRevoked = errors.New("watch authorization revoked")
+
+func (a *App) watchItemInstanceAuthorizedLocked(scope mediaAccessScope, virtualItemID, serverID, originalID string) bool {
+	if !scope.allows(serverID) || originalID == "" || a.IDStore == nil {
+		return false
+	}
+	for _, inst := range authorizedMediaInstances(scope, a.IDStore.ResolveVirtualID(virtualItemID)) {
+		if inst.ServerID == serverID && inst.OriginalID == originalID {
+			return true
+		}
+	}
+	return false
+}
+
+// forwardUserStateMutation tries the primary online instance first, and only if
+// it fails falls back to remaining authorized online instances for merged items.
+// Authorization is re-verified under watchLifecycleMu.RLock before each attempt
+// so a revocation during an in-flight request stops fallback immediately.
+func (a *App) forwardUserStateMutation(r *http.Request, virtualItemID string, resolved *routeResolution, method string, pathFor func(userID, itemID string) string, query url.Values, body any) (string, int, any, error) {
+	candidates := a.onlineUserStateCandidates(resolved)
+	if len(candidates) == 0 {
+		return resolved.ServerID, 0, nil, errMediaSourceUnavailable
+	}
+	reqCtx := requestContextFrom(r.Context())
+	var lastErr error
+	var lastStatus int
+	lastServerID := candidates[0].ServerID
+	for _, cand := range candidates {
+		a.watchLifecycleMu.RLock()
+		scope := a.mediaAccessScopeLocked(reqCtx)
+		authorized := a.requestAuthorizationValidLocked(reqCtx) &&
+			a.watchItemInstanceAuthorizedLocked(scope, virtualItemID, cand.ServerID, cand.OriginalID)
+		a.watchLifecycleMu.RUnlock()
+		if !authorized {
+			return cand.ServerID, 0, nil, errWatchAuthorizationRevoked
+		}
+		lastServerID = cand.ServerID
+		status, payload, err := a.forwardJSONOrNoContent(r, cand.Client, method, pathFor(cand.Client.clientUserID(), cand.OriginalID), query, body)
+		if err == nil {
+			return cand.ServerID, status, payload, nil
+		}
+		if errors.Is(err, errMediaAccessDenied) {
+			return cand.ServerID, 0, nil, errWatchAuthorizationRevoked
+		}
+		lastStatus = status
+		lastErr = err
+	}
+	return lastServerID, lastStatus, nil, lastErr
+}
+
+func userStateUpstreamErrorLogDetail(status int, err error) string {
+	if errors.Is(err, errMediaSourceUnavailable) {
+		return "upstream unavailable"
+	}
+	if status > 0 {
+		return fmt.Sprintf("upstream rejected (status %d)", status)
+	}
+	return classifySessionTransportError(err).Error()
+}
+
+func (a *App) mutateLocalPlayedSequenced(reqCtx *RequestContext, virtualItemID, initialCanonicalID string, played bool, playedAt int64, seq uint64) error {
+	canonicalID := a.IDStore.CanonicalMergeID(virtualItemID)
+	if initialCanonicalID == "" {
+		initialCanonicalID = canonicalID
+	}
+	userID := reqCtx.ProxyUser.UserID
+	return a.authenticatedWatchMutation(reqCtx, canonicalID, func() error {
+		currentID := a.IDStore.CanonicalMergeID(virtualItemID)
+		return a.watchPlayback.mutate(userID, currentID, false, func() error {
+			// MarkPlayedAt always resets position_ticks = 0, so a played-only mutation
+			// must be newer than both played and position commits and record both.
+			if !a.watchPlayback.userStateAspectAllowedLocked(userID, initialCanonicalID, currentID, "played", seq) ||
+				!a.watchPlayback.userStateAspectAllowedLocked(userID, initialCanonicalID, currentID, "position", seq) {
+				return nil
+			}
+			a.watchPlayback.invalidateShared(userID, currentID)
+			for key := range a.watchPlayback.entries {
+				if key.Session.ProxyUserID == userID && key.VirtualItemID == currentID {
+					delete(a.watchPlayback.entries, key)
+				}
+			}
+			if err := a.WatchStore.SeedMergeState(userID, currentID); err != nil {
+				return err
+			}
+			if err := a.WatchStore.MarkPlayedAt(userID, currentID, played, playedAt); err != nil {
+				return err
+			}
+			a.watchPlayback.recordUserStateAspectLocked(userID, initialCanonicalID, currentID, "played", seq)
+			a.watchPlayback.recordUserStateAspectLocked(userID, initialCanonicalID, currentID, "position", seq)
+			return nil
+		})
+	})
+}
+
+func (a *App) mutateLocalFavoriteSequenced(reqCtx *RequestContext, virtualItemID, initialCanonicalID string, favorite bool, seq uint64) error {
+	canonicalID := a.IDStore.CanonicalMergeID(virtualItemID)
+	if initialCanonicalID == "" {
+		initialCanonicalID = canonicalID
+	}
+	userID := reqCtx.ProxyUser.UserID
+	return a.authenticatedWatchMutation(reqCtx, canonicalID, func() error {
+		currentID := a.IDStore.CanonicalMergeID(virtualItemID)
+		return a.watchPlayback.mutate(userID, currentID, false, func() error {
+			if !a.watchPlayback.userStateAspectAllowedLocked(userID, initialCanonicalID, currentID, "favorite", seq) {
+				return nil
+			}
+			if err := a.WatchStore.SeedMergeState(userID, currentID); err != nil {
+				return err
+			}
+			if err := a.WatchStore.SetFavorite(userID, currentID, favorite); err != nil {
+				return err
+			}
+			a.watchPlayback.recordUserStateAspectLocked(userID, initialCanonicalID, currentID, "favorite", seq)
+			return nil
+		})
+	})
+}
+
+func (a *App) mutateLocalUserDataSequenced(reqCtx *RequestContext, virtualItemID, initialCanonicalID string, played *bool, position *int64, runtime int64, favorite *bool, playedAt int64, seq uint64) error {
+	canonicalID := a.IDStore.CanonicalMergeID(virtualItemID)
+	if initialCanonicalID == "" {
+		initialCanonicalID = canonicalID
+	}
+	userID := reqCtx.ProxyUser.UserID
+	return a.authenticatedWatchMutation(reqCtx, canonicalID, func() error {
+		currentID := a.IDStore.CanonicalMergeID(virtualItemID)
+		return a.watchPlayback.mutate(userID, currentID, false, func() error {
+			playedAllowed := a.watchPlayback.userStateAspectAllowedLocked(userID, initialCanonicalID, currentID, "played", seq)
+			positionAllowed := a.watchPlayback.userStateAspectAllowedLocked(userID, initialCanonicalID, currentID, "position", seq)
+			// MarkPlayedAt always resets position_ticks = 0, so it must satisfy both played and position ordering.
+			applyPlayed := played != nil && playedAllowed && positionAllowed
+			applyPosition := position != nil && positionAllowed
+			applyFavorite := favorite != nil && a.watchPlayback.userStateAspectAllowedLocked(userID, initialCanonicalID, currentID, "favorite", seq)
+			if !applyPlayed && !applyPosition && !applyFavorite {
+				return nil
+			}
+			if applyPlayed || applyPosition {
+				a.watchPlayback.invalidateShared(userID, currentID)
+				for key := range a.watchPlayback.entries {
+					if key.Session.ProxyUserID == userID && key.VirtualItemID == currentID {
+						delete(a.watchPlayback.entries, key)
+					}
+				}
+			}
+			if err := a.WatchStore.SeedMergeState(userID, currentID); err != nil {
+				return err
+			}
+			if applyPlayed && !*played {
+				if err := a.WatchStore.MarkPlayedAt(userID, currentID, false, playedAt); err != nil {
+					return fmt.Errorf("Failed to update local watched state")
+				}
+				a.watchPlayback.recordUserStateAspectLocked(userID, initialCanonicalID, currentID, "played", seq)
+				a.watchPlayback.recordUserStateAspectLocked(userID, initialCanonicalID, currentID, "position", seq)
+			}
+			if applyPosition {
+				if err := a.WatchStore.UpdatePositionAt(userID, currentID, *position, runtime, playedAt); err != nil {
+					return fmt.Errorf("Failed to update local playback position")
+				}
+				a.watchPlayback.recordUserStateAspectLocked(userID, initialCanonicalID, currentID, "position", seq)
+			}
+			if applyFavorite {
+				if err := a.WatchStore.SetFavorite(userID, currentID, *favorite); err != nil {
+					return fmt.Errorf("Failed to update local favorite state")
+				}
+				a.watchPlayback.recordUserStateAspectLocked(userID, initialCanonicalID, currentID, "favorite", seq)
+			}
+			if applyPlayed && *played {
+				if err := a.WatchStore.MarkPlayedAt(userID, currentID, true, playedAt); err != nil {
+					return fmt.Errorf("Failed to update local watched state")
+				}
+				a.watchPlayback.recordUserStateAspectLocked(userID, initialCanonicalID, currentID, "played", seq)
+				a.watchPlayback.recordUserStateAspectLocked(userID, initialCanonicalID, currentID, "position", seq)
+			}
+			return nil
+		})
+	})
+}
+
+func decodeOptionalJSONPreservingContentType(r *http.Request) (any, error) {
+	contentType := r.Header.Get("Content-Type")
+	body, err := decodeOptionalJSON(r)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil && contentType != "" {
+		body = rawRequestBody{data: nil, contentType: contentType}
+	}
+	return body, nil
+}
+
+func (a *App) writeLocalUserDataResponse(w http.ResponseWriter, r *http.Request, virtualItemID string) {
+	var row *WatchProgress
+	if a.WatchStore != nil {
+		loaded, err := a.visibleWatchProgress(r, virtualItemID)
+		if err == nil {
+			row = loaded
+		}
+	}
+	dto := map[string]any{"ItemId": virtualItemID}
+	applyUserDataState(dto, row)
+	writeJSON(w, http.StatusOK, dto)
+}
+
 func (a *App) handlePlayedItemState(w http.ResponseWriter, r *http.Request, method string, played, deleteCompat bool) {
 	virtualItemID := r.PathValue("itemId")
-	resolved, routeOK := a.resolveRequestRouteID(w, r, virtualItemID)
+	resolved, routeOK := a.resolveRequestUserStateRouteID(w, r, virtualItemID)
 	if !routeOK {
 		return
 	}
@@ -844,43 +1166,77 @@ func (a *App) handlePlayedItemState(w http.ResponseWriter, r *http.Request, meth
 	}
 
 	// Hills sends the standard PlayedItems mutation with an empty JSON body
-	// (Content-Type: application/json, Content-Length: 0). decodeOptionalJSON
-	// intentionally represents that as nil. Preserve the declared media type
-	// when forwarding the empty body so this dedicated route keeps the client's
-	// wire shape while translating the user/item IDs and outbound credentials.
-	contentType := r.Header.Get("Content-Type")
-	body, err := decodeOptionalJSON(r)
+	// (Content-Type: application/json, Content-Length: 0). Preserve the declared
+	// media type when forwarding the empty body.
+	body, err := decodeOptionalJSONPreservingContentType(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid JSON body"})
 		return
 	}
-	if body == nil && contentType != "" {
-		body = rawRequestBody{data: nil, contentType: contentType}
-	}
 
-	path := fmt.Sprintf("/Users/%s/PlayedItems/%s", resolved.Client.clientUserID(), resolved.OriginalID)
-	if deleteCompat {
-		path += "/Delete"
-	}
+	regular := isRegularProxyUser(r)
 	query := cloneValues(r.URL.Query())
-	status, payload, err := a.forwardJSONOrNoContent(r, resolved.Client, method, path, query, body)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"message": err.Error()})
-		return
+	pathFor := func(userID, itemID string) string {
+		path := fmt.Sprintf("/Users/%s/PlayedItems/%s", userID, itemID)
+		if deleteCompat {
+			path += "/Delete"
+		}
+		return path
 	}
 
-	if a.WatchStore != nil {
-		if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
+	var (
+		responseServerID   string
+		status             int
+		payload            any
+		upstreamErr        error
+		mutationSeq        uint64
+		initialCanonicalID string
+	)
+	if regular && a.WatchStore != nil {
+		if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil {
+			initialCanonicalID = a.IDStore.CanonicalMergeID(virtualItemID)
+			mutationSeq = a.watchPlayback.beginUserStateMutation(reqCtx.ProxyUser.UserID, initialCanonicalID)
+		}
+	}
+	if !regular {
+		responseServerID = resolved.ServerID
+		status, payload, upstreamErr = a.forwardJSONOrNoContent(r, resolved.Client, method, pathFor(resolved.Client.clientUserID(), resolved.OriginalID), query, body)
+		if upstreamErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "Upstream user state request failed"})
+			return
+		}
+	} else {
+		responseServerID, status, payload, upstreamErr = a.forwardUserStateMutation(r, virtualItemID, resolved, method, pathFor, query, body)
+		if errors.Is(upstreamErr, errWatchAuthorizationRevoked) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
+			return
+		}
+		if upstreamErr != nil && a.Logger != nil {
+			a.Logger.Warnf("PlayedItems upstream error (server %s): %s", responseServerID, userStateUpstreamErrorLogDetail(status, upstreamErr))
+		}
+	}
+
+	if a.WatchStore != nil && regular {
+		if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil {
 			if err := a.ensureWatchRecordMetadata(r, reqCtx, virtualItemID, resolved); err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "Failed to prepare local watched state"})
 				return
 			}
 			playedAt := parseLocalPlayedAt(query.Get("DatePlayed"))
-			if err := a.mutateLocalPlayed(reqCtx.ProxyUser.UserID, virtualItemID, played, playedAt, reqCtx); err != nil {
+			if err := a.mutateLocalPlayedSequenced(reqCtx, virtualItemID, initialCanonicalID, played, playedAt, mutationSeq); err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "Failed to update local watched state"})
 				return
 			}
 		}
+	}
+
+	if upstreamErr != nil {
+		if a.WatchStore != nil {
+			a.writeLocalUserDataResponse(w, r, virtualItemID)
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"message": userStateUpstreamErrorLogDetail(status, upstreamErr)})
+		return
 	}
 
 	if payload == nil {
@@ -892,13 +1248,13 @@ func (a *App) handlePlayedItemState(w http.ResponseWriter, r *http.Request, meth
 	}
 	a.overlayLocalUserData(r, virtualItemID, payload)
 	cfg := a.ConfigStore.Snapshot()
-	rewriteResponseIDs(payload, resolved.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+	rewriteResponseIDs(payload, responseServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
 	writeJSON(w, status, payload)
 }
 
 func (a *App) handleUserItemUserData(w http.ResponseWriter, r *http.Request) {
 	virtualItemID := r.PathValue("itemId")
-	resolved, routeOK := a.resolveRequestRouteID(w, r, virtualItemID)
+	resolved, routeOK := a.resolveRequestUserStateRouteID(w, r, virtualItemID)
 	if !routeOK {
 		return
 	}
@@ -909,7 +1265,7 @@ func (a *App) handleUserItemUserData(w http.ResponseWriter, r *http.Request) {
 	if !a.requireServerAccess(w, r, resolved) {
 		return
 	}
-	body, err := decodeOptionalJSON(r)
+	body, err := decodeOptionalJSONPreservingContentType(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid JSON body"})
 		return
@@ -920,6 +1276,7 @@ func (a *App) handleUserItemUserData(w http.ResponseWriter, r *http.Request) {
 	var runtimeValue int64
 	var localPlayedAt int64
 	if bodyMap, ok := body.(map[string]any); ok {
+		normalizeTickFields(bodyMap, "PlaybackPositionTicks", "RunTimeTicks", "RuntimeTicks")
 		if played, ok := bodyMap["Played"].(bool); ok {
 			playedValue = &played
 		}
@@ -938,28 +1295,63 @@ func (a *App) handleUserItemUserData(w http.ResponseWriter, r *http.Request) {
 			localPlayedAt = parseLocalPlayedAt(text)
 		}
 	}
-	status, payload, err := a.forwardJSONOrNoContent(r, resolved.Client, http.MethodPost, fmt.Sprintf("/Users/%s/Items/%s/UserData", resolved.Client.clientUserID(), resolved.OriginalID), nil, body)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"message": err.Error()})
-		return
+	regular := isRegularProxyUser(r)
+	pathFor := func(userID, itemID string) string {
+		return fmt.Sprintf("/Users/%s/Items/%s/UserData", userID, itemID)
 	}
-	// Dual-write only after the upstream accepted the change. The local record is
-	// seeded with route/item metadata first so explicit mutations never create a
-	// server-less skeleton that Resume/NextUp cannot resolve later.
-	if a.WatchStore != nil {
-		if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
+	var (
+		responseServerID   string
+		status             int
+		payload            any
+		upstreamErr        error
+		mutationSeq        uint64
+		initialCanonicalID string
+	)
+	if regular && a.WatchStore != nil && (positionValue != nil || playedValue != nil || favoriteValue != nil) {
+		if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil {
+			initialCanonicalID = a.IDStore.CanonicalMergeID(virtualItemID)
+			mutationSeq = a.watchPlayback.beginUserStateMutation(reqCtx.ProxyUser.UserID, initialCanonicalID)
+		}
+	}
+	if !regular {
+		responseServerID = resolved.ServerID
+		status, payload, upstreamErr = a.forwardJSONOrNoContent(r, resolved.Client, http.MethodPost, pathFor(resolved.Client.clientUserID(), resolved.OriginalID), nil, body)
+		if upstreamErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "Upstream user state request failed"})
+			return
+		}
+	} else {
+		responseServerID, status, payload, upstreamErr = a.forwardUserStateMutation(r, virtualItemID, resolved, http.MethodPost, pathFor, nil, body)
+		if errors.Is(upstreamErr, errWatchAuthorizationRevoked) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
+			return
+		}
+		if upstreamErr != nil && a.Logger != nil {
+			a.Logger.Warnf("UserData upstream error (server %s): %s", responseServerID, userStateUpstreamErrorLogDetail(status, upstreamErr))
+		}
+	}
+	if a.WatchStore != nil && regular {
+		if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil {
 			if positionValue != nil || playedValue != nil || favoriteValue != nil {
 				if err := a.ensureWatchRecordMetadata(r, reqCtx, virtualItemID, resolved); err != nil {
 					writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "Failed to prepare local user state"})
 					return
 				}
 			}
-			if err := a.mutateLocalUserData(reqCtx.ProxyUser.UserID, virtualItemID,
-				playedValue, positionValue, runtimeValue, favoriteValue, localPlayedAt, reqCtx); err != nil {
+			if err := a.mutateLocalUserDataSequenced(reqCtx, virtualItemID, initialCanonicalID,
+				playedValue, positionValue, runtimeValue, favoriteValue, localPlayedAt, mutationSeq); err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"message": err.Error()})
 				return
 			}
 		}
+	}
+	if upstreamErr != nil {
+		if a.WatchStore != nil {
+			a.writeLocalUserDataResponse(w, r, virtualItemID)
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"message": userStateUpstreamErrorLogDetail(status, upstreamErr)})
+		return
 	}
 	if payload == nil {
 		if status == 0 {
@@ -971,63 +1363,21 @@ func (a *App) handleUserItemUserData(w http.ResponseWriter, r *http.Request) {
 	// Overlay local UserData for non-admin users
 	a.overlayLocalUserData(r, virtualItemID, payload)
 	cfg := a.ConfigStore.Snapshot()
-	rewriteResponseIDs(payload, resolved.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+	rewriteResponseIDs(payload, responseServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
 	writeJSON(w, status, payload)
 }
 
 func (a *App) handleFavoriteItemAdd(w http.ResponseWriter, r *http.Request) {
-	virtualItemID := r.PathValue("itemId")
-	resolved, routeOK := a.resolveRequestRouteID(w, r, virtualItemID)
-	if !routeOK {
-		return
-	}
-	if resolved == nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"message": "Item not found"})
-		return
-	}
-	if !a.requireServerAccess(w, r, resolved) {
-		return
-	}
-	body, err := decodeOptionalJSON(r)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid JSON body"})
-		return
-	}
-	status, payload, err := a.forwardJSONOrNoContent(r, resolved.Client, http.MethodPost, fmt.Sprintf("/Users/%s/FavoriteItems/%s", resolved.Client.clientUserID(), resolved.OriginalID), nil, body)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"message": err.Error()})
-		return
-	}
-	// Dual-write favorite after upstream success; metadata seeding prevents a
-	// favorite-only first interaction from becoming an unroutable skeleton row.
-	if a.WatchStore != nil {
-		if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
-			if err := a.ensureWatchRecordMetadata(r, reqCtx, virtualItemID, resolved); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "Failed to prepare local favorite state"})
-				return
-			}
-			if err := a.mutateLocalFavorite(reqCtx, virtualItemID, true); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "Failed to update local favorite state"})
-				return
-			}
-		}
-	}
-	if payload == nil {
-		if status == 0 {
-			status = http.StatusNoContent
-		}
-		w.WriteHeader(status)
-		return
-	}
-	a.overlayLocalUserData(r, virtualItemID, payload)
-	cfg := a.ConfigStore.Snapshot()
-	rewriteResponseIDs(payload, resolved.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
-	writeJSON(w, status, payload)
+	a.handleFavoriteItemState(w, r, http.MethodPost, true)
 }
 
 func (a *App) handleFavoriteItemRemove(w http.ResponseWriter, r *http.Request) {
+	a.handleFavoriteItemState(w, r, http.MethodDelete, false)
+}
+
+func (a *App) handleFavoriteItemState(w http.ResponseWriter, r *http.Request, method string, favorite bool) {
 	virtualItemID := r.PathValue("itemId")
-	resolved, routeOK := a.resolveRequestRouteID(w, r, virtualItemID)
+	resolved, routeOK := a.resolveRequestUserStateRouteID(w, r, virtualItemID)
 	if !routeOK {
 		return
 	}
@@ -1038,28 +1388,65 @@ func (a *App) handleFavoriteItemRemove(w http.ResponseWriter, r *http.Request) {
 	if !a.requireServerAccess(w, r, resolved) {
 		return
 	}
-	body, err := decodeOptionalJSON(r)
+	body, err := decodeOptionalJSONPreservingContentType(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Invalid JSON body"})
 		return
 	}
-	status, payload, err := a.forwardJSONOrNoContent(r, resolved.Client, http.MethodDelete, fmt.Sprintf("/Users/%s/FavoriteItems/%s", resolved.Client.clientUserID(), resolved.OriginalID), nil, body)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"message": err.Error()})
-		return
+	regular := isRegularProxyUser(r)
+	pathFor := func(userID, itemID string) string {
+		return fmt.Sprintf("/Users/%s/FavoriteItems/%s", userID, itemID)
 	}
-	// Dual-write favorite removal after upstream success.
-	if a.WatchStore != nil {
-		if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
+	var (
+		responseServerID   string
+		status             int
+		payload            any
+		upstreamErr        error
+		mutationSeq        uint64
+		initialCanonicalID string
+	)
+	if regular && a.WatchStore != nil {
+		if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil {
+			initialCanonicalID = a.IDStore.CanonicalMergeID(virtualItemID)
+			mutationSeq = a.watchPlayback.beginUserStateMutation(reqCtx.ProxyUser.UserID, initialCanonicalID)
+		}
+	}
+	if !regular {
+		responseServerID = resolved.ServerID
+		status, payload, upstreamErr = a.forwardJSONOrNoContent(r, resolved.Client, method, pathFor(resolved.Client.clientUserID(), resolved.OriginalID), nil, body)
+		if upstreamErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "Upstream user state request failed"})
+			return
+		}
+	} else {
+		responseServerID, status, payload, upstreamErr = a.forwardUserStateMutation(r, virtualItemID, resolved, method, pathFor, nil, body)
+		if errors.Is(upstreamErr, errWatchAuthorizationRevoked) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
+			return
+		}
+		if upstreamErr != nil && a.Logger != nil {
+			a.Logger.Warnf("FavoriteItems upstream error (server %s): %s", responseServerID, userStateUpstreamErrorLogDetail(status, upstreamErr))
+		}
+	}
+	if a.WatchStore != nil && regular {
+		if reqCtx := requestContextFrom(r.Context()); reqCtx != nil && reqCtx.ProxyUser != nil {
 			if err := a.ensureWatchRecordMetadata(r, reqCtx, virtualItemID, resolved); err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "Failed to prepare local favorite state"})
 				return
 			}
-			if err := a.mutateLocalFavorite(reqCtx, virtualItemID, false); err != nil {
+			if err := a.mutateLocalFavoriteSequenced(reqCtx, virtualItemID, initialCanonicalID, favorite, mutationSeq); err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "Failed to update local favorite state"})
 				return
 			}
 		}
+	}
+	if upstreamErr != nil {
+		if a.WatchStore != nil {
+			a.writeLocalUserDataResponse(w, r, virtualItemID)
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"message": userStateUpstreamErrorLogDetail(status, upstreamErr)})
+		return
 	}
 	if payload == nil {
 		if status == 0 {
@@ -1070,7 +1457,7 @@ func (a *App) handleFavoriteItemRemove(w http.ResponseWriter, r *http.Request) {
 	}
 	a.overlayLocalUserData(r, virtualItemID, payload)
 	cfg := a.ConfigStore.Snapshot()
-	rewriteResponseIDs(payload, resolved.ServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
+	rewriteResponseIDs(payload, responseServerID, a.IDStore, cfg.Server.ID, a.clientFacingUserIDFor(r))
 	writeJSON(w, status, payload)
 }
 

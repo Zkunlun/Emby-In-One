@@ -48,7 +48,7 @@ func (a *App) handleItemsPrefixes(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"message": "Conflicting ParentId parameters"})
 		return
 	}
-	clients := a.aggregatedClients(reqCtx)
+	clients := a.allowedClients(reqCtx)
 	if parent != "" && !isRootMediaParent(parent) {
 		resolved, ok := a.resolveRequestRouteID(w, r, parent)
 		if !ok {

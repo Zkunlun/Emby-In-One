@@ -140,3 +140,15 @@ func TestScryptKeyVectorIsDiscriminating(t *testing.T) {
 		t.Error("a mutated password reproduced the expected key")
 	}
 }
+
+func BenchmarkScryptKeyAuthParams(b *testing.B) {
+	password := []byte("pleaseletmein")
+	salt := []byte("SodiumChloride")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := scryptKey(password, salt, 16384, 8, 1, 64); err != nil {
+			b.Fatalf("scryptKey: %v", err)
+		}
+	}
+}

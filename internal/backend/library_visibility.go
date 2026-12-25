@@ -299,6 +299,80 @@ func (s *HiddenLibraryStore) UserHiddenJSON(userID string) map[string][]string {
 	return out
 }
 
+// removeUserLocked drops userID from the published immutable snapshot without
+// executing SQL. Callers hold writeMu and have already committed the delete.
+func (s *HiddenLibraryStore) removeUserLocked(userID string) {
+	if userID == "" {
+		return
+	}
+	curr := s.snapshot.Load()
+	if curr == nil {
+		return
+	}
+	if _, exists := (*curr)[userID]; !exists {
+		return
+	}
+	next := make(hiddenLibrarySnapshot, len(*curr)-1)
+	for userKey, servers := range *curr {
+		if userKey != userID {
+			next[userKey] = servers
+		}
+	}
+	s.snapshot.Store(&next)
+}
+
+// applyUserUpdatesLocked publishes copy-on-write hidden-library changes for a
+// single user after the matching SQLite transaction commits. When pruneToAllowed
+// is true, servers not listed in allowedServers are dropped (an empty slice
+// clears all hidden servers for the user). Callers hold writeMu.
+func (s *HiddenLibraryStore) applyUserUpdatesLocked(userID string, updates map[string]*[]string, pruneToAllowed bool, allowedServers []string) {
+	if userID == "" || (len(updates) == 0 && !pruneToAllowed) {
+		return
+	}
+	curr := s.snapshot.Load()
+	var existing map[string]map[string]struct{}
+	if curr != nil {
+		existing = (*curr)[userID]
+	}
+	next := make(map[string]map[string]struct{}, len(existing)+len(updates))
+	for serverKey, libraries := range existing {
+		next[serverKey] = libraries
+	}
+	for source, libraries := range updates {
+		if source == "" || libraries == nil {
+			continue
+		}
+		libs := make(map[string]struct{}, len(*libraries))
+		for _, library := range *libraries {
+			if library != "" {
+				libs[library] = struct{}{}
+			}
+		}
+		if len(libs) == 0 {
+			delete(next, source)
+		} else {
+			next[source] = libs
+		}
+	}
+	if pruneToAllowed {
+		keep := make(map[string]struct{}, len(allowedServers))
+		for _, serverID := range allowedServers {
+			if serverID != "" {
+				keep[serverID] = struct{}{}
+			}
+		}
+		for serverID := range next {
+			if _, ok := keep[serverID]; !ok {
+				delete(next, serverID)
+			}
+		}
+	}
+	if existing == nil && len(next) == 0 {
+		return
+	}
+	s.replaceUserServers(userID, next)
+}
+
 // replaceUserServers publishes a new server map for one user. The caller has
 // already built `servers` sharing only immutable inner sets; this helper
 // copies the outer level and drops the user entirely when nothing remains.

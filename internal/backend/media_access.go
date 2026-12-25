@@ -166,6 +166,38 @@ func (a *App) resolveAuthorizedSessionRouteID(reqCtx *RequestContext, virtualID 
 	return &routeResolution{OriginalID: selected.OriginalID, ServerID: selected.ServerID}, nil
 }
 
+// resolveAuthorizedUserStateRouteID resolves an item for user-state mutations
+// (Played/Favorite/UserData). Online authorized instances are preferred; when
+// all authorized instances are offline, regular proxy users still receive a
+// valid routeResolution (Client: nil) so mutations persist locally instead of
+// failing with 404. Administrators keep the online-required contract.
+func (a *App) resolveAuthorizedUserStateRouteID(reqCtx *RequestContext, virtualID string) (*routeResolution, error) {
+	a.watchLifecycleMu.RLock()
+	defer a.watchLifecycleMu.RUnlock()
+	if a.IDStore == nil {
+		return nil, errMediaMappingMissing
+	}
+	scope := a.mediaAccessScopeLocked(reqCtx)
+	resolved := a.IDStore.ResolveVirtualID(virtualID)
+	route, err := a.routeForAuthorizedMapping(scope, resolved)
+	if !errors.Is(err, errMediaSourceUnavailable) {
+		return route, err
+	}
+	if reqCtx == nil || reqCtx.ProxyUser == nil || reqCtx.ProxyUser.Role == "admin" {
+		return nil, err
+	}
+	instances := authorizedMediaInstances(scope, resolved)
+	if len(instances) == 0 {
+		return nil, errMediaAccessDenied
+	}
+	selected := instances[0]
+	var others []AdditionalInstance
+	if len(instances) > 1 {
+		others = append([]AdditionalInstance(nil), instances[1:]...)
+	}
+	return &routeResolution{OriginalID: selected.OriginalID, ServerID: selected.ServerID, OtherInstances: others}, nil
+}
+
 // Deny a known forbidden item/version before translation loses its identity.
 func (a *App) sessionTargetAccessDenied(reqCtx *RequestContext, itemID, mediaID string) bool {
 	a.watchLifecycleMu.RLock()
@@ -216,32 +248,4 @@ func (a *App) withVisibleWatchScope(reqCtx *RequestContext, onlineOnly bool, rea
 		scope.serverIDs = scope.onlineServerIDs
 	}
 	return read(scope)
-}
-
-// Filter only the per-request scope. Direct resolution and stored grants remain
-// available for sources that are outside of aggregation.
-func (a *App) aggregatedWatchScopeLocked(scope mediaAccessScope) mediaAccessScope {
-	for _, source := range a.ConfigStore.Snapshot().Upstream {
-		if source.AggregationDisabled {
-			delete(scope.allowed, source.ID)
-		}
-	}
-	eligible := make([]string, 0, len(scope.serverIDs))
-	for _, id := range scope.serverIDs {
-		if scope.allows(id) {
-			eligible = append(eligible, id)
-		}
-	}
-	scope.serverIDs = eligible
-	return scope
-}
-
-func (a *App) resolveWatchBrowseRoute(reqCtx *RequestContext, virtualID string, aggregated bool) (*routeResolution, error) {
-	if !aggregated {
-		return a.resolveAuthorizedRouteID(reqCtx, virtualID)
-	}
-	a.watchLifecycleMu.RLock()
-	defer a.watchLifecycleMu.RUnlock()
-	scope := a.aggregatedWatchScopeLocked(a.mediaAccessScopeLocked(reqCtx))
-	return a.routeForAuthorizedMapping(scope, a.IDStore.ResolveVirtualID(virtualID))
 }

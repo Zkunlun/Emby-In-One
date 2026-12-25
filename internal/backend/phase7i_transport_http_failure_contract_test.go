@@ -130,6 +130,7 @@ func TestPhase7IPlayingAndProgressTransportHTTPFailureMatrix(t *testing.T) {
 				defer upstream.Close()
 
 				withTempAppConfig(t, phase1DPlaybackConfig(upstream.URL, 1), func(app *App, handler http.Handler) {
+					adminToken := loginTokenAs(t, handler, "admin", "secret")
 					token, info, itemID, _ := phase7BSeedSessionState(t, app, handler)
 					beforeProgress := app.WatchStore.GetProgress(info.UserID, itemID)
 					if beforeProgress == nil {
@@ -145,22 +146,41 @@ func TestPhase7IPlayingAndProgressTransportHTTPFailureMatrix(t *testing.T) {
 						})
 					}
 
+					// Admin users keep strict upstream-confirmation error contracts.
+					adminRR := phase7BPostSession(t, handler, path, adminToken, itemID, 900)
+					phase7BAssertSessionError(t, adminRR, tc.wantStatus, tc.wantCode)
+					if tc.secret != "" && strings.Contains(adminRR.Body.String(), tc.secret) {
+						t.Fatalf("sensitive upstream detail leaked to admin client: %s", adminRR.Body.String())
+					}
+					phase7IAssertSecretAbsentFromLogs(t, app, tc.secret)
+					phase7IAssertLocalStateUnchanged(t, app, info, itemID, beforeProgress, beforeLease)
+
+					// Regular users follow Option A: commit locally and return 204.
 					rr := phase7BPostSession(t, handler, path, token, itemID, 900)
-					phase7BAssertSessionError(t, rr, tc.wantStatus, tc.wantCode)
+					if rr.Code != http.StatusNoContent {
+						t.Fatalf("regular user Option A status=%d want=204 body=%s", rr.Code, rr.Body.String())
+					}
 					if tc.secret != "" && strings.Contains(rr.Body.String(), tc.secret) {
 						t.Fatalf("sensitive upstream detail leaked to client: %s", rr.Body.String())
 					}
-					if tc.transport != nil && transportAttempts.Load() != 1 {
-						t.Fatalf("transport attempts=%d want=1", transportAttempts.Load())
+					if tc.transport != nil && transportAttempts.Load() != 2 {
+						t.Fatalf("transport attempts=%d want=2", transportAttempts.Load())
 					}
-					if tc.transport == nil && sessionHits.Load() != 1 {
-						t.Fatalf("upstream session hits=%d want=1", sessionHits.Load())
+					if tc.transport == nil && sessionHits.Load() != 2 {
+						t.Fatalf("upstream session hits=%d want=2", sessionHits.Load())
 					}
 					if tc.transport != nil && sessionHits.Load() != 0 {
 						t.Fatalf("transport-injected failure unexpectedly reached HTTP server: hits=%d", sessionHits.Load())
 					}
 					phase7IAssertSecretAbsentFromLogs(t, app, tc.secret)
-					phase7IAssertLocalStateUnchanged(t, app, info, itemID, beforeProgress, beforeLease)
+					afterProgress := app.WatchStore.GetProgress(info.UserID, itemID)
+					if afterProgress == nil || afterProgress.PositionTicks != 900 || afterProgress.RuntimeTicks != 1000 {
+						t.Fatalf("regular user Option A did not commit locally: %#v", afterProgress)
+					}
+					afterLease := phase7ISnapshotLease(t, app, info.UserID, "server-a")
+					if afterLease.LastHeartbeat <= beforeLease.LastHeartbeat {
+						t.Fatalf("regular user Option A did not advance heartbeat: before=%+v after=%+v", beforeLease, afterLease)
+					}
 				})
 			})
 		}

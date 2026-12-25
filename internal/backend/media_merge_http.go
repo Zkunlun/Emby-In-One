@@ -262,19 +262,15 @@ func (a *App) hydrateMergeResults(r *http.Request, results []upstreamItemsResult
 
 func (a *App) fetchEncounteredMergeMetadata(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, ids []string, includePath bool, budget *batchItemBudget) map[string]map[string]any {
 	metadata := map[string]map[string]any{}
-	for start := 0; start < len(ids); start += maxBatchIDCount {
+	for _, chunk := range chunkBatchIDs(ids, maxBatchIDCount, maxBatchIDsQueryBytes) {
 		if ctx.Err() != nil || !a.isServerAllowed(reqCtx, client.ID) {
 			break
 		}
-		end := start + maxBatchIDCount
-		if end > len(ids) {
-			end = len(ids)
-		}
-		requested := map[string]bool{}
-		for _, id := range ids[start:end] {
+		requested := make(map[string]bool, len(chunk))
+		for _, id := range chunk {
 			requested[id] = true
 		}
-		q := url.Values{"Ids": {strings.Join(ids[start:end], ",")}, "UserId": {client.clientUserID()}}
+		q := url.Values{"Ids": {strings.Join(chunk, ",")}, "UserId": {client.clientUserID()}}
 		if includePath {
 			q.Set("Fields", "Path")
 		}

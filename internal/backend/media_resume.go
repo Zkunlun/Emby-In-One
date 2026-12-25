@@ -86,9 +86,6 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 	}
 	var items []WatchProgress
 	err := a.withVisibleWatchScope(reqCtx, true, func(scope mediaAccessScope) error {
-		if parentID == "" {
-			scope = a.aggregatedWatchScopeLocked(scope)
-		}
 		var err error
 		items, err = a.WatchStore.GetVisibleResumeCandidates(scope, a.IDStore.CanonicalMergeID(parentID))
 		return err
@@ -98,7 +95,7 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "Failed to read resume state"})
 		return
 	}
-	enriched, metadataUnavailable := a.enrichWatchItems(r, reqCtx, items, parentID == "")
+	enriched, metadataUnavailable := a.enrichWatchItems(r, reqCtx, items)
 	if metadataUnavailable {
 		if r.Context().Err() == nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream resume metadata unavailable"})
@@ -111,7 +108,7 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 // enrichWatchItems fetches fresh metadata from upstream for a list of WatchProgress items,
 // groups by server, batch-fetches via GET /Items?Ids=..., overlays local UserData.
 // When a recorded server is offline, items are remapped to an online OtherInstance via IDStore.
-func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []WatchProgress, aggregated bool) ([]map[string]any, bool) {
+func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []WatchProgress) ([]map[string]any, bool) {
 
 	// Group by server ID, remapping offline servers to online alternatives
 	type serverGroup struct {
@@ -120,7 +117,7 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 	}
 	groups := map[string]*serverGroup{}
 	for i := range items {
-		resolved, err := a.resolveWatchBrowseRoute(reqCtx, items[i].VirtualItemID, aggregated)
+		resolved, err := a.resolveAuthorizedRouteID(reqCtx, items[i].VirtualItemID)
 		if err != nil || resolved == nil {
 			continue // all instances offline
 		}
@@ -137,39 +134,36 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 	}
 
 	// Fetch metadata per server (all groups now point to online servers)
-	type metadataKey struct {
-		serverID   string
-		originalID string
-	}
 	// Original item IDs belong to an upstream namespace, not a global one.
-	fetched := map[metadataKey]map[string]any{}
+	fetched := map[resumeMetadataKey]map[string]any{}
+	fetchedFull := map[resumeMetadataKey]bool{}
 	attempted, confirmed := 0, 0
 	for serverID, g := range groups {
 		client := a.Upstream.ClientByID(serverID)
-		if client == nil || !client.IsOnline() || (aggregated && client.Config.AggregationDisabled) || !a.isServerAllowed(reqCtx, serverID) {
+		if client == nil || !client.IsOnline() || !a.isServerAllowed(reqCtx, serverID) {
 			continue
 		}
 		q := url.Values{}
 		budget := &batchItemBudget{}
-		q.Set("Fields", "BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,Overview,DateCreated,MediaSources,Path,SortName,Studios,Taglines,Genres,CommunityRating,OfficialRating,CumulativeRunTimeTicks,Chapters,ProviderIds")
-		for start := 0; start < len(g.originalIDs); start += maxBatchIDCount {
-			end := start + maxBatchIDCount
-			if end > len(g.originalIDs) {
-				end = len(g.originalIDs)
-			}
+		q.Set("Fields", "BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,Overview,DateCreated,Path,SortName,Studios,Taglines,Genres,CommunityRating,OfficialRating,CumulativeRunTimeTicks,Chapters,ProviderIds")
+		queryFullSources := requestMergeFields(q)
+		for _, chunk := range chunkBatchIDs(g.originalIDs, maxBatchIDCount, maxBatchIDsQueryBytes) {
 			if !a.isServerAllowed(reqCtx, serverID) {
 				break
 			}
-			q.Set("Ids", joinComma(g.originalIDs[start:end]))
+			q.Set("Ids", joinComma(chunk))
 			attempted++
-			payload, _, err := a.requestBatchItems(r.Context(), reqCtx, client, q, budget)
+			payload, batchFullSources, err := a.requestBatchItemsManaged(r.Context(), reqCtx, client, q, budget)
 			if err != nil || !a.isServerAllowed(reqCtx, serverID) {
 				break
 			}
 			confirmed++
+			itemFull := queryFullSources || batchFullSources
 			for _, item := range asItems(payload) {
 				if id, _ := item["Id"].(string); id != "" {
-					fetched[metadataKey{serverID: serverID, originalID: id}] = item
+					key := resumeMetadataKey{serverID: serverID, originalID: id}
+					fetched[key] = item
+					fetchedFull[key] = itemFull
 				}
 			}
 		}
@@ -182,12 +176,22 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 		if !a.isServerAllowed(reqCtx, wp.ServerID) {
 			continue
 		}
-		item, ok := fetched[metadataKey{serverID: wp.ServerID, originalID: wp.OriginalItemID}]
+		key := resumeMetadataKey{serverID: wp.ServerID, originalID: wp.OriginalItemID}
+		matchedOrigID := wp.OriginalItemID
+		item, ok := fetched[key]
+		if !ok && a.IDStore != nil {
+			if sibID, sibItem, sibOK := findFetchedSameServerSibling(a.IDStore, wp.VirtualItemID, wp.ServerID, wp.OriginalItemID, fetched); sibOK {
+				matchedOrigID = sibID
+				key = resumeMetadataKey{serverID: wp.ServerID, originalID: sibID}
+				item = sibItem
+				ok = true
+			}
+		}
 		if !ok {
 			continue
 		}
 		item = deepCloneMap(item)
-		if err := a.observeMergeDetail(reqCtx, wp.VirtualItemID, wp.ServerID, wp.OriginalItemID, item, true); err != nil {
+		if err := a.observeMergeDetail(reqCtx, wp.VirtualItemID, wp.ServerID, matchedOrigID, item, fetchedFull[key]); err != nil {
 			a.logMergeHTTPError(err)
 			continue
 		}
@@ -205,6 +209,74 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 	// Offline/unresolvable authorized history has zero attempts and retains
 	// its existing empty response; never infer an outage from its absence.
 	return result, attempted > 0 && confirmed == 0
+}
+
+type resumeMetadataKey struct {
+	serverID   string
+	originalID string
+}
+
+func findFetchedSameServerSibling(idStore *IDStore, virtualID, serverID, primaryOrigID string, fetched map[resumeMetadataKey]map[string]any) (string, map[string]any, bool) {
+	if idStore == nil || serverID == "" || len(fetched) == 0 {
+		return "", nil, false
+	}
+	tryCandidate := func(origID string) (string, map[string]any, bool) {
+		if origID == "" {
+			return "", nil, false
+		}
+		if item, ok := fetched[resumeMetadataKey{serverID: serverID, originalID: origID}]; ok {
+			return origID, item, true
+		}
+		return "", nil, false
+	}
+	if canonical := idStore.CanonicalMergeID(virtualID); canonical != "" {
+		if group := idStore.ResolveMergeGroup(canonical); group != nil {
+			for _, member := range group.Members {
+				if member.Ref.ServerID == serverID {
+					if id, item, ok := tryCandidate(member.Ref.ItemID); ok {
+						return id, item, true
+					}
+				}
+			}
+			for _, inst := range group.LegacyItems {
+				if inst.ServerID == serverID {
+					if id, item, ok := tryCandidate(inst.OriginalID); ok {
+						return id, item, true
+					}
+				}
+			}
+		}
+	}
+	if resolved := idStore.ResolveVirtualID(virtualID); resolved != nil {
+		if resolved.ServerID == serverID {
+			if id, item, ok := tryCandidate(resolved.OriginalID); ok {
+				return id, item, true
+			}
+		}
+		for _, other := range resolved.OtherInstances {
+			if other.ServerID == serverID {
+				if id, item, ok := tryCandidate(other.OriginalID); ok {
+					return id, item, true
+				}
+			}
+		}
+	}
+	if primaryOrigID != "" {
+		for _, gid := range idStore.MergeGroupsForItem(serverID, primaryOrigID) {
+			group := idStore.ResolveMergeGroup(gid)
+			if group == nil {
+				continue
+			}
+			for _, member := range group.Members {
+				if member.Ref.ServerID == serverID {
+					if id, item, ok := tryCandidate(member.Ref.ItemID); ok {
+						return id, item, true
+					}
+				}
+			}
+		}
+	}
+	return "", nil, false
 }
 
 // resolveWatchItemServer returns the serverID and originalItemID to use for

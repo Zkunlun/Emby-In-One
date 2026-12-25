@@ -71,10 +71,12 @@ func TestBatchItemsFallbackOnlyAfterBadRequest(t *testing.T) {
 				}
 				if tc.name == "rate limited" || tc.name == "details" {
 					budget := &batchItemBudget{}
+					client := app.Upstream.GetClient(0)
 					if tc.name == "details" {
+						// Reset the cached detail-only flag to test uncached 3-request budget exhaustion.
+						client.resetBatchIDsCapability()
 						budget.requests = maxBatchItemRequests - 3
 					}
-					client := app.Upstream.GetClient(0)
 					requestContext := &RequestContext{ProxyToken: token, ProxyUser: app.Auth.ValidateToken(token)}
 					q := url.Values{"Ids": {"original"}}
 					_, _, err := app.requestBatchItems(context.Background(), requestContext, client, q, budget)

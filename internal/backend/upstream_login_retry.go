@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ func (c *UpstreamClient) beginAuthAttempt(now time.Time) bool {
 		return false
 	}
 	c.authAttemptInFlight = true
+	c.authDone = make(chan struct{})
 	return true
 }
 
@@ -50,7 +52,76 @@ func (c *UpstreamClient) beginAuthRecovery(observation uint64, now time.Time) bo
 	}
 	c.lastRecovery = now
 	c.authAttemptInFlight = true
+	c.authDone = make(chan struct{})
 	return true
+}
+
+func (c *UpstreamClient) beginOrJoinAuthRecovery(observation uint64, now time.Time) (<-chan struct{}, bool) {
+	done, started, _ := c.beginOrJoinAuthRecoveryForRetry(observation, "", now, true)
+	return done, started
+}
+
+// beginOrJoinAuthRecoveryForRetry atomically checks retirement, any in-flight
+// auth attempt, observation fencing, and retry backoff under the canonical lock
+// order (c.mu.RLock -> c.recoveryMu.Lock). Because runAuthAttempt advances
+// apiObservation on entry before obtaining a new token, any in-flight authDone
+// is always joined even if apiObservation has already changed.
+func (c *UpstreamClient) beginOrJoinAuthRecoveryForRetry(observation uint64, oldToken string, now time.Time, allowStart bool) (done <-chan struct{}, started bool, retryNow bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.retired {
+		return nil, false, false
+	}
+	c.recoveryMu.Lock()
+	defer c.recoveryMu.Unlock()
+	if c.authAttemptInFlight && c.authDone != nil {
+		return c.authDone, false, false
+	}
+	if c.apiObservation != observation {
+		return nil, false, c.Online && c.UserID != "" && c.AccessToken != "" && c.AccessToken != oldToken
+	}
+	if !allowStart {
+		return nil, false, false
+	}
+	if now.Before(c.nextAuthAttemptAt) || now.Before(c.retryAfterUntil) ||
+		(!c.lastRecovery.IsZero() && now.Sub(c.lastRecovery) < recoveryDebounce) {
+		return nil, false, false
+	}
+	c.lastRecovery = now
+	c.authAttemptInFlight = true
+	ch := make(chan struct{})
+	c.authDone = ch
+	return ch, true, false
+}
+
+func (c *UpstreamClient) hasNewAuthToken(oldToken string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !c.retired && c.Online && c.UserID != "" && c.AccessToken != "" && c.AccessToken != oldToken
+}
+
+func (c *UpstreamClient) recoverAuthForRetry(ctx context.Context, observation uint64, oldToken string) bool {
+	done, started, retryNow := c.beginOrJoinAuthRecoveryForRetry(observation, oldToken, c.loginRetryNow(), c.onAuthRecover != nil)
+	if retryNow {
+		return true
+	}
+	if started {
+		go func() {
+			defer c.endAuthAttempt()
+			c.onAuthRecover(c)
+		}()
+	} else if done == nil {
+		if c.onAuthRecover == nil && c.onAuthError != nil {
+			go c.onAuthError(c, observation)
+		}
+		return false
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return false
+	}
+	return c.hasNewAuthToken(oldToken)
 }
 
 func (c *UpstreamClient) loginRetryAfter() time.Time {
@@ -66,7 +137,12 @@ func (c *UpstreamClient) loginRetryAfter() time.Time {
 func (c *UpstreamClient) endAuthAttempt() {
 	c.recoveryMu.Lock()
 	c.authAttemptInFlight = false
+	done := c.authDone
+	c.authDone = nil
 	c.recoveryMu.Unlock()
+	if done != nil {
+		close(done)
+	}
 }
 
 func (c *UpstreamClient) resetAuthBackoff() {

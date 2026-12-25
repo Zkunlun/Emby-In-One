@@ -18,6 +18,18 @@ func (a *App) resolveRequestRouteID(w http.ResponseWriter, r *http.Request, virt
 	return resolved, true
 }
 
+// resolveRequestUserStateRouteID preserves 403/404 authorization checks while
+// allowing regular proxy users to persist Played/Favorite/UserData locally when
+// all authorized upstream instances are currently offline.
+func (a *App) resolveRequestUserStateRouteID(w http.ResponseWriter, r *http.Request, virtualID string) (*routeResolution, bool) {
+	resolved, err := a.resolveAuthorizedUserStateRouteID(requestContextFrom(r.Context()), virtualID)
+	if errors.Is(err, errMediaAccessDenied) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"message": "Access denied"})
+		return nil, false
+	}
+	return resolved, true
+}
+
 func (a *App) visibleWatchProgress(r *http.Request, virtualID string) (*WatchProgress, error) {
 	var row *WatchProgress
 	err := a.withVisibleWatchScope(requestContextFrom(r.Context()), false, func(scope mediaAccessScope) error {

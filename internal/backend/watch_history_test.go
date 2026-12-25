@@ -374,18 +374,31 @@ func TestUserDataPlayedIsNotRecordedLocallyWhenUpstreamFails(t *testing.T) {
 		childUserID := childInfo.UserID
 
 		virtualMovieID := app.IDStore.GetOrCreateVirtualID("movie-a", app.Upstream.Clients()[0].ID)
+
+		// Admin preserves strict upstream-required contract.
+		adminRR := doAuthJSON(t, handler, http.MethodPost,
+			fmt.Sprintf("/Users/%s/Items/%s/UserData", app.Auth.ProxyUserID(), virtualMovieID),
+			map[string]any{"Played": true}, adminToken)
+		if adminRR.Code != http.StatusInternalServerError {
+			t.Fatalf("admin userdata POST status=%d want=500 body=%s", adminRR.Code, adminRR.Body.String())
+		}
+
+		// Regular users follow Option A: persist locally and return synthesized 200 DTO.
 		rr = doAuthJSON(t, handler, http.MethodPost,
 			fmt.Sprintf("/Users/%s/Items/%s/UserData", app.Auth.ProxyUserID(), virtualMovieID),
 			map[string]any{"Played": true}, childToken)
-		if rr.Code != http.StatusInternalServerError {
-			t.Fatalf("userdata POST status=%d body=%s", rr.Code, rr.Body.String())
+		if rr.Code != http.StatusOK {
+			t.Fatalf("regular userdata POST status=%d want=200 body=%s", rr.Code, rr.Body.String())
 		}
-
-		// The local record follows the upstream, not the other way round: writing it first
-		// left the local state "played" while the upstream still had it unwatched, and the
-		// two never met again.
-		if progress := app.WatchStore.GetProgress(childUserID, virtualMovieID); progress != nil && progress.Played {
-			t.Fatalf("Played was recorded locally even though the upstream rejected the write: %#v", progress)
+		var dto map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &dto); err != nil {
+			t.Fatalf("decode synthesized userdata DTO: %v", err)
+		}
+		if dto["ItemId"] != virtualMovieID || dto["Played"] != true {
+			t.Fatalf("synthesized userdata DTO=%#v", dto)
+		}
+		if progress := app.WatchStore.GetProgress(childUserID, virtualMovieID); progress == nil || !progress.Played {
+			t.Fatalf("Played was not persisted locally under Option A: %#v", progress)
 		}
 	})
 }

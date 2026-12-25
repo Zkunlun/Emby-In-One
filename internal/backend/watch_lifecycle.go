@@ -61,6 +61,21 @@ func (a *App) lockLifecycleStores() func() {
 	}
 }
 
+// lockUserLifecycleStores acquires only the stores mutated by user lifecycle
+// operations, in the exact canonical order of lockLifecycleStores.
+func (a *App) lockUserLifecycleStores() func() {
+	a.watchPlayback.mu.Lock()
+	a.UserStore.mu.Lock()
+	a.WatchStore.mu.Lock()
+	a.HiddenLibraries.writeMu.Lock()
+	return func() {
+		a.HiddenLibraries.writeMu.Unlock()
+		a.WatchStore.mu.Unlock()
+		a.UserStore.mu.Unlock()
+		a.watchPlayback.mu.Unlock()
+	}
+}
+
 func writeCleanupOperation(db *sqliteDB, op watchCleanupOperation) error {
 	payload, err := json.Marshal(op)
 	if err != nil {
@@ -137,6 +152,16 @@ func (a *App) reloadLifecycleStoresLocked(reloadMappings bool) error {
 		return err
 	}
 	return a.ActivityStore.reloadLocked()
+}
+
+// reloadUserLifecycleStoresLocked rebuilds only stores affected by user
+// lifecycle mutations (UserStore and HiddenLibraries), leaving IDStore and
+// ActivityStore untouched.
+func (a *App) reloadUserLifecycleStoresLocked() error {
+	if err := a.UserStore.loadAll(); err != nil {
+		return err
+	}
+	return a.HiddenLibraries.load()
 }
 
 type serverCleanupMemoryPlan struct {
@@ -441,6 +466,10 @@ func execLifecycleIDBatches(db *sqliteDB, ids []string, sqlTemplate string, occu
 // Config absence is the durable commit intent. A failed database cleanup never
 // restores that config or reopens the removed source.
 func (a *App) finishCleanupLocked(op watchCleanupOperation) error {
+	return a.finishCleanupLockedWithSync(op, false)
+}
+
+func (a *App) finishCleanupLockedWithSync(op watchCleanupOperation, memorySynced bool) error {
 	db, err := a.lifecycleDB()
 	if err != nil {
 		return err
@@ -455,37 +484,46 @@ func (a *App) finishCleanupLocked(op watchCleanupOperation) error {
 		}
 		return nil
 	}
-	unlock := a.lockLifecycleStores()
-	var memoryPlan *serverCleanupMemoryPlan
-	if op.Phase == "prepared" {
-		if op.Kind != "server_delete" {
-			unlock()
-			return fmt.Errorf("invalid prepared user operation")
-		}
-		err = db.withWriteTx(func() error {
-			plan, planErr := a.applyServerCleanupSQL(db, op)
-			if planErr != nil {
-				return planErr
-			}
-			op.Phase = "committed"
-			if writeErr := writeCleanupOperation(db, op); writeErr != nil {
-				return writeErr
-			}
-			memoryPlan = plan
-			return nil
-		})
-	}
-	if err == nil {
-		if memoryPlan != nil {
-			a.applyServerCleanupMemoryLocked(memoryPlan)
-			err = a.reloadLifecycleStoresLocked(false)
+	if !memorySynced {
+		var unlock func()
+		if op.Kind == "server_delete" {
+			unlock = a.lockLifecycleStores()
 		} else {
-			err = a.reloadLifecycleStoresLocked(op.Kind == "server_delete")
+			unlock = a.lockUserLifecycleStores()
 		}
-	}
-	unlock()
-	if err != nil {
-		return err
+		var memoryPlan *serverCleanupMemoryPlan
+		if op.Phase == "prepared" {
+			if op.Kind != "server_delete" {
+				unlock()
+				return fmt.Errorf("invalid prepared user operation")
+			}
+			err = db.withWriteTx(func() error {
+				plan, planErr := a.applyServerCleanupSQL(db, op)
+				if planErr != nil {
+					return planErr
+				}
+				op.Phase = "committed"
+				if writeErr := writeCleanupOperation(db, op); writeErr != nil {
+					return writeErr
+				}
+				memoryPlan = plan
+				return nil
+			})
+		}
+		if err == nil {
+			if memoryPlan != nil {
+				a.applyServerCleanupMemoryLocked(memoryPlan)
+				err = a.reloadLifecycleStoresLocked(false)
+			} else if op.Kind == "server_delete" {
+				err = a.reloadLifecycleStoresLocked(true)
+			} else {
+				err = a.reloadUserLifecycleStoresLocked()
+			}
+		}
+		unlock()
+		if err != nil {
+			return err
+		}
 	}
 	// Store/DB locks are released before Auth/routes/limiter/identity file work.
 	if op.Kind == "server_delete" {
@@ -587,7 +625,7 @@ func (a *App) deleteUserLifecycleLocked(id string) error {
 		return err
 	}
 	db, _ := a.lifecycleDB()
-	unlock := a.lockLifecycleStores()
+	unlock := a.lockUserLifecycleStores()
 	user := a.UserStore.users[id]
 	if user == nil {
 		unlock()
@@ -612,24 +650,29 @@ func (a *App) deleteUserLifecycleLocked(id string) error {
 		}
 		return writeCleanupOperation(db, op)
 	})
+	if err == nil {
+		delete(a.UserStore.byName, strings.ToLower(user.Username))
+		delete(a.UserStore.users, id)
+		a.HiddenLibraries.removeUserLocked(id)
+	}
 	unlock()
 	if err != nil {
 		return err
 	}
-	if err := a.finishCleanupLocked(op); err != nil {
+	if err := a.finishCleanupLockedWithSync(op, true); err != nil {
 		return fmt.Errorf("user deletion committed; cleanup pending: %w", err)
 	}
 	a.lifecyclePending = false
 	return nil
 }
 
-func (a *App) updateUserLifecycleLocked(id string, username, password *string, enabled *bool, allowed *[]string,
+func (a *App) updateUserLifecycleLocked(id string, username, password *string, prehashedPassword string, enabled *bool, allowed *[]string,
 	limits ServerGrantLimits, hidden map[string]*[]string) error {
 	if err := a.recoverWatchLifecycleLocked(); err != nil {
 		return err
 	}
 	db, _ := a.lifecycleDB()
-	unlock := a.lockLifecycleStores()
+	unlock := a.lockUserLifecycleStores()
 	current := a.UserStore.users[id]
 	if current == nil {
 		unlock()
@@ -659,7 +702,7 @@ func (a *App) updateUserLifecycleLocked(id string, username, password *string, e
 	if revoke {
 		op.Users = []string{id}
 	}
-	err := a.UserStore.updateWithServerLimitsLocked(id, username, password, enabled, allowed, limits, func() error {
+	err := a.UserStore.updateWithServerLimitsLocked(id, username, password, prehashedPassword, enabled, allowed, limits, func() error {
 		for source, libraries := range hidden {
 			if source == "" || libraries == nil {
 				continue
@@ -687,11 +730,14 @@ func (a *App) updateUserLifecycleLocked(id string, username, password *string, e
 		}
 		return writeCleanupOperation(db, op)
 	})
+	if err == nil {
+		a.HiddenLibraries.applyUserUpdatesLocked(id, hidden, allowed != nil, current.AllowedServers)
+	}
 	unlock()
 	if err != nil {
 		return err
 	}
-	if err := a.finishCleanupLocked(op); err != nil {
+	if err := a.finishCleanupLockedWithSync(op, true); err != nil {
 		return fmt.Errorf("user update committed; cleanup pending: %w", err)
 	}
 	a.lifecyclePending = false

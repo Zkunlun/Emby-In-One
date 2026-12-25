@@ -174,6 +174,38 @@ func isUpstreamLoginPath(path string) bool {
 	return path == "/Users/AuthenticateByName" || path == "/Users/Me"
 }
 
+func redactedUserStateMutationRoute(path string) (string, bool) {
+	lower := strings.ToLower(path)
+	if !strings.HasPrefix(lower, "/users/") {
+		return "", false
+	}
+	switch {
+	case strings.Contains(lower, "/playeditems/"):
+		if strings.HasSuffix(lower, "/delete") {
+			return "/Users/{uid}/PlayedItems/{id}/Delete", true
+		}
+		return "/Users/{uid}/PlayedItems/{id}", true
+	case strings.HasSuffix(lower, "/playeditems"):
+		return "/Users/{uid}/PlayedItems", true
+	case strings.Contains(lower, "/favoriteitems/"):
+		return "/Users/{uid}/FavoriteItems/{id}", true
+	case strings.HasSuffix(lower, "/favoriteitems"):
+		return "/Users/{uid}/FavoriteItems", true
+	case strings.HasSuffix(lower, "/userdata") || strings.Contains(lower, "/userdata/"):
+		if strings.Contains(lower, "/items/") {
+			return "/Users/{uid}/Items/{id}/UserData", true
+		}
+		return "/Users/{uid}/UserData", true
+	default:
+		return "", false
+	}
+}
+
+func isUserStateMutationPath(path string) bool {
+	_, ok := redactedUserStateMutationRoute(path)
+	return ok
+}
+
 // isStreamUnavailableStatus classifies HTTP responses that mean the stream
 // route cannot currently fulfill media traffic. Keep this shared between
 // background liveness probes and proxy playback so both paths use one health
@@ -238,8 +270,11 @@ type UpstreamClient struct {
 	nextAuthAttemptAt   time.Time
 	retryAfterUntil     time.Time
 	authAttemptInFlight bool
+	authDone            chan struct{}    // Closed and cleared when the in-flight auth attempt ends.
 	nowFn               func() time.Time // Immutable once published.
 	onAuthError         func(c *UpstreamClient, observation uint64)
+	onAuthRecover       func(c *UpstreamClient)
+	canRetryRequest     func(reqCtx *RequestContext, serverID string) bool
 	// streamHealth stores explicit per-stream-base liveness. Configured bases start
 	// unknown; only a real successful media request can revive a dead base.
 	// lastFailure only throttles when a dead base may be probed again.
@@ -252,16 +287,25 @@ type UpstreamClient struct {
 	streamHTTPClient *http.Client
 	streamFor        http.RoundTripper
 	onUserIDChanged  func() // Lock-free notification after UserID changes.
+	// batchIDsDetailOnly caches whether both batch endpoints (/Items and
+	// /Users/{uid}/Items) rejected or ignored Ids= while per-item detail reads
+	// succeeded. Protected by mu; fenced by batchIDsGen and expired by TTL.
+	batchIDsDetailOnly   bool
+	batchIDsDetailOnlyAt time.Time
+	batchIDsGen          uint64
 }
 
+const batchIDsDetailOnlyTTL = 10 * time.Minute
+
 type UpstreamPool struct {
-	mu         sync.RWMutex
-	clients    []*UpstreamClient
-	clientsGen uint64 // Bumped under mu whenever clients changes.
-	logger     *Logger
-	identity   *ClientIdentityService
-	uaLibrary  *UALibrary
-	health     *healthCheckRunner
+	mu              sync.RWMutex
+	clients         []*UpstreamClient
+	clientsGen      uint64 // Bumped under mu whenever clients changes.
+	logger          *Logger
+	identity        *ClientIdentityService
+	uaLibrary       *UALibrary
+	health          *healthCheckRunner
+	retryAuthorizer func(reqCtx *RequestContext, serverID string) bool
 	// snapshotMu serializes userIDs collection and publication so an older
 	// refresh cannot overwrite a newer snapshot. Lock order: snapshotMu -> mu -> c.mu.
 	snapshotMu sync.Mutex
@@ -329,9 +373,35 @@ func (c *UpstreamClient) carryKey() upstreamCarryKey {
 	return key
 }
 
+func (p *UpstreamPool) SetRetryAuthorizer(fn func(reqCtx *RequestContext, serverID string) bool) {
+	p.mu.Lock()
+	p.retryAuthorizer = fn
+	for _, c := range p.clients {
+		if c == nil {
+			continue
+		}
+		c.mu.Lock()
+		c.canRetryRequest = fn
+		c.mu.Unlock()
+	}
+	p.mu.Unlock()
+}
+
+func (c *UpstreamClient) allowAuthRetry(reqCtx *RequestContext) bool {
+	c.mu.RLock()
+	fn := c.canRetryRequest
+	serverID := c.ID
+	c.mu.RUnlock()
+	if fn == nil {
+		return true
+	}
+	return fn(reqCtx, serverID)
+}
+
 func (p *UpstreamPool) Reload(cfg Config) {
 	p.mu.RLock()
 	oldClients := append([]*UpstreamClient(nil), p.clients...)
+	retryAuthorizer := p.retryAuthorizer
 	p.mu.RUnlock()
 
 	oldByKey := make(map[upstreamCarryKey]*UpstreamClient, len(oldClients))
@@ -349,6 +419,8 @@ func (p *UpstreamPool) Reload(cfg Config) {
 	for i, upstream := range cfg.Upstream {
 		newClient := newUpstreamClient(cfg, upstream, i, p.logger, p.uaLibrary)
 		newClient.onAuthError = p.handleUpstreamAuthError
+		newClient.onAuthRecover = p.executeUpstreamAuthRecovery
+		newClient.canRetryRequest = retryAuthorizer
 		newClient.onUserIDChanged = p.refreshUserIDSnapshot
 		newClient.inheritAuthRetry(oldByStableKey[StableUpstreamKey(newClient.Config)])
 		if old, ok := oldByKey[newClient.carryKey()]; ok {
@@ -434,6 +506,7 @@ func (p *UpstreamPool) ReplaceUpstream(cfg Config, targetID string, validated *U
 			oldByID[c.ID] = c
 		}
 	}
+	retryAuthorizer := p.retryAuthorizer
 	p.mu.RUnlock()
 
 	clients := make([]*UpstreamClient, 0, len(cfg.Upstream))
@@ -446,6 +519,8 @@ func (p *UpstreamPool) ReplaceUpstream(cfg Config, targetID string, validated *U
 			}
 			fallback := newUpstreamClient(cfg, upstream, i, p.logger, p.uaLibrary)
 			fallback.onAuthError = p.handleUpstreamAuthError
+			fallback.onAuthRecover = p.executeUpstreamAuthRecovery
+			fallback.canRetryRequest = retryAuthorizer
 			fallback.onUserIDChanged = p.refreshUserIDSnapshot
 			clients = append(clients, fallback)
 			continue
@@ -460,6 +535,8 @@ func (p *UpstreamPool) ReplaceUpstream(cfg Config, targetID string, validated *U
 			target = newUpstreamClient(cfg, upstream, i, p.logger, p.uaLibrary)
 		}
 		target.onAuthError = p.handleUpstreamAuthError
+		target.onAuthRecover = p.executeUpstreamAuthRecovery
+		target.canRetryRequest = retryAuthorizer
 		target.onUserIDChanged = p.refreshUserIDSnapshot
 		if old != nil {
 			if validated == nil {
@@ -535,6 +612,7 @@ func (p *UpstreamPool) RemoveUpstream(cfg Config, removedID string) {
 	if removedID != "" {
 		retiredOld = oldByID[removedID]
 	}
+	retryAuthorizer := p.retryAuthorizer
 	p.mu.RUnlock()
 
 	clients := make([]*UpstreamClient, 0, len(cfg.Upstream))
@@ -548,6 +626,8 @@ func (p *UpstreamPool) RemoveUpstream(cfg Config, removedID string) {
 		}
 		fallback := newUpstreamClient(cfg, upstream, i, p.logger, p.uaLibrary)
 		fallback.onAuthError = p.handleUpstreamAuthError
+		fallback.onAuthRecover = p.executeUpstreamAuthRecovery
+		fallback.canRetryRequest = retryAuthorizer
 		fallback.onUserIDChanged = p.refreshUserIDSnapshot
 		clients = append(clients, fallback)
 	}
@@ -594,7 +674,10 @@ func (p *UpstreamPool) handleUpstreamAuthError(c *UpstreamClient, observation ui
 		return
 	}
 	defer c.endAuthAttempt()
+	p.executeUpstreamAuthRecovery(c)
+}
 
+func (p *UpstreamPool) executeUpstreamAuthRecovery(c *UpstreamClient) {
 	if !p.canAttemptPassthroughLogin(c) {
 		if p.logger != nil {
 			p.logger.Warnf("[%s] Upstream auth error but passthrough recovery skipped — waiting for real client", c.Name)
@@ -933,6 +1016,7 @@ func (p *UpstreamPool) ReconnectByID(id string) *UpstreamClient {
 		return nil
 	}
 	client.resetAuthBackoff()
+	client.resetBatchIDsCapability()
 	identity := p.identityService()
 	if !p.canAttemptPassthroughLogin(client) {
 		if p.logger != nil {
@@ -950,6 +1034,7 @@ func (p *UpstreamPool) Reconnect(index int) *UpstreamClient {
 		return nil
 	}
 	client.resetAuthBackoff()
+	client.resetBatchIDsCapability()
 	identity := p.identityService()
 	if !p.canAttemptPassthroughLogin(client) {
 		if p.logger != nil {
@@ -1041,6 +1126,47 @@ func (p *UpstreamPool) retryOfflinePassthrough(token string, headers http.Header
 		}
 		client.loginWithHeaders(context.Background(), reqCtx, identity, cloneHeader(headers))
 	}
+}
+
+func (c *UpstreamClient) batchIDsCapability() (bool, uint64) {
+	if c == nil {
+		return false, 0
+	}
+	now := c.loginRetryNow()
+	c.mu.RLock()
+	detailOnly := c.batchIDsDetailOnly && !c.batchIDsDetailOnlyAt.IsZero() && now.Sub(c.batchIDsDetailOnlyAt) < batchIDsDetailOnlyTTL
+	gen := c.batchIDsGen
+	c.mu.RUnlock()
+	return detailOnly, gen
+}
+
+func (c *UpstreamClient) usesDetailOnlyBatchIDs() bool {
+	detailOnly, _ := c.batchIDsCapability()
+	return detailOnly
+}
+
+func (c *UpstreamClient) markDetailOnlyBatchIDsIfGen(gen uint64) {
+	if c == nil {
+		return
+	}
+	now := c.loginRetryNow()
+	c.mu.Lock()
+	if c.batchIDsGen == gen {
+		c.batchIDsDetailOnly = true
+		c.batchIDsDetailOnlyAt = now
+	}
+	c.mu.Unlock()
+}
+
+func (c *UpstreamClient) resetBatchIDsCapability() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.batchIDsDetailOnly = false
+	c.batchIDsDetailOnlyAt = time.Time{}
+	c.batchIDsGen++
+	c.mu.Unlock()
 }
 
 func (c *UpstreamClient) snapshot() UpstreamClient {
@@ -1604,6 +1730,21 @@ func (c *UpstreamClient) doRequestForMode(ctx context.Context, reqCtx *RequestCo
 		path = "/" + path
 	}
 	if !stream {
+		if mode == authModeNormal && !isUpstreamLoginPath(path) && c.onAuthError != nil {
+			resp, usedToken, observation, err := c.doRequestOnceObserved(ctx, reqCtx, method, path, params, body, headers, stream, mode, c.BaseURL, false)
+			if err == nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+				if c.recoverAuthForRetry(ctx, observation, usedToken) {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+					_ = resp.Body.Close()
+					if !c.allowAuthRetry(reqCtx) {
+						return nil, errMediaAccessDenied
+					}
+					retryResp, _, _, retryErr := c.doRequestOnceObserved(ctx, reqCtx, method, path, params, body, headers, stream, mode, c.BaseURL, false)
+					return retryResp, retryErr
+				}
+			}
+			return resp, err
+		}
 		return c.doRequestOnce(ctx, reqCtx, method, path, params, body, headers, stream, mode, c.BaseURL)
 	}
 
@@ -1646,8 +1787,13 @@ func (c *UpstreamClient) doRequestForMode(ctx context.Context, reqCtx *RequestCo
 // body of the pre-fallback doRequestForMode; every identity rule it applies is
 // unchanged.
 func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestContext, method, path string, params url.Values, body any, headers http.Header, stream bool, mode outboundAuthMode, base string) (*http.Response, error) {
+	resp, _, _, err := c.doRequestOnceObserved(ctx, reqCtx, method, path, params, body, headers, stream, mode, base, true)
+	return resp, err
+}
+
+func (c *UpstreamClient) doRequestOnceObserved(ctx context.Context, reqCtx *RequestContext, method, path string, params url.Values, body any, headers http.Header, stream bool, mode outboundAuthMode, base string, triggerAuthError bool) (*http.Response, string, uint64, error) {
 	if c.isRetired() {
-		return nil, errNoUsableStreamBase
+		return nil, "", 0, errNoUsableStreamBase
 	}
 	auth, observation := c.observedAuthSnapshot()
 	clientIdentity, spoofIdentity := c.configuredOutboundIdentity()
@@ -1655,7 +1801,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 
 	fullURL, err := url.Parse(base + path)
 	if err != nil {
-		return nil, newClientInputPreparationError("unparsable-url", "path")
+		return nil, auth.AccessToken, observation, newClientInputPreparationError("unparsable-url", "path")
 	}
 	query := fullURL.Query()
 	for key, values := range params {
@@ -1668,7 +1814,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	preparedURL, err := prepareOutboundURLWithReport(fullURL, reqCtx, auth, policy)
 	if err != nil {
 		c.scheduleRecoveryForPreparationError(err, observation)
-		return nil, err
+		return nil, auth.AccessToken, observation, err
 	}
 
 	// Only actual EIO-to-upstream requests normalize client Query identity.
@@ -1685,7 +1831,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	preparedBody, bodyOutcome, err := prepareOutboundBodyWithReport(body, reqCtx, auth, policy)
 	if err != nil {
 		c.scheduleRecoveryForPreparationError(err, observation)
-		return nil, err
+		return nil, auth.AccessToken, observation, err
 	}
 
 	var reader io.Reader
@@ -1705,14 +1851,14 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 		// re-serialized directly rather than through the generic path.
 		encoded, encodeErr := json.Marshal(preparedBody)
 		if encodeErr != nil {
-			return nil, encodeErr
+			return nil, auth.AccessToken, observation, encodeErr
 		}
 		reader = bytes.NewReader(encoded)
 		bodyContentType = "application/json"
 	}
 	request, err := http.NewRequestWithContext(ctx, method, preparedURL.url.String(), reader)
 	if err != nil {
-		return nil, err
+		return nil, auth.AccessToken, observation, err
 	}
 	// Protect the configured identity after every caller/extra-header merge.
 	// Passthrough keeps its existing real-identity and credential preparation.
@@ -1763,11 +1909,15 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 		}
 		client = &authClient
 	}
-	// Log only the route for lifecycle calls and Counts, whose query contains
-	// the upstream account ID. Transport errors can also contain the full URL.
-	logRouteOnly := isSessionLifecyclePath(path) || path == "/Items/Counts"
+	userStateRoute, isUserStateRoute := redactedUserStateMutationRoute(path)
+	// Log only the route for lifecycle calls, user-state mutations, and Counts,
+	// whose path or query can contain the upstream account ID. Transport errors
+	// can also contain the full URL.
+	logRouteOnly := isSessionLifecyclePath(path) || isUserStateRoute || path == "/Items/Counts"
 	logTarget := path
-	if !logRouteOnly {
+	if isUserStateRoute {
+		logTarget = userStateRoute
+	} else if !logRouteOnly {
 		logTarget = formatOutboundURLForLog(preparedURL.url.String())
 	}
 	if c.logger != nil {
@@ -1809,7 +1959,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 		// request carries the upstream token. Handlers surface upstream errors to
 		// the client, so the wrapped message is redacted here rather than at each
 		// of them; Unwrap keeps errors.Is/As working for cancellation checks.
-		return nil, &redactedError{err: doErr}
+		return nil, auth.AccessToken, observation, &redactedError{err: doErr}
 	}
 	if stream {
 		if isStreamUnavailableStatus(resp.StatusCode) {
@@ -1823,16 +1973,16 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 	if c.logger != nil {
 		c.logger.Debugf("[%s] <- %s %s %d", c.Name, method, logTarget, resp.StatusCode)
 	}
-	if (resp.StatusCode == 401 || resp.StatusCode == 403) &&
+	if triggerAuthError && (resp.StatusCode == 401 || resp.StatusCode == 403) &&
 		!isUpstreamLoginPath(path) && c.onAuthError != nil {
 		if stream && resp.Request != nil && resp.Request.URL != nil {
 			if source, err := url.Parse(base); err == nil && upstreamRedirectOrigin(source) != upstreamRedirectOrigin(resp.Request.URL) {
-				return resp, nil
+				return resp, auth.AccessToken, observation, nil
 			}
 		}
 		go c.onAuthError(c, observation)
 	}
-	return resp, nil
+	return resp, auth.AccessToken, observation, nil
 }
 
 // scheduleRecoveryForPreparationError handles a preparation error that never

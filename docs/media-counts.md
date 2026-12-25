@@ -10,7 +10,7 @@
 
 ## 汇总范围与字段规则
 
-- **权限与在线过滤**：仅汇总当前用户有权访问、在线且未禁用聚合（`aggregationDisabled != true`）的上游节点；无可用上游时返回 `200` 且核心三字段均为 `0`。
+- **权限与在线过滤**：汇总当前用户有权访问且在线的全部上游节点；无可用上游时返回 `200` 且核心三字段均为 `0`。
 - **核心字段**：`MovieCount`、`SeriesCount`、`EpisodeCount`（均要求上游返回合法非负整数，缺失或非法的上游本轮视为失败并跳过）。
 - **可选官方字段**：`AlbumCount`、`ArtistCount`、`BookCount`、`BoxSetCount`、`GameCount`、`GameSystemCount`、`ItemCount`、`MusicVideoCount`、`ProgramCount`、`SongCount`、`TrailerCount`。**仅当所有成功响应的在线上游均提供合法非负整数值时才累加返回**，不会为缺失来源伪造 `0`；某来源的可选字段异常不会使核心三字段失效。
 - **求和方式**：逐源直接累加，不做跨源去重；使用大整数（`*big.Int`）累加防止多上游求和溢出。
@@ -26,7 +26,7 @@
 | 场景 | 返回结果 |
 | --- | --- |
 | 至少一个有权在线上游成功响应 | `200`，核心 3 字段 + 所有成功上游共有的可选字段 |
-| 无授权 / 无在线 / 全部禁用聚合上游 | `200`，`{"MovieCount":0,"SeriesCount":0,"EpisodeCount":0}` |
+| 无授权 / 无在线上游 | `200`，`{"MovieCount":0,"SeriesCount":0,"EpisodeCount":0}` |
 | 有权在线上游全部失败 | `502` |
 | 未认证、Token 失效、飞行中撤权 | `401` |
 | `UserId` 指向其他用户或上游真实 UserId | `403` |

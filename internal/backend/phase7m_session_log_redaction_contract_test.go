@@ -40,7 +40,6 @@ func TestPhase7MLifecycleDiagnosticsDoNotExposeUpstreamSecrets(t *testing.T) {
 
 				withTempAppConfig(t, phase1DPlaybackConfig(upstream.URL, 1), func(app *App, handler http.Handler) {
 					token, info, itemID, _ := phase7BSeedSessionState(t, app, handler)
-					beforeProgress := app.WatchStore.GetProgress(info.UserID, itemID)
 					beforeLease := phase7ISnapshotLease(t, app, info.UserID, "server-a")
 					client := app.Upstream.ClientByID("server-a")
 					if tc.transport != nil {
@@ -61,12 +60,8 @@ func TestPhase7MLifecycleDiagnosticsDoNotExposeUpstreamSecrets(t *testing.T) {
 						"PositionTicks": int64(400), "RunTimeTicks": int64(1000),
 					})
 					stopped := path == "/Sessions/Playing/Stopped"
-					if stopped || tc.wantCode == "" {
-						if rr.Code != http.StatusNoContent || rr.Body.Len() != 0 {
-							t.Fatalf("status=%d body=%q, want empty 204", rr.Code, rr.Body.String())
-						}
-					} else {
-						phase7BAssertSessionError(t, rr, tc.wantStatus, tc.wantCode)
+					if rr.Code != http.StatusNoContent || rr.Body.Len() != 0 {
+						t.Fatalf("status=%d body=%q, want empty 204", rr.Code, rr.Body.String())
 					}
 
 					if tc.transport != nil {
@@ -77,23 +72,19 @@ func TestPhase7MLifecycleDiagnosticsDoNotExposeUpstreamSecrets(t *testing.T) {
 						t.Fatalf("upstream hits=%d want=1", sessionHits.Load())
 					}
 
-					if !stopped && tc.wantCode != "" {
-						phase7IAssertLocalStateUnchanged(t, app, info, itemID, beforeProgress, beforeLease)
-					} else {
-						progress := app.WatchStore.GetProgress(info.UserID, itemID)
-						if progress == nil || progress.PositionTicks != 400 || progress.RuntimeTicks != 1000 {
-							t.Fatalf("local progress=%#v, want 400/1000", progress)
+					progress := app.WatchStore.GetProgress(info.UserID, itemID)
+					if progress == nil || progress.PositionTicks != 400 || progress.RuntimeTicks != 1000 {
+						t.Fatalf("local progress=%#v, want 400/1000", progress)
+					}
+					if stopped {
+						if count := app.PlaybackLimiter.CountForServer("server-a"); count != 0 {
+							t.Fatalf("matching Stopped kept %d lease(s)", count)
 						}
-						if stopped {
-							if count := app.PlaybackLimiter.CountForServer("server-a"); count != 0 {
-								t.Fatalf("matching Stopped kept %d lease(s)", count)
-							}
-						} else {
-							lease := phase7ISnapshotLease(t, app, info.UserID, "server-a")
-							if lease.DeviceID != beforeLease.DeviceID || lease.PlaySessionID != beforeLease.PlaySessionID ||
-								lease.Revision != beforeLease.Revision || lease.LastHeartbeat <= beforeLease.LastHeartbeat {
-								t.Fatalf("successful lifecycle lease=%#v before=%#v", lease, beforeLease)
-							}
+					} else {
+						lease := phase7ISnapshotLease(t, app, info.UserID, "server-a")
+						if lease.DeviceID != beforeLease.DeviceID || lease.PlaySessionID != beforeLease.PlaySessionID ||
+							lease.Revision != beforeLease.Revision || lease.LastHeartbeat <= beforeLease.LastHeartbeat {
+							t.Fatalf("successful/Option-A lifecycle lease=%#v before=%#v", lease, beforeLease)
 						}
 					}
 
@@ -108,6 +99,9 @@ func TestPhase7MLifecycleDiagnosticsDoNotExposeUpstreamSecrets(t *testing.T) {
 					logText := strings.Join(messages, "\n")
 					if !strings.Contains(logText, path) {
 						t.Fatalf("fixed lifecycle route absent from diagnostics: %s", logText)
+					}
+					if tc.name == "rejected" && !strings.Contains(logText, "status 500") {
+						t.Fatalf("rejected lifecycle diagnostic missing redacted HTTP status code: %s", logText)
 					}
 					for _, secret := range []string{
 						upstream.URL, token, "tok-a", responseSecret,

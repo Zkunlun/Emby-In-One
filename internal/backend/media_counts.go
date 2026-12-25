@@ -32,7 +32,7 @@ func (a *App) handleItemsCounts(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	clients := a.aggregatedClients(reqCtx)
+	clients := a.allowedClients(reqCtx)
 	if len(clients) == 0 {
 		writeJSON(w, http.StatusOK, map[string]int64{"MovieCount": 0, "SeriesCount": 0, "EpisodeCount": 0})
 		return

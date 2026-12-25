@@ -53,7 +53,7 @@ func (a *App) handleLibrarySelectableRemoteLibraries(w http.ResponseWriter, r *h
 
 func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, upstreamPath string) {
 	reqCtx := requestContextFrom(r.Context())
-	onlineClients := a.aggregatedClients(reqCtx)
+	onlineClients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
 	multiSource := len(onlineClients) > 1
 	hidden := a.hiddenLibrariesFor(reqCtx)
@@ -82,7 +82,7 @@ func (a *App) handleLibraryNamedArray(w http.ResponseWriter, r *http.Request, up
 
 func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
-	clients := a.aggregatedClients(reqCtx)
+	clients := a.allowedClients(reqCtx)
 	cfg := a.ConfigStore.Snapshot()
 	hidden := a.hiddenLibrariesFor(reqCtx)
 
@@ -105,7 +105,7 @@ func (a *App) handleLibraryMediaFolders(w http.ResponseWriter, r *http.Request) 
 
 func (a *App) handleLibraryTaxonomy(w http.ResponseWriter, r *http.Request, endpoint string) {
 	reqCtx := requestContextFrom(r.Context())
-	clients := a.aggregatedClients(reqCtx)
+	clients := a.allowedClients(reqCtx)
 	baseQuery := r.URL.Query()
 	parent := firstQueryValue(baseQuery, "ParentId", "parentId", "parentid")
 	if parent != "" && !isRootMediaParent(parent) {
@@ -390,7 +390,7 @@ func normalizeSearchHintIDs(items []map[string]any) []map[string]any {
 
 func (a *App) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 	reqCtx := requestContextFrom(r.Context())
-	clients := a.aggregatedClients(reqCtx)
+	clients := a.allowedClients(reqCtx)
 
 	// SearchHints is an optional upstream compatibility surface. A successful
 	// but empty/unrecognized response is not conclusive evidence that /Items

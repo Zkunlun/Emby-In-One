@@ -5,7 +5,7 @@ import { capacityError, capacityNumber, capacityUsage, customFields, followRedir
 import { errorText, isCancelled } from './api';
 import { reportMutation, usePanel } from './state';
 
-export const filters = ['全部', '在线', '离线', '保活预警', '已禁用聚合'] as const;
+export const filters = ['全部', '在线', '离线', '保活预警'] as const;
 export type UpstreamFilter = typeof filters[number];
 export function Keepalive({ activity, id }: { activity?: Activity; id: string }) {
   if (!activity) return <span className="muted">—</span>;
@@ -68,8 +68,7 @@ export function Upstreams({ filter, onFilter, edit }: { filter: UpstreamFilter; 
   const visible = nodes.filter(node => {
     const matchesFilter = {
       全部: true, 在线: node.online, 离线: !node.online,
-      保活预警: !!data['upstream-activity']?.items?.some(item => item.serverId === node.id && isKeepaliveAlert(item.status)),
-      已禁用聚合: node.aggregationDisabled
+      保活预警: !!data['upstream-activity']?.items?.some(item => item.serverId === node.id && isKeepaliveAlert(item.status))
     };
     return matchesFilter[filter] && (node.name + ' ' + node.url).toLowerCase().includes(query.trim().toLowerCase());
   });
@@ -107,7 +106,7 @@ export function Upstreams({ filter, onFilter, edit }: { filter: UpstreamFilter; 
           onDragStart={event => { event.dataTransfer.setData('text/plain', nodeKey(node)); event.dataTransfer.effectAllowed = 'move'; setDrag(nodeKey(node)); }}
           onDragEnd={() => setDrag(null)}><GripVertical aria-hidden="true" /></span>
           <div className="min-w-0"><div className="pills"><strong>{node.name}</strong>
-            {node.priorityMetadata && <Pill tone="accent">元数据优先</Pill>}{node.aggregationDisabled && <Pill>不参与聚合</Pill>}
+            {node.priorityMetadata && <Pill tone="accent">元数据优先</Pill>}
             {node.streamingUrlStates?.map((state, index) => <span key={index} className="stream-dot" data-state={state.state}
               title={state.url + ' · ' + ({ alive: '在线', dead: '离线', unknown: '待检查' }[state.state] ?? '待检查')} />)}
           </div><div className="mono truncate muted mt-1" title={node.url}>{node.url}</div></div>
@@ -121,8 +120,6 @@ export function Upstreams({ filter, onFilter, edit }: { filter: UpstreamFilter; 
         <td><div className="row-actions"><IconButton label="测活" disabled={busy} onClick={() => void reconnect([node])}><RefreshCw /></IconButton>
           <Button variant="ghost" disabled={busy} onClick={() => edit(node)}>编辑</Button>
           <Menu name={node.name + '的操作'}>
-            <Button disabled={busy} onClick={() => void action(nodePath(node) + '/aggregation', { method: 'PATCH', body: { aggregationDisabled: !node.aggregationDisabled } }, '聚合设置已更新')}>
-              {node.aggregationDisabled ? '启用聚合' : '禁用聚合'}</Button>
             {node.keepaliveEnabled && <Button disabled={busy} onClick={() => confirm({
               title: '标记已保号',
               message: '确认将「' + node.name + '」的保号计时重置为当前时间？这会暂缓该节点近期的提醒。',
@@ -141,7 +138,7 @@ export function Upstreams({ filter, onFilter, edit }: { filter: UpstreamFilter; 
   </>;
 }
 
-const drawerTabs = ['连接与路由', '伪装与代理', '并发与聚合'];
+const drawerTabs = ['连接与路由', '伪装与代理', '并发与高级'];
 export function UpstreamEditor({ source, close }: { source?: Upstream; close: () => void }) {
   const { data, session, refresh, mutate, busy, notify } = usePanel();
   const [form, setForm] = useState(() => upstreamForm(source));
@@ -220,7 +217,6 @@ export function UpstreamEditor({ source, close }: { source?: Upstream; close: ()
             <input type="number" className="mono" min="0" step="1" value={form.maxConcurrent} onChange={event => update('maxConcurrent', event.target.value)} />
           </Field>
           <Toggle label="元数据优先" checked={form.priorityMetadata} onChange={value => update('priorityMetadata', value)} />
-          <Toggle label="不参与聚合" checked={form.aggregationDisabled} onChange={value => update('aggregationDisabled', value)} />
           <Toggle label="开启保号提醒" checked={form.keepaliveEnabled} onChange={value => setForm(previous => ({ ...previous, keepaliveEnabled: value }))} />
           {form.keepaliveEnabled && <Field label="保号周期" help="1–365 天。到期前 3 天起每天北京时间 21:00 通过 Telegram 提醒；过期仅提醒，不影响节点运行。">
             <span className="input-unit"><input type="number" className="mono" min="1" max="365" step="1" required placeholder="例如 20"
