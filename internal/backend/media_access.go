@@ -19,6 +19,7 @@ type mediaAccessScope struct {
 	serverIDs       []string
 	onlineServerIDs []string
 	allowed         map[string]struct{}
+	resumeCutoffMs  int64
 }
 
 // mediaAccessScopeLocked requires the lifecycle read or write gate; management
@@ -43,6 +44,9 @@ func (a *App) mediaAccessScopeLocked(reqCtx *RequestContext) mediaAccessScope {
 		user := a.UserStore.Get(scope.userID)
 		if user == nil || !user.Enabled {
 			return scope
+		}
+		if user.ResumeRetentionDays > 0 {
+			scope.resumeCutoffMs = resumeRetentionCutoffMs(user.ResumeRetentionDays, a.resumeRetentionNow())
 		}
 		grants = make(map[string]struct{}, len(user.AllowedServers))
 		for _, id := range user.AllowedServers {

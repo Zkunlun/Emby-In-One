@@ -615,6 +615,127 @@ func (ws *WatchStore) DeleteVirtualItems(virtualItemIDs []string) error {
 	return nil
 }
 
+const (
+	cleanupExpiredResumePrimaryQuery = `
+		SELECT rowid, played, is_favorite
+		FROM user_watch_progress
+		WHERE proxy_user_id = ? AND position_ticks > 0 AND last_played > 0 AND last_played < ?
+		ORDER BY last_played ASC
+		LIMIT ?`
+
+	cleanupExpiredResumeFallbackQuery = `
+		SELECT rowid, played, is_favorite
+		FROM user_watch_progress
+		WHERE proxy_user_id = ? AND position_ticks > 0 AND last_played <= 0 AND updated_at > 0 AND updated_at < ?
+		LIMIT ?`
+)
+
+// CleanupExpiredResumeBatch deletes pure expired resume rows and clears
+// position_ticks/hidden_from_resume on expired rows that carry played or
+// favorite history, in a single bounded transaction.
+func (ws *WatchStore) CleanupExpiredResumeBatch(proxyUserID string, cutoffMs, nowMs int64, limit int) (deleted int, cleared int, err error) {
+	if ws == nil || ws.db == nil {
+		return 0, 0, fmt.Errorf("watch store: database unavailable")
+	}
+	if proxyUserID == "" || cutoffMs <= 0 {
+		return 0, 0, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+
+	var batchDeleted, batchCleared int
+	err = ws.db.withWriteTx(func() error {
+		collect := func(query string, args ...any) ([]int64, []int64, int, error) {
+			stmt, prepErr := ws.db.prepare(query)
+			if prepErr != nil {
+				return nil, nil, 0, prepErr
+			}
+			defer stmt.finalize()
+			if bindErr := stmt.bindAll(args...); bindErr != nil {
+				return nil, nil, 0, bindErr
+			}
+			var deleteIDs, clearIDs []int64
+			total := 0
+			for {
+				hasRow, stepErr := stmt.step()
+				if stepErr != nil {
+					return nil, nil, 0, stepErr
+				}
+				if !hasRow {
+					break
+				}
+				rowID := stmt.columnInt64(0)
+				played := stmt.columnInt(1) != 0
+				isFavorite := stmt.columnInt(2) != 0
+				total++
+				if !played && !isFavorite {
+					deleteIDs = append(deleteIDs, rowID)
+				} else {
+					clearIDs = append(clearIDs, rowID)
+				}
+			}
+			return deleteIDs, clearIDs, total, nil
+		}
+
+		deleteIDs, clearIDs, total, selErr := collect(cleanupExpiredResumePrimaryQuery, proxyUserID, cutoffMs, limit)
+		if selErr != nil {
+			return selErr
+		}
+		if total == 0 {
+			deleteIDs, clearIDs, _, selErr = collect(cleanupExpiredResumeFallbackQuery, proxyUserID, cutoffMs, limit)
+			if selErr != nil {
+				return selErr
+			}
+		}
+
+		for chunk := range slices.Chunk(deleteIDs, watchProgressBatchChunkSize) {
+			placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+			args := make([]any, 0, len(chunk))
+			for _, id := range chunk {
+				args = append(args, id)
+			}
+			if execErr := ws.db.execParams(`DELETE FROM user_watch_progress WHERE rowid IN (`+placeholders+`)`, args...); execErr != nil {
+				return execErr
+			}
+		}
+		for chunk := range slices.Chunk(clearIDs, watchProgressBatchChunkSize) {
+			placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+			args := make([]any, 0, len(chunk)+1)
+			args = append(args, nowMs)
+			for _, id := range chunk {
+				args = append(args, id)
+			}
+			if execErr := ws.db.execParams(`UPDATE user_watch_progress SET position_ticks = 0, hidden_from_resume = 0, updated_at = ? WHERE rowid IN (`+placeholders+`)`, args...); execErr != nil {
+				return execErr
+			}
+		}
+		batchDeleted = len(deleteIDs)
+		batchCleared = len(clearIDs)
+		return nil
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return batchDeleted, batchCleared, nil
+}
+
+// CheckpointWALPassive runs a non-blocking passive WAL checkpoint.
+func (ws *WatchStore) CheckpointWALPassive() error {
+	if ws == nil || ws.db == nil {
+		return nil
+	}
+	return ws.db.withWriteLock(func() error {
+		return ws.db.exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+	})
+}
+
 // DeleteServerData is retained for compatibility with callers outside the upstream
 // deletion flow. New server deletion code must use DeleteVirtualItems with the
 // orphan list returned by IDStore.

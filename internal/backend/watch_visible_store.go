@@ -59,6 +59,22 @@ func visibleWatchWhere(scope mediaAccessScope) (string, []any) {
 		[]any{scope.userID, scope.userID, servers, servers}
 }
 
+const resumeUnexpiredPredicate = "((w.last_played > 0 AND w.last_played >= ?) OR (w.last_played <= 0 AND w.updated_at >= ?))"
+
+func applyResumeCutoff(row *WatchProgress, cutoffMs int64) {
+	if row == nil || cutoffMs <= 0 || row.PositionTicks <= 0 {
+		return
+	}
+	effectiveAt := row.LastPlayed
+	if effectiveAt <= 0 {
+		effectiveAt = row.UpdatedAt
+	}
+	if effectiveAt < cutoffMs {
+		row.PositionTicks = 0
+		row.HiddenFromResume = false
+	}
+}
+
 // readVisibleWatchSQL serializes this cross-table read with connection-scoped
 // transactions. Lock order is WatchStore.mu -> db.writeMu; no store callbacks
 // may execute while the database lock is held.
@@ -82,6 +98,11 @@ func (ws *WatchStore) readVisibleWatchSQL(scope mediaAccessScope, query string, 
 	}
 	if rows == nil {
 		rows = []WatchProgress{}
+	}
+	if scope.resumeCutoffMs > 0 {
+		for i := range rows {
+			applyResumeCutoff(&rows[i], scope.resumeCutoffMs)
+		}
 	}
 	return rows, nil
 }
@@ -107,6 +128,10 @@ func (ws *WatchStore) GetVisiblePlayedItems(scope mediaAccessScope) ([]WatchProg
 }
 
 func (ws *WatchStore) GetVisibleResumableItems(scope mediaAccessScope) ([]WatchProgress, error) {
+	if scope.resumeCutoffMs > 0 {
+		return ws.visibleWatchRows(scope, "w.position_ticks > 0 AND w.hidden_from_resume = 0 AND "+resumeUnexpiredPredicate,
+			" ORDER BY w.last_played DESC, w.virtual_item_id", scope.resumeCutoffMs, scope.resumeCutoffMs)
+	}
 	return ws.visibleWatchRows(scope, "w.position_ticks > 0 AND w.hidden_from_resume = 0", " ORDER BY w.last_played DESC, w.virtual_item_id")
 }
 
@@ -131,6 +156,11 @@ func (ws *WatchStore) visibleResumeRows(scope mediaAccessScope, parentID string,
 		where += " AND w.series_virtual_id = ?"
 		args = append(args, parentID)
 	}
+	resumeWhere := " AND w.position_ticks > 0"
+	if scope.resumeCutoffMs > 0 {
+		resumeWhere += " AND " + resumeUnexpiredPredicate
+		args = append(args, scope.resumeCutoffMs, scope.resumeCutoffMs)
+	}
 	query := "SELECT " + visibleWatchColumns + ` FROM (
 		SELECT w.*, ROW_NUMBER() OVER (
 			PARTITION BY CASE
@@ -140,8 +170,7 @@ func (ws *WatchStore) visibleResumeRows(scope mediaAccessScope, parentID string,
 			END
 			ORDER BY w.last_played DESC, w.virtual_item_id
 		) AS rn
-		FROM ` + mergedVisibleWatchTable + ` WHERE ` + where + `
-			AND w.position_ticks > 0
+		FROM ` + mergedVisibleWatchTable + ` WHERE ` + where + resumeWhere + `
 	) WHERE rn = 1 AND hidden_from_resume = 0 ORDER BY last_played DESC, virtual_item_id`
 	if limit > 0 {
 		query += " LIMIT ?"
@@ -151,9 +180,14 @@ func (ws *WatchStore) visibleResumeRows(scope mediaAccessScope, parentID string,
 }
 
 func (ws *WatchStore) GetVisibleNextUpSeries(scope mediaAccessScope) ([]WatchProgress, error) {
-	rows, err := ws.visibleWatchRows(scope,
-		"w.item_type = 'Episode' AND w.series_name != '' AND (w.played = 1 OR w.position_ticks > 0)",
-		" ORDER BY w.series_name, w.parent_index_number DESC, w.index_number DESC, w.virtual_item_id")
+	condition := "w.item_type = 'Episode' AND w.series_name != '' AND (w.played = 1 OR w.position_ticks > 0)"
+	var args []any
+	if scope.resumeCutoffMs > 0 {
+		condition = "w.item_type = 'Episode' AND w.series_name != '' AND (w.played = 1 OR (w.position_ticks > 0 AND " + resumeUnexpiredPredicate + "))"
+		args = []any{scope.resumeCutoffMs, scope.resumeCutoffMs}
+	}
+	rows, err := ws.visibleWatchRows(scope, condition,
+		" ORDER BY w.series_name, w.parent_index_number DESC, w.index_number DESC, w.virtual_item_id", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -178,9 +212,14 @@ func (ws *WatchStore) GetVisibleNextUpForSeries(scope mediaAccessScope, seriesVi
 	if seriesVirtualID == "" {
 		return nil, nil
 	}
-	rows, err := ws.visibleWatchRows(scope,
-		"w.series_virtual_id = ? AND w.item_type = 'Episode' AND (w.played = 1 OR w.position_ticks > 0)",
-		" ORDER BY w.parent_index_number DESC, w.index_number DESC, w.virtual_item_id LIMIT 1", seriesVirtualID)
+	condition := "w.series_virtual_id = ? AND w.item_type = 'Episode' AND (w.played = 1 OR w.position_ticks > 0)"
+	args := []any{seriesVirtualID}
+	if scope.resumeCutoffMs > 0 {
+		condition = "w.series_virtual_id = ? AND w.item_type = 'Episode' AND (w.played = 1 OR (w.position_ticks > 0 AND " + resumeUnexpiredPredicate + "))"
+		args = append(args, scope.resumeCutoffMs, scope.resumeCutoffMs)
+	}
+	rows, err := ws.visibleWatchRows(scope, condition,
+		" ORDER BY w.parent_index_number DESC, w.index_number DESC, w.virtual_item_id LIMIT 1", args...)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
@@ -220,6 +259,7 @@ func (ws *WatchStore) GetVisibleProgressBatch(scope mediaAccessScope, virtualIte
 				return err
 			}
 			for _, row := range rows {
+				applyResumeCutoff(&row, scope.resumeCutoffMs)
 				result[row.VirtualItemID] = row
 			}
 		}

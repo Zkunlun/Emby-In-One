@@ -9,15 +9,21 @@ import (
 	"time"
 )
 
+const (
+	minResumeRetentionDays = 0
+	maxResumeRetentionDays = 3650
+)
+
 type User struct {
-	ID             string
-	Username       string
-	PasswordHash   string `json:"-"` // scrypt hash used for authentication
-	PasswordSecret string `json:"-"` // AES-GCM encrypted recoverable password
-	Enabled        bool
-	AllowedServers []string
-	CreatedAt      int64 // Unix milliseconds
-	AuthRevision   int64 `json:"-"` // Durable authorization generation; old users start at zero.
+	ID                  string
+	Username            string
+	PasswordHash        string `json:"-"` // scrypt hash used for authentication
+	PasswordSecret      string `json:"-"` // AES-GCM encrypted recoverable password
+	Enabled             bool
+	AllowedServers      []string
+	CreatedAt           int64 // Unix milliseconds
+	AuthRevision        int64 `json:"-"` // Durable authorization generation; old users start at zero.
+	ResumeRetentionDays int
 }
 
 type UserStore struct {
@@ -48,7 +54,8 @@ func NewUserStore(db *sqliteDB, logger *Logger) (*UserStore, error) {
 			password_secret TEXT NOT NULL,
 			enabled INTEGER NOT NULL DEFAULT 1,
 			created_at INTEGER NOT NULL,
-			auth_revision INTEGER NOT NULL DEFAULT 0
+			auth_revision INTEGER NOT NULL DEFAULT 0,
+			resume_retention_days INTEGER NOT NULL DEFAULT 0
 		);
 		CREATE TABLE IF NOT EXISTS user_servers (
 			user_id TEXT NOT NULL,
@@ -65,6 +72,15 @@ func NewUserStore(db *sqliteDB, logger *Logger) (*UserStore, error) {
 	}
 	if !hasRevision {
 		if err := db.writeParams(`ALTER TABLE users ADD COLUMN auth_revision INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return nil, err
+		}
+	}
+	hasResumeRetention, err := tableHasColumn(db, "users", "resume_retention_days")
+	if err != nil {
+		return nil, err
+	}
+	if !hasResumeRetention {
+		if err := db.writeParams(`ALTER TABLE users ADD COLUMN resume_retention_days INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return nil, err
 		}
 	}
@@ -96,7 +112,7 @@ func (s *UserStore) loadAll() error {
 	s.users = make(map[string]*User)
 	s.byName = make(map[string]*User)
 
-	stmt, err := s.db.prepare(`SELECT id, username, password_hash, password_secret, enabled, created_at, auth_revision FROM users`)
+	stmt, err := s.db.prepare(`SELECT id, username, password_hash, password_secret, enabled, created_at, auth_revision, resume_retention_days FROM users`)
 	if err != nil {
 		return err
 	}
@@ -110,14 +126,15 @@ func (s *UserStore) loadAll() error {
 			break
 		}
 		user := &User{
-			ID:             stmt.columnText(0),
-			Username:       stmt.columnText(1),
-			PasswordHash:   stmt.columnText(2),
-			PasswordSecret: stmt.columnText(3),
-			Enabled:        stmt.columnInt(4) != 0,
-			AllowedServers: []string{},
-			CreatedAt:      stmt.columnInt64(5),
-			AuthRevision:   stmt.columnInt64(6),
+			ID:                  stmt.columnText(0),
+			Username:            stmt.columnText(1),
+			PasswordHash:        stmt.columnText(2),
+			PasswordSecret:      stmt.columnText(3),
+			Enabled:             stmt.columnInt(4) != 0,
+			AllowedServers:      []string{},
+			CreatedAt:           stmt.columnInt64(5),
+			AuthRevision:        stmt.columnInt64(6),
+			ResumeRetentionDays: stmt.columnInt(7),
 		}
 		if _, err := s.passwordPlaintext(user); err != nil {
 			return fmt.Errorf("user %s password secret: %w", user.ID, err)
@@ -180,7 +197,21 @@ func (s *UserStore) precheckCreate(username string, allowedServers []string, lim
 	return s.validateCreateCapacityLocked(allowedServers, limits)
 }
 
+func validateResumeRetentionDays(days int) error {
+	if days < minResumeRetentionDays || days > maxResumeRetentionDays {
+		return fmt.Errorf("继续播放保留天数必须为 %d–%d 的整数（0 表示不限）", minResumeRetentionDays, maxResumeRetentionDays)
+	}
+	return nil
+}
+
 func (s *UserStore) createWithServerLimitsPrehashed(username, password, hashed string, allowedServers []string, limits ServerGrantLimits) (*User, error) {
+	return s.createWithServerLimitsPrehashedAndRetention(username, password, hashed, allowedServers, limits, 0)
+}
+
+func (s *UserStore) createWithServerLimitsPrehashedAndRetention(username, password, hashed string, allowedServers []string, limits ServerGrantLimits, resumeRetentionDays int) (*User, error) {
+	if err := validateResumeRetentionDays(resumeRetentionDays); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -205,8 +236,8 @@ func (s *UserStore) createWithServerLimitsPrehashed(username, password, hashed s
 
 	if err := s.db.withWriteTx(func() error {
 		if err := s.db.execParams(
-			`INSERT INTO users (id, username, password_hash, password_secret, enabled, created_at) VALUES (?, ?, ?, ?, 1, ?)`,
-			id, username, hashed, secret, now,
+			`INSERT INTO users (id, username, password_hash, password_secret, enabled, created_at, resume_retention_days) VALUES (?, ?, ?, ?, 1, ?, ?)`,
+			id, username, hashed, secret, now, resumeRetentionDays,
 		); err != nil {
 			return err
 		}
@@ -216,13 +247,14 @@ func (s *UserStore) createWithServerLimitsPrehashed(username, password, hashed s
 	}
 
 	user := &User{
-		ID:             id,
-		Username:       username,
-		PasswordHash:   hashed,
-		PasswordSecret: secret,
-		Enabled:        true,
-		AllowedServers: append([]string{}, allowedServers...),
-		CreatedAt:      now,
+		ID:                  id,
+		Username:            username,
+		PasswordHash:        hashed,
+		PasswordSecret:      secret,
+		Enabled:             true,
+		AllowedServers:      append([]string{}, allowedServers...),
+		CreatedAt:           now,
+		ResumeRetentionDays: resumeRetentionDays,
 	}
 	s.users[id] = user
 	s.byName[strings.ToLower(username)] = user
@@ -456,6 +488,15 @@ func (s *UserStore) validateAddedServerCapacityLocked(addedServers []string, lim
 // When password is non-nil, prehashed must contain the precomputed scrypt hash so
 // hashing never runs while store or lifecycle locks are held.
 func (s *UserStore) updateWithServerLimitsLocked(id string, username *string, password *string, prehashed string, enabled *bool, allowedServers *[]string, limits ServerGrantLimits, after func() error) error {
+	return s.updateWithServerLimitsAndRetentionLocked(id, username, password, prehashed, enabled, allowedServers, limits, nil, after)
+}
+
+func (s *UserStore) updateWithServerLimitsAndRetentionLocked(id string, username *string, password *string, prehashed string, enabled *bool, allowedServers *[]string, limits ServerGrantLimits, resumeRetentionDays *int, after func() error) error {
+	if resumeRetentionDays != nil {
+		if err := validateResumeRetentionDays(*resumeRetentionDays); err != nil {
+			return err
+		}
+	}
 
 	user, ok := s.users[id]
 	if !ok {
@@ -513,6 +554,11 @@ func (s *UserStore) updateWithServerLimitsLocked(id string, username *string, pa
 				return err
 			}
 		}
+		if resumeRetentionDays != nil {
+			if err := s.db.execParams(`UPDATE users SET resume_retention_days = ? WHERE id = ?`, *resumeRetentionDays, id); err != nil {
+				return err
+			}
+		}
 		if allowedServers != nil {
 			for _, serverID := range removedServers {
 				if err := s.db.execParams(`DELETE FROM user_servers WHERE user_id = ? AND server_id = ?`, id, serverID); err != nil {
@@ -554,6 +600,9 @@ func (s *UserStore) updateWithServerLimitsLocked(id string, username *string, pa
 	}
 	if enabled != nil {
 		user.Enabled = *enabled
+	}
+	if resumeRetentionDays != nil {
+		user.ResumeRetentionDays = *resumeRetentionDays
 	}
 	if allowedServers != nil {
 		user.AllowedServers = append([]string{}, normalizedAllowed...)
@@ -703,13 +752,14 @@ func userPasswordSecretsExist(db *sqliteDB) (bool, error) {
 
 func (s *UserStore) copyUser(user *User) *User {
 	return &User{
-		ID:             user.ID,
-		Username:       user.Username,
-		PasswordHash:   user.PasswordHash,
-		PasswordSecret: user.PasswordSecret,
-		Enabled:        user.Enabled,
-		AllowedServers: append([]string{}, user.AllowedServers...),
-		CreatedAt:      user.CreatedAt,
-		AuthRevision:   user.AuthRevision,
+		ID:                  user.ID,
+		Username:            user.Username,
+		PasswordHash:        user.PasswordHash,
+		PasswordSecret:      user.PasswordSecret,
+		Enabled:             user.Enabled,
+		AllowedServers:      append([]string{}, user.AllowedServers...),
+		CreatedAt:           user.CreatedAt,
+		AuthRevision:        user.AuthRevision,
+		ResumeRetentionDays: user.ResumeRetentionDays,
 	}
 }

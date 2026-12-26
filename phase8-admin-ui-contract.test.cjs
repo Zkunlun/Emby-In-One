@@ -176,10 +176,20 @@ test('upstream redirect label identifies the initiator and direction', () => {
 test('ordinary users start with blank passwords and explicit create/edit intents', () => {
   const original = userForm(user);
   assert.equal(original.password, '');
-  assert.deepEqual(userPayload(original, false, 'set'), { username: 'alice', password: '', allowedServers: [] });
-  assert.deepEqual(userPayload(original, true, 'keep'), { username: 'alice', enabled: true, allowedServers: [] });
+  assert.equal(original.resumeRetentionEnabled, false);
+  assert.equal(original.resumeRetentionDays, '30');
+  assert.deepEqual(userPayload(original, false, 'set'), { username: 'alice', password: '', allowedServers: [], resumeRetentionDays: 0 });
+  assert.deepEqual(userPayload(original, true, 'keep'), { username: 'alice', enabled: true, allowedServers: [], resumeRetentionDays: 0 });
   assert.equal(userPayload(original, true, 'clear').password, '');
   assert.equal(userPayload({ ...original, password: 'new-fixture-pass' }, true, 'set').password, 'new-fixture-pass');
+  assert.equal(userPayload({ ...original, resumeRetentionEnabled: true, resumeRetentionDays: '30' }, true, 'keep').resumeRetentionDays, 30);
+  const configured = userForm({ ...user, resumeRetentionDays: 45 });
+  assert.equal(configured.resumeRetentionEnabled, true);
+  assert.equal(configured.resumeRetentionDays, '45');
+  assert.equal(userPayload({ ...configured, resumeRetentionEnabled: false }, true, 'keep').resumeRetentionDays, 0);
+  for (const invalidDays of ['', '0', '-1', '3651', '1.5']) {
+    assert.throws(() => userPayload({ ...original, resumeRetentionEnabled: true, resumeRetentionDays: invalidDays }, true, 'keep'), /1–3650/);
+  }
   assert.throws(() => userPayload(original, true, 'set'), /8 和 128/);
   assert.throws(() => userPayload({ ...original, password: 'short' }, false, 'set'), /8 和 128/);
 });
@@ -282,8 +292,13 @@ test('overview renders active playback and prioritizes offline nodes', () => {
   assert.match(markup, /fixture/);
 });
 test('user rows start with the administrator and do not display plaintext credentials', () => {
-  const markup = render(Users, {}, { users: [user], upstream: [node], settings });
+  const bob = { id: 'u2', username: 'bob', enabled: true, allowedServers: [], resumeRetentionDays: 30 };
+  const markup = render(Users, {}, { users: [user, bob], upstream: [node], settings });
   assert.ok(markup.indexOf('管理员（我）') < markup.indexOf('alice'));
+  assert.match(markup, /续播保留/);
+  assert.match(markup, /title="管理员继续播放由上游服务端维护">—/);
+  assert.match(markup, /不限/);
+  assert.match(markup, /30 天/);
   assert.match(markup, /无权限/);
   assert.doesNotMatch(markup, /unused-fixture-password/);
 });

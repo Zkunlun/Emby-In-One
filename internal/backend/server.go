@@ -36,6 +36,8 @@ type App struct {
 	imageFlight        imageFlightGroup
 	keepaliveVerify    keepaliveVerifier
 	keepaliveScheduler keepaliveSchedulerState
+	resumeNowFn        func() time.Time
+	resumeCleanupCh    chan struct{}
 	// adminMutationMu precedes grantCapacityMu and all other admin write locks.
 	adminMutationMu sync.Mutex
 	// grantCapacityMu serializes full-config admin writes with authorization-grant
@@ -111,7 +113,8 @@ func NewApp() (*App, error) {
 	app := &App{ConfigStore: configStore, Logger: logger, IDStore: idStore,
 		Identity: identity, Auth: auth, UserStore: users, WatchStore: watch,
 		HiddenLibraries: hidden, ActivityStore: activity, UALibrary: uaLibrary, clientPreferences: prefs, libraryCache: newUpstreamLibraryCache(),
-		PlaybackLimiter: NewPlaybackLimiter(), playbackRoutes: newPlaybackRouteStore()}
+		PlaybackLimiter: NewPlaybackLimiter(), playbackRoutes: newPlaybackRouteStore(),
+		resumeCleanupCh: make(chan struct{}, 1)}
 	app.watchLifecycleMu.Lock()
 	app.publishConfiguredSourcesLocked(configStore.Snapshot())
 	if idStore.DB() != nil {
@@ -209,6 +212,9 @@ func (a *App) Run() error {
 			case <-maintenanceTicker.C:
 				a.IDStore.evictExpiredStreamState()
 				a.loginLimiter.cleanup()
+				a.cleanupExpiredResumeRecords(evictCtx)
+			case <-a.resumeCleanupCh:
+				a.cleanupExpiredResumeRecords(evictCtx)
 			case <-leaseTicker.C:
 				a.settleExpiredPlaybackLeases()
 			}
@@ -240,4 +246,109 @@ func (a *App) Run() error {
 		return nil
 	}
 	return err
+}
+
+const (
+	resumeCleanupBatchSize           = 200
+	resumeCleanupMaxBatchesPerUser   = 10
+	resumeCleanupBatchPause          = 10 * time.Millisecond
+	resumeCleanupCheckpointThreshold = 500
+)
+
+func (a *App) resumeRetentionNow() time.Time {
+	if a != nil && a.resumeNowFn != nil {
+		return a.resumeNowFn()
+	}
+	return time.Now()
+}
+
+func resumeRetentionCutoffMs(days int, now time.Time) int64 {
+	if days <= 0 {
+		return 0
+	}
+	cutoff := now.UnixMilli() - int64(days)*86_400_000
+	if cutoff <= 0 {
+		return 1
+	}
+	return cutoff
+}
+
+func (a *App) triggerResumeRetentionCleanup() {
+	if a == nil || a.resumeCleanupCh == nil {
+		return
+	}
+	select {
+	case a.resumeCleanupCh <- struct{}{}:
+	default:
+	}
+}
+
+func (a *App) cleanupExpiredResumeRecords(ctx context.Context) {
+	if a == nil || a.UserStore == nil || a.WatchStore == nil {
+		return
+	}
+	users := a.UserStore.List()
+	targets := make([]*User, 0, len(users))
+	for _, user := range users {
+		if user.ResumeRetentionDays > 0 {
+			targets = append(targets, user)
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+
+	now := a.resumeRetentionNow()
+	nowMs := now.UnixMilli()
+	totalDeleted := 0
+	totalCleared := 0
+
+	for _, user := range targets {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		cutoffMs := resumeRetentionCutoffMs(user.ResumeRetentionDays, now)
+		if cutoffMs <= 0 {
+			continue
+		}
+		for batch := 0; batch < resumeCleanupMaxBatchesPerUser; batch++ {
+			if ctx != nil && ctx.Err() != nil {
+				break
+			}
+			deleted, cleared, err := a.WatchStore.CleanupExpiredResumeBatch(user.ID, cutoffMs, nowMs, resumeCleanupBatchSize)
+			if err != nil {
+				if a.Logger != nil {
+					a.Logger.Warnf("Resume retention cleanup failed for user %s: %s", user.ID, redactURLInError(err))
+				}
+				break
+			}
+			totalDeleted += deleted
+			totalCleared += cleared
+			if deleted+cleared < resumeCleanupBatchSize {
+				break
+			}
+			if batch+1 < resumeCleanupMaxBatchesPerUser {
+				timer := time.NewTimer(resumeCleanupBatchPause)
+				if ctx != nil {
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						break
+					case <-timer.C:
+					}
+				} else {
+					<-timer.C
+				}
+			}
+		}
+	}
+
+	if totalDeleted+totalCleared >= resumeCleanupCheckpointThreshold {
+		if err := a.WatchStore.CheckpointWALPassive(); err != nil && a.Logger != nil {
+			a.Logger.Warnf("Resume retention WAL checkpoint failed: %s", redactURLInError(err))
+		}
+	}
+	if totalDeleted+totalCleared > 0 && a.Logger != nil {
+		a.Logger.Infof("Resume retention cleanup finished: deleted=%d cleared=%d", totalDeleted, totalCleared)
+	}
 }

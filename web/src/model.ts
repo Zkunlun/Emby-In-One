@@ -157,7 +157,7 @@ export interface Identity { userAgent: string; client: string; clientVersion: st
 export interface UAProfile extends Identity { id: string; name: string; usedBy?: { serverId: string; serverName: string }[] | null }
 export interface Proxy { id: string; name: string; url: string }
 export interface ProxyResult { success: boolean; latency?: number; statusCode?: number; error?: string }
-export interface User { id: string; username: string; enabled: boolean; createdAt?: string | number; allowedServers?: string[] | null; hiddenLibraries?: HiddenLibraries }
+export interface User { id: string; username: string; enabled: boolean; createdAt?: string | number; allowedServers?: string[] | null; hiddenLibraries?: HiddenLibraries; resumeRetentionDays?: number }
 export type HiddenLibraries = Record<string, string[]>;
 export interface Library { id: string; name: string; collectionType?: string }
 export interface LibraryGroup { serverId: string; name: string; available: boolean; libraries: Library[]; hiddenIds: string[] }
@@ -169,16 +169,33 @@ export function hiddenPatch(groups: LibraryGroup[], scope: string[]) {
 
 export type UserPasswordMode = 'keep' | 'set' | 'clear';
 export function userForm(source?: User) {
-  return { username: source?.username ?? '', password: '', enabled: source?.enabled ?? true, allowedServers: [...(source?.allowedServers ?? [])] };
+  const retentionDays = source?.resumeRetentionDays && source.resumeRetentionDays > 0 ? source.resumeRetentionDays : 0;
+  return {
+    username: source?.username ?? '',
+    password: '',
+    enabled: source?.enabled ?? true,
+    allowedServers: [...(source?.allowedServers ?? [])],
+    resumeRetentionEnabled: retentionDays > 0,
+    resumeRetentionDays: retentionDays > 0 ? String(retentionDays) : '30'
+  };
 }
 export function passwordValid(value: string) { return value.length >= 8 && value.length <= 128; }
 export function userPayload(form: ReturnType<typeof userForm>, editing: boolean, mode: UserPasswordMode, hiddenLibraries?: HiddenLibraries) {
-  const { password, enabled, username, allowedServers } = form;
+  const { password, enabled, username, allowedServers, resumeRetentionEnabled, resumeRetentionDays } = form;
   if (!username.trim()) throw new Error('请填写用户名。');
   if ((!editing && password !== '' || editing && mode === 'set') && !passwordValid(password)) {
     throw new Error('密码长度必须介于 8 和 128 个字符之间。');
   }
-  const base = { username, allowedServers };
+  let parsedRetentionDays = 0;
+  if (resumeRetentionEnabled) {
+    const trimmed = resumeRetentionDays.trim();
+    const value = Number(trimmed);
+    if (!/^\d+$/.test(trimmed) || value < 1 || value > 3650) {
+      throw new Error('开启自动清理时，保留天数必须为 1–3650 的整数天。');
+    }
+    parsedRetentionDays = value;
+  }
+  const base = { username, allowedServers, resumeRetentionDays: parsedRetentionDays };
   if (!editing) return { ...base, password };
   return {
     ...base, enabled, ...(mode === 'set' ? { password } : mode === 'clear' ? { password: '' } : {}),

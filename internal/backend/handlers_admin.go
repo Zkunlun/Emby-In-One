@@ -805,14 +805,15 @@ func (a *App) handleAdminUsersList(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		result = append(result, map[string]any{
-			"id":              u.ID,
-			"username":        u.Username,
-			"password":        password,
-			"enabled":         u.Enabled,
-			"allowedServers":  u.AllowedServers,
-			"hiddenLibraries": a.hiddenLibrariesJSONFor(u.ID),
-			"serverNames":     serverNames,
-			"createdAt":       u.CreatedAt,
+			"id":                  u.ID,
+			"username":            u.Username,
+			"password":            password,
+			"enabled":             u.Enabled,
+			"allowedServers":      u.AllowedServers,
+			"hiddenLibraries":     a.hiddenLibrariesJSONFor(u.ID),
+			"serverNames":         serverNames,
+			"createdAt":           u.CreatedAt,
+			"resumeRetentionDays": u.ResumeRetentionDays,
 		})
 	}
 	writeJSON(w, http.StatusOK, result)
@@ -886,9 +887,10 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Username       string   `json:"username"`
-		Password       string   `json:"password"`
-		AllowedServers []string `json:"allowedServers"`
+		Username            string   `json:"username"`
+		Password            string   `json:"password"`
+		AllowedServers      []string `json:"allowedServers"`
+		ResumeRetentionDays *int     `json:"resumeRetentionDays"`
 	}
 	if err := decodeJSONBody(r, &input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
@@ -903,6 +905,14 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
+	}
+	resumeRetentionDays := 0
+	if input.ResumeRetentionDays != nil {
+		if err := validateResumeRetentionDays(*input.ResumeRetentionDays); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		resumeRetentionDays = *input.ResumeRetentionDays
 	}
 	cfg := a.ConfigStore.Snapshot()
 	if strings.EqualFold(input.Username, cfg.Admin.Username) {
@@ -966,7 +976,7 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	user, err := a.UserStore.createWithServerLimitsPrehashed(input.Username, input.Password, hashed, normalizedAllowed, limits)
+	user, err := a.UserStore.createWithServerLimitsPrehashedAndRetention(input.Username, input.Password, hashed, normalizedAllowed, limits, resumeRetentionDays)
 	if err != nil {
 		if writeAdminUpstreamCapacityError(w, cfg, err) {
 			return
@@ -988,11 +998,12 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	var input struct {
-		Username        *string              `json:"username"`
-		Password        *string              `json:"password"`
-		Enabled         *bool                `json:"enabled"`
-		AllowedServers  *[]string            `json:"allowedServers"`
-		HiddenLibraries map[string]*[]string `json:"hiddenLibraries"`
+		Username            *string              `json:"username"`
+		Password            *string              `json:"password"`
+		Enabled             *bool                `json:"enabled"`
+		AllowedServers      *[]string            `json:"allowedServers"`
+		HiddenLibraries     map[string]*[]string `json:"hiddenLibraries"`
+		ResumeRetentionDays *int                 `json:"resumeRetentionDays"`
 	}
 	if err := decodeJSONBody(r, &input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
@@ -1000,6 +1011,12 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if input.Password != nil && *input.Password != "" {
 		if err := validatePassword("password", *input.Password); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+	}
+	if input.ResumeRetentionDays != nil {
+		if err := validateResumeRetentionDays(*input.ResumeRetentionDays); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
@@ -1080,13 +1097,23 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	a.watchLifecycleMu.Lock()
 	defer a.watchLifecycleMu.Unlock()
-	if err := a.updateUserLifecycleLocked(id, input.Username, input.Password, prehashed, input.Enabled,
-		normalizedAllowed, limits, input.HiddenLibraries); err != nil {
+	oldRetentionDays := 0
+	if prev := a.UserStore.Get(id); prev != nil {
+		oldRetentionDays = prev.ResumeRetentionDays
+	}
+	if err := a.updateUserLifecycleWithRetentionLocked(id, input.Username, input.Password, prehashed, input.Enabled,
+		normalizedAllowed, limits, input.ResumeRetentionDays, input.HiddenLibraries); err != nil {
 		if writeAdminUpstreamCapacityError(w, cfg, err) {
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "cleanupPending": a.lifecyclePending})
 		return
+	}
+	if input.ResumeRetentionDays != nil {
+		newRetentionDays := *input.ResumeRetentionDays
+		if newRetentionDays > 0 && (oldRetentionDays == 0 || newRetentionDays < oldRetentionDays) {
+			a.triggerResumeRetentionCleanup()
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }

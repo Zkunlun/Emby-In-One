@@ -668,6 +668,16 @@ func (a *App) deleteUserLifecycleLocked(id string) error {
 
 func (a *App) updateUserLifecycleLocked(id string, username, password *string, prehashedPassword string, enabled *bool, allowed *[]string,
 	limits ServerGrantLimits, hidden map[string]*[]string) error {
+	return a.updateUserLifecycleWithRetentionLocked(id, username, password, prehashedPassword, enabled, allowed, limits, nil, hidden)
+}
+
+func (a *App) updateUserLifecycleWithRetentionLocked(id string, username, password *string, prehashedPassword string, enabled *bool, allowed *[]string,
+	limits ServerGrantLimits, resumeRetentionDays *int, hidden map[string]*[]string) error {
+	if resumeRetentionDays != nil {
+		if err := validateResumeRetentionDays(*resumeRetentionDays); err != nil {
+			return err
+		}
+	}
 	if err := a.recoverWatchLifecycleLocked(); err != nil {
 		return err
 	}
@@ -702,7 +712,7 @@ func (a *App) updateUserLifecycleLocked(id string, username, password *string, p
 	if revoke {
 		op.Users = []string{id}
 	}
-	err := a.UserStore.updateWithServerLimitsLocked(id, username, password, prehashedPassword, enabled, allowed, limits, func() error {
+	err := a.UserStore.updateWithServerLimitsAndRetentionLocked(id, username, password, prehashedPassword, enabled, allowed, limits, resumeRetentionDays, func() error {
 		for source, libraries := range hidden {
 			if source == "" || libraries == nil {
 				continue

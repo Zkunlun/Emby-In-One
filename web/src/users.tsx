@@ -23,17 +23,18 @@ export function Users() {
   return <>
     <div className="toolbar justify-end"><Button variant="primary" disabled={busy} onClick={() => setEditor({})}><Plus />添加用户</Button></div>
     <section className="card table-scroll"><table className="data-table user-table"><thead><tr>
-      <th>用户名</th><th>授权节点</th><th>状态</th><th>创建时间</th><th>操作</th>
+      <th>用户名</th><th>授权节点</th><th>状态</th><th>续播保留</th><th>创建时间</th><th>操作</th>
     </tr></thead><tbody>
       <tr><td><div className="pills"><strong>管理员（我）</strong><Pill tone="accent">Admin</Pill></div>
         {data.settings?.adminUsername && <p className="muted mt-1">{data.settings.adminUsername}</p>}</td>
-        <td>全部节点</td><td><Pill tone="good">启用</Pill></td><td className="mono muted">—</td>
+        <td>全部节点</td><td><Pill tone="good">启用</Pill></td><td className="mono muted" title="管理员继续播放由上游服务端维护">—</td><td className="mono muted">—</td>
         <td><Button variant="ghost" disabled={busy || !data.upstream} onClick={() => setLibraries({})}>首页库显示</Button></td>
       </tr>
       {data.users?.map(user => <tr key={user.id}><td><strong>{user.username}</strong></td>
         <td><div className="pills">{user.allowedServers?.length ? user.allowedServers.map(id => <Pill key={id}>{nodes.find(node => node.id === id)?.name ?? id}</Pill>)
           : <span className="muted">无权限</span>}</div></td>
         <td><Pill tone={user.enabled ? 'good' : 'neutral'}>{user.enabled ? '启用' : '禁用'}</Pill></td>
+        <td>{user.resumeRetentionDays && user.resumeRetentionDays > 0 ? <Pill>{user.resumeRetentionDays} 天</Pill> : <span className="muted">不限</span>}</td>
         <td className="mono muted whitespace-nowrap">{formatTime(user.createdAt)}</td><td><div className="row-actions">
           <Button variant="ghost" disabled={busy || !data.upstream} onClick={() => setEditor({ user })}>编辑</Button>
           <Button variant="ghost" disabled={busy || !data.upstream} onClick={() => setLibraries({ user })}>首页库</Button>
@@ -172,6 +173,10 @@ function UserEditor({ user, close }: { user?: User; close: () => void }) {
           <input type="password" autoComplete="new-password" maxLength={128} value={form.password} onChange={event => setForm({ ...form, password: event.target.value })} />
         </Field>}
         {user && <Toggle label="启用用户" checked={form.enabled} onChange={enabled => setForm({ ...form, enabled })} />}
+        <Toggle label="自动清理继续播放记录" checked={form.resumeRetentionEnabled} onChange={enabled => setForm({ ...form, resumeRetentionEnabled: enabled })} />
+        {form.resumeRetentionEnabled && <Field label="保留天数" help="1–3650 天。超期记录会从继续播放移除；已看与收藏状态会保留。">
+          <span className="input-unit"><input type="number" className="mono" min="1" max="3650" step="1" required value={form.resumeRetentionDays} onChange={event => setForm({ ...form, resumeRetentionDays: event.target.value })} /><span>天</span></span>
+        </Field>}
         <fieldset className="form-card"><legend>授权节点</legend><p className="muted">不勾选任何节点时，用户无上游访问权限。</p>
           {nodes.map(node => {
             const full = Boolean(node.maxConcurrent && node.assignedUsers !== undefined && node.assignedUsers >= node.maxConcurrent);
