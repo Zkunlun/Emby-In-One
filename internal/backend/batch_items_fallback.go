@@ -248,7 +248,7 @@ func (a *App) requestBatchItemsModeStatus(ctx context.Context, reqCtx *RequestCo
 	if err == nil {
 		payload, step1Ignored = inspectBatchIDsPayload(payload, wantedIDs)
 		if !step1Ignored {
-			return payload, false, status == http.StatusOK && validShowsCollection(payload), false, nil
+			return payload, false, status == http.StatusOK && validReplacementItemsCollection(payload), false, nil
 		}
 	} else {
 		step1FallbackStatus = shouldFallbackBatchStatus(err)
@@ -272,7 +272,7 @@ func (a *App) requestBatchItemsModeStatus(ctx context.Context, reqCtx *RequestCo
 	if err == nil {
 		payload, step2Ignored = inspectBatchIDsPayload(payload, wantedIDs)
 		if !step2Ignored {
-			return payload, false, status == http.StatusOK && validShowsCollection(payload), false, nil
+			return payload, false, status == http.StatusOK && validReplacementItemsCollection(payload), false, nil
 		}
 	} else {
 		step2FallbackStatus = shouldFallbackBatchStatus(err)

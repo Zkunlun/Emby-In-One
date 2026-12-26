@@ -274,7 +274,7 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			} else {
 				var status int
 				payload, status, err = inst.Client.requestJSONWithStatus(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Users/"+inst.Client.clientUserID()+"/Items", instQuery, nil)
-				if err == nil && status == http.StatusOK && validShowsCollection(payload) {
+				if err == nil && status == http.StatusOK && validReplacementItemsCollection(payload) {
 					instExact200 = true
 				}
 			}
@@ -597,7 +597,7 @@ func (a *App) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		winning = inst
-		winningExact200 = status == http.StatusOK && validShowsCollection(payload)
+		winningExact200 = status == http.StatusOK && validReplacementItemsCollection(payload)
 		break
 	}
 	if winning.Client == nil || err != nil {

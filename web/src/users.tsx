@@ -138,8 +138,9 @@ function UserEditor({ user, close }: { user?: User; close: () => void }) {
   const [form, setForm] = useState(() => userForm(user));
   const [mode, setMode] = useState<UserPasswordMode>(user ? 'keep' : 'set');
   const [error, setError] = useState('');
+  const [errorSeq, setErrorSeq] = useState(0);
   const errorRef = useRef<HTMLDivElement>(null);
-  useEffect(() => { if (error) errorRef.current?.scrollIntoView({ block: 'nearest' }); }, [error]);
+  useEffect(() => { if (error) errorRef.current?.scrollIntoView({ block: 'nearest' }); }, [error, errorSeq]);
   const nodes = data.upstream ?? [];
   const scope = user ? nodes.filter(node => form.allowedServers.includes(node.id)) : [];
   const library = useLibraries(scope, user?.hiddenLibraries ?? {});
@@ -158,6 +159,7 @@ function UserEditor({ user, close }: { user?: User; close: () => void }) {
     } catch (error) {
       if (isCancelled(error)) return;
       setError(capacityError(error, nodes));
+      setErrorSeq(value => value + 1);
       if (isCapacityConflict(error) || (error instanceof Error && 'details' in error)) void refresh('users', 'upstream');
     }
   }

@@ -457,14 +457,14 @@ func TestResumeRetentionReadTimeZeroWriteFiltering(t *testing.T) {
 
 func TestResumeRetentionExplainQueryPlan(t *testing.T) {
 	ws := newTestWatchStore(t)
-	checkPlan := func(name, query string) {
+	checkPlan := func(name, query string, args []any, wantContains []string, wantNotContains []string) {
 		t.Helper()
 		stmt, err := ws.db.prepare("EXPLAIN QUERY PLAN " + query)
 		if err != nil {
 			t.Fatalf("prepare EXPLAIN QUERY PLAN (%s): %v", name, err)
 		}
 		defer stmt.finalize()
-		if err := stmt.bindAll("user-1", int64(1_700_000_000_000), 200); err != nil {
+		if err := stmt.bindAll(args...); err != nil {
 			t.Fatalf("bindAll (%s): %v", name, err)
 		}
 		var lines []string
@@ -480,15 +480,42 @@ func TestResumeRetentionExplainQueryPlan(t *testing.T) {
 		}
 		plan := strings.Join(lines, " | ")
 		t.Logf("EXPLAIN QUERY PLAN [%s]: %s", name, plan)
-		if !strings.Contains(plan, "idx_watch_user_resume") {
-			t.Fatalf("[%s] expected query plan to use idx_watch_user_resume, got: %s", name, plan)
+		for _, want := range wantContains {
+			if !strings.Contains(plan, want) {
+				t.Fatalf("[%s] expected query plan to contain %q, got: %s", name, want, plan)
+			}
 		}
-		if strings.Contains(plan, "SCAN user_watch_progress") {
-			t.Fatalf("[%s] unexpected full table scan in query plan: %s", name, plan)
+		for _, forbid := range wantNotContains {
+			if strings.Contains(plan, forbid) {
+				t.Fatalf("[%s] forbidden fragment %q in query plan: %s", name, forbid, plan)
+			}
 		}
 	}
-	checkPlan("primary", cleanupExpiredResumePrimaryQuery)
-	checkPlan("fallback", cleanupExpiredResumeFallbackQuery)
+	checkPlan("primary", cleanupExpiredResumePrimaryQuery,
+		[]any{"user-1", int64(1_700_000_000_000), 200},
+		[]string{"idx_watch_user_resume"},
+		[]string{"SCAN user_watch_progress", "idx_watch_user_played"},
+	)
+	checkPlan("fallback", cleanupExpiredResumeFallbackQuery,
+		[]any{"user-1", int64(1_700_000_000_000), 200},
+		[]string{"idx_watch_user_resume"},
+		[]string{"SCAN user_watch_progress", "idx_watch_user_played"},
+	)
+	checkPlan("aliasToCanon", cleanupAliasToCanonQuery,
+		[]any{"alias-1"},
+		[]string{"media_merge_aliases", "SEARCH"},
+		[]string{"SCAN media_merge_aliases"},
+	)
+	checkPlan("canonAliases", cleanupCanonAliasesQuery,
+		[]any{"canon-1"},
+		[]string{"idx_media_merge_aliases_virtual"},
+		[]string{"SCAN media_merge_aliases"},
+	)
+	checkPlan("peerByPK", cleanupPeerByPKQuery,
+		[]any{"user-1", "item-1", int64(1_700_000_000_000)},
+		[]string{"sqlite_autoindex_user_watch_progress_1"},
+		[]string{"SCAN user_watch_progress", "idx_watch_user_played"},
+	)
 }
 
 func TestResumeRetentionMixedAgeCanonicalAlias(t *testing.T) {
@@ -1009,4 +1036,100 @@ func TestResumeRetentionChunkedCleanup10kAndConcurrency(t *testing.T) {
 	if keptOther := ws.GetProgress(untouchedUser.ID, "keep-item"); keptOther == nil || keptOther.PositionTicks != 999 {
 		t.Fatalf("untouched user row altered: %+v", keptOther)
 	}
+}
+
+// M3: 2,500 expired primary rows (> 10*200) must not starve expired last_played=0 fallback rows.
+func TestResumeRetentionFallbackNotStarvedBeyondMaxBatches(t *testing.T) {
+	dir := t.TempDir()
+	db, err := openSQLite(filepath.Join(dir, "starve.db"))
+	if err != nil {
+		t.Fatalf("openSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = closeSQLite(db) })
+	users, err := NewUserStore(db, nil)
+	if err != nil {
+		t.Fatalf("NewUserStore: %v", err)
+	}
+	ws, err := NewWatchStore(db, nil)
+	if err != nil {
+		t.Fatalf("NewWatchStore: %v", err)
+	}
+	hashed, err := HashPassword("password123")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	user, err := users.createWithServerLimitsPrehashedAndRetention("alice", "password123", hashed, nil, nil, 30)
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	oldMs := resumeRetentionCutoffMs(30, now) - 60_000
+	if err := db.withWriteTx(func() error {
+		stmt, prepErr := db.prepare(`INSERT INTO user_watch_progress (proxy_user_id, virtual_item_id, server_id, item_type, position_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume) VALUES (?, ?, 's1', 'Movie', 100, 0, ?, ?, ?, 0)`)
+		if prepErr != nil {
+			return prepErr
+		}
+		defer stmt.finalize()
+		for i := 0; i < 2500; i++ {
+			if err := execPreparedStmt(stmt, user.ID, fmt.Sprintf("prim-%04d", i), 0, oldMs+int64(i), oldMs+int64(i)); err != nil {
+				return err
+			}
+		}
+		if err := execPreparedStmt(stmt, user.ID, "fb-pure-1", 0, 0, oldMs); err != nil {
+			return err
+		}
+		if err := execPreparedStmt(stmt, user.ID, "fb-pure-2", 0, 0, 0); err != nil {
+			return err
+		}
+		return execPreparedStmt(stmt, user.ID, "fb-fav", 1, 0, oldMs)
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	app := &App{UserStore: users, WatchStore: ws, resumeNowFn: func() time.Time { return now }}
+	app.cleanupExpiredResumeRecords(context.Background())
+
+	stmt, err := db.prepare(`SELECT COUNT(*) FROM user_watch_progress WHERE proxy_user_id = ? AND virtual_item_id LIKE 'prim-%'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.finalize()
+	if err := stmt.bindAll(user.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stmt.step(); err != nil {
+		t.Fatal(err)
+	}
+	if primLeft := stmt.columnInt(0); primLeft != 500 {
+		t.Fatalf("primary rows left = %d, want 500", primLeft)
+	}
+	if got := ws.GetProgress(user.ID, "fb-pure-1"); got != nil {
+		t.Fatalf("fb-pure-1 should be deleted in same sweep, got %+v", got)
+	}
+	if got := ws.GetProgress(user.ID, "fb-pure-2"); got != nil {
+		t.Fatalf("fb-pure-2 should be deleted in same sweep, got %+v", got)
+	}
+	if got := ws.GetProgress(user.ID, "fb-fav"); got == nil || got.PositionTicks != 0 || !got.IsFavorite || got.UpdatedAt != oldMs {
+		t.Fatalf("fb-fav should be cleared with updated_at preserved in same sweep, got %+v", got)
+	}
+}
+
+// M6: Calling App.Close() before App.Run() must return cleanly without registering maintenance.
+func TestResumeRetentionCloseBeforeRun(t *testing.T) {
+	stub := newFilterStub(t, nil)
+	withTempAppConfig(t, singleUpstreamConfig(stub.server.URL), func(app *App, _ http.Handler) {
+		if err := app.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if err := app.Run(); err != nil {
+			t.Fatalf("Run after Close returned error: %v", err)
+		}
+		app.maintenanceMu.Lock()
+		closed := app.maintenanceClosed
+		cancel := app.maintenanceCancel
+		app.maintenanceMu.Unlock()
+		if !closed || cancel != nil {
+			t.Fatalf("unexpected maintenance state after Close+Run: closed=%v cancelNil=%v", closed, cancel == nil)
+		}
+	})
 }

@@ -45,11 +45,15 @@ func (a *App) publishPlaybackInfoLease(reqCtx *RequestContext, lease *playbackIn
 }
 
 func (a *App) activatePlaybackRoute(reqCtx *RequestContext, itemID, serverID, sessionID, clientSessionID string) {
+	a.activatePlaybackRouteWithOriginal(reqCtx, itemID, serverID, "", sessionID, clientSessionID)
+}
+
+func (a *App) activatePlaybackRouteWithOriginal(reqCtx *RequestContext, itemID, serverID, originalItemID, sessionID, clientSessionID string) {
 	a.publishPlaybackState(reqCtx, serverID, func() {
 		owner := playbackRouteOwner(reqCtx)
 		a.playbackRoutes.RegisterOwner(owner, reqCtx.ProxyUser.UserID)
 		a.IDStore.SetActiveStream(itemID, serverID)
-		a.playbackRoutes.Activate(owner, itemID, serverID, sessionID, clientSessionID)
+		a.playbackRoutes.ActivateWithOriginal(owner, itemID, serverID, originalItemID, sessionID, clientSessionID)
 	})
 }
 

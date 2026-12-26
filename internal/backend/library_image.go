@@ -306,7 +306,7 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 				}
 				outcomeMu.Lock()
 				outcomes[taskIdx].succeeded = true
-				outcomes[taskIdx].exact200 = winningStatus == http.StatusOK
+				outcomes[taskIdx].exact200 = winningStatus == http.StatusOK && validReplacementItemsCollection(payload)
 				outcomes[taskIdx].winningSeason = winningSeason
 				outcomeMu.Unlock()
 				items := asItems(payload)
@@ -394,13 +394,14 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 	outcomesSnapshot := append([]showTaskOutcome(nil), outcomes...)
 	outcomeMu.Unlock()
 	seriesID := r.PathValue("seriesId")
+	needsDirectSeriesConfirm := seasonID != "" || firstQueryValue(queryTemplate, "Season", "season") != "" || strings.EqualFold(endpoint, "Episodes")
 	confirmedStaleSeries := make(map[string]map[string]bool)
 	for serverID, staleIDs := range staleSeriesByServer {
 		liveID := liveSeriesByServer[serverID]
 		if liveID == "" {
 			continue
 		}
-		if seasonID == "" {
+		if !needsDirectSeriesConfirm {
 			a.replaceStaleSameServerInstances(reqCtx, seriesID, serverID, staleIDs, liveID)
 			continue
 		}
@@ -434,7 +435,7 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 	ignoredStaleTasks := 0
 	for _, out := range outcomesSnapshot {
 		if !out.succeeded && out.stale {
-			if (seasonID == "" && succeededServers[out.serverID]) ||
+			if (!needsDirectSeriesConfirm && succeededServers[out.serverID]) ||
 				succeededAllSeriesByServer[out.serverID][out.originalID] ||
 				confirmedStaleSeries[out.serverID][out.originalID] {
 				ignoredStaleTasks++

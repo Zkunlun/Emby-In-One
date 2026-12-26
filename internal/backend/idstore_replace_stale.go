@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -14,16 +15,42 @@ func isStaleUpstreamItemStatus(err error) bool {
 	return upstreamStatusIs(err, http.StatusBadRequest) || upstreamStatusIs(err, http.StatusNotFound)
 }
 
+func validReplacementItemsCollection(payload any) bool {
+	raw := payload
+	if wrapper, ok := payload.(map[string]any); ok {
+		var present bool
+		raw, present = wrapper["Items"]
+		if !present {
+			raw, present = wrapper["items"]
+		}
+		if !present {
+			return false
+		}
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok || mergeWireItemID(m) == "" {
+			return false
+		}
+	}
+	return true
+}
+
 func validLatestItemsPayload(payload any) bool {
 	if items, ok := payload.([]any); ok {
 		for _, item := range items {
-			if _, ok := item.(map[string]any); !ok {
+			m, ok := item.(map[string]any)
+			if !ok || mergeWireItemID(m) == "" {
 				return false
 			}
 		}
 		return true
 	}
-	return validShowsCollection(payload)
+	return validReplacementItemsCollection(payload)
 }
 
 func validThemeMediaPayload(payload any) bool {
@@ -31,12 +58,16 @@ func validThemeMediaPayload(payload any) bool {
 	if !ok {
 		return false
 	}
+	found := false
 	for _, key := range []string{"ThemeVideosResult", "ThemeSongsResult", "SoundtrackSongsResult"} {
-		if section, present := m[key]; present && validShowsCollection(section) {
-			return true
+		if section, present := m[key]; present {
+			if !validReplacementItemsCollection(section) {
+				return false
+			}
+			found = true
 		}
 	}
-	return false
+	return found
 }
 
 // confirmStaleUpstreamItemID checks directly against the upstream item detail
@@ -272,6 +303,7 @@ func (a *App) replaceStaleSameServerInstances(reqCtx *RequestContext, virtualID,
 	var updatedGroup *mergeStoredGroup
 	var updatedInstances []AdditionalInstance
 	if existingGroup != nil {
+		originalServerOrder := uniqueServerOrder(currentInstances)
 		group := cloneMergeGroup(existingGroup)
 		promotedMembers := promoteLiveSameServerMembers(group.Members, serverID, liveOriginalID)
 		var keptMembers []mergeStoredMember
@@ -283,32 +315,13 @@ func (a *App) replaceStaleSameServerInstances(reqCtx *RequestContext, virtualID,
 		}
 		group.Members = keptMembers
 
-		legacyFirstIdx := -1
-		for i, item := range group.LegacyItems {
-			if item.ServerID == serverID {
-				legacyFirstIdx = i
-				break
-			}
-		}
 		promotedLegacy := promoteLiveSameServerInstances(group.LegacyItems, serverID, liveOriginalID)
 		var keptLegacy []AdditionalInstance
-		hasServerInLegacy := false
 		for _, item := range promotedLegacy {
 			if item.ServerID == serverID && staleSet[item.OriginalID] {
 				continue
 			}
-			if item.ServerID == serverID {
-				hasServerInLegacy = true
-			}
 			keptLegacy = append(keptLegacy, item)
-		}
-		if legacyFirstIdx >= 0 && len(keptLegacy) > 0 && !hasServerInLegacy &&
-			group.Policy != mergePolicyExact && group.Policy != mergePolicyUnresolved {
-			idx := min(legacyFirstIdx, len(keptLegacy))
-			replacement := AdditionalInstance{ServerID: serverID, OriginalID: liveOriginalID}
-			keptLegacy = append(keptLegacy, AdditionalInstance{})
-			copy(keptLegacy[idx+1:], keptLegacy[idx:])
-			keptLegacy[idx] = replacement
 		}
 		group.LegacyItems = keptLegacy
 
@@ -327,9 +340,24 @@ func (a *App) replaceStaleSameServerInstances(reqCtx *RequestContext, virtualID,
 		if !validStoredMergeGroup(group) {
 			return
 		}
+		group.ServerOrder = nil
 		nextInstances := mergeGroupInstances(group)
 		if len(nextInstances) == 0 || !containsInstance(nextInstances, AdditionalInstance{ServerID: serverID, OriginalID: liveOriginalID}) {
 			return
+		}
+		nextServerOrder := uniqueServerOrder(nextInstances)
+		survivingSet := make(map[string]bool, len(nextServerOrder))
+		for _, sid := range nextServerOrder {
+			survivingSet[sid] = true
+		}
+		survivingServerOrder := make([]string, 0, len(originalServerOrder))
+		for _, sid := range originalServerOrder {
+			if survivingSet[sid] {
+				survivingServerOrder = append(survivingServerOrder, sid)
+			}
+		}
+		if !slices.Equal(nextServerOrder, survivingServerOrder) || len(existingGroup.ServerOrder) > 0 {
+			group.ServerOrder = survivingServerOrder
 		}
 		updatedGroup = group
 	} else {
@@ -465,4 +493,12 @@ func appendUniqueString(items []string, value string) []string {
 		return items
 	}
 	return append(items, value)
+}
+
+func uniqueServerOrder(instances []AdditionalInstance) []string {
+	var order []string
+	for _, inst := range instances {
+		order = appendUniqueString(order, inst.ServerID)
+	}
+	return order
 }

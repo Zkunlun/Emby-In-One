@@ -291,7 +291,7 @@ func (a *App) fetchNextEpisodeWithStatus(r *http.Request, reqCtx *RequestContext
 	if err != nil {
 		return nil, false, isStaleUpstreamItemStatus(err), false
 	}
-	exact200 := status == http.StatusOK && validShowsCollection(payload)
+	exact200 := status == http.StatusOK && validReplacementItemsCollection(payload)
 	items := asItems(payload)
 	// Find the first episode after the user's last played one
 	foundCurrent := false
@@ -346,13 +346,14 @@ func (a *App) fetchNextEpisodeWithStatus(r *http.Request, reqCtx *RequestContext
 		q2.Set("SortOrder", "Ascending")
 		q2.Set("Limit", "1")
 
-		payload2, _, err2 := client.requestJSONWithStatus(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Shows/"+seriesOriginalID+"/Episodes", q2, nil)
+		payload2, status2, err2 := client.requestJSONWithStatus(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Shows/"+seriesOriginalID+"/Episodes", q2, nil)
 		if err2 != nil {
 			// The next-season lookup is required to determine NextUp. A
 			// successful empty current season cannot mask its upstream failure.
 			// Never treat a next-season 400/404 as proof the series itself is stale.
 			return nil, false, false, false
 		}
+		exact200 = exact200 && status2 == http.StatusOK && validReplacementItemsCollection(payload2)
 		items2 := asItems(payload2)
 		if len(items2) > 0 {
 			return items2[0], true, false, exact200

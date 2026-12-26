@@ -629,18 +629,11 @@ const (
 		WHERE proxy_user_id = ? AND position_ticks > 0 AND last_played <= 0 AND updated_at < ?
 		LIMIT ?`
 
-	cleanupExpiredResumePeerQuery = `
-		SELECT 1 FROM user_watch_progress AS p
-		WHERE p.proxy_user_id = ? AND p.rowid != ?
-		  AND (
-		    p.virtual_item_id = COALESCE((SELECT virtual_id FROM media_merge_aliases WHERE alias_id = ?), ?)
-		    OR p.virtual_item_id IN (
-		      SELECT alias_id FROM media_merge_aliases
-		      WHERE virtual_id = COALESCE((SELECT virtual_id FROM media_merge_aliases WHERE alias_id = ?), ?)
-		    )
-		  )
-		  AND p.updated_at <= ?
-		LIMIT 1`
+	cleanupAliasToCanonQuery = `SELECT virtual_id FROM media_merge_aliases WHERE alias_id = ? LIMIT 1`
+
+	cleanupCanonAliasesQuery = `SELECT alias_id FROM media_merge_aliases WHERE virtual_id = ?`
+
+	cleanupPeerByPKQuery = `SELECT 1 FROM user_watch_progress WHERE proxy_user_id = ? AND virtual_item_id = ? AND updated_at <= ? LIMIT 1`
 )
 
 // CleanupExpiredResumeBatch deletes pure expired resume rows (unless they
@@ -650,6 +643,17 @@ const (
 // modifying updated_at.
 func (ws *WatchStore) CleanupExpiredResumeBatch(proxyUserID string, cutoffMs, nowMs int64, limit int) (deleted int, cleared int, err error) {
 	_ = nowMs
+	return ws.cleanupExpiredResumeBatchMode(proxyUserID, cutoffMs, limit, false)
+}
+
+// CleanupExpiredResumeFallbackBatch cleans only malformed expired resume rows
+// with last_played <= 0 and updated_at < cutoffMs so high-volume primary sweeps
+// cannot starve fallback rows.
+func (ws *WatchStore) CleanupExpiredResumeFallbackBatch(proxyUserID string, cutoffMs int64, limit int) (deleted int, cleared int, err error) {
+	return ws.cleanupExpiredResumeBatchMode(proxyUserID, cutoffMs, limit, true)
+}
+
+func (ws *WatchStore) cleanupExpiredResumeBatchMode(proxyUserID string, cutoffMs int64, limit int, fallbackOnly bool) (deleted int, cleared int, err error) {
 	if ws == nil || ws.db == nil {
 		return 0, 0, fmt.Errorf("watch store: database unavailable")
 	}
@@ -665,20 +669,77 @@ func (ws *WatchStore) CleanupExpiredResumeBatch(proxyUserID string, cutoffMs, no
 
 	var batchDeleted, batchCleared int
 	err = ws.db.withWriteTx(func() error {
-		peerStmt, prepErr := ws.db.prepare(cleanupExpiredResumePeerQuery)
+		aliasToCanonStmt, prepErr := ws.db.prepare(cleanupAliasToCanonQuery)
 		if prepErr != nil {
 			return prepErr
 		}
-		defer peerStmt.finalize()
+		defer aliasToCanonStmt.finalize()
 
-		hasShadowedPeer := func(rowID int64, virtualItemID string, updatedAt int64) (bool, error) {
-			if err := peerStmt.reset(); err != nil {
+		canonAliasesStmt, prepErr := ws.db.prepare(cleanupCanonAliasesQuery)
+		if prepErr != nil {
+			return prepErr
+		}
+		defer canonAliasesStmt.finalize()
+
+		peerByPKStmt, prepErr := ws.db.prepare(cleanupPeerByPKQuery)
+		if prepErr != nil {
+			return prepErr
+		}
+		defer peerByPKStmt.finalize()
+
+		peerExists := func(id string, updatedAt int64) (bool, error) {
+			if err := peerByPKStmt.reset(); err != nil {
 				return false, err
 			}
-			if err := peerStmt.bindAll(proxyUserID, rowID, virtualItemID, virtualItemID, virtualItemID, virtualItemID, updatedAt); err != nil {
+			if err := peerByPKStmt.bindAll(proxyUserID, id, updatedAt); err != nil {
 				return false, err
 			}
-			return peerStmt.step()
+			return peerByPKStmt.step()
+		}
+
+		hasShadowedPeer := func(virtualItemID string, updatedAt int64) (bool, error) {
+			if err := aliasToCanonStmt.reset(); err != nil {
+				return false, err
+			}
+			if err := aliasToCanonStmt.bindAll(virtualItemID); err != nil {
+				return false, err
+			}
+			canon := virtualItemID
+			if hasCanon, err := aliasToCanonStmt.step(); err != nil {
+				return false, err
+			} else if hasCanon {
+				canon = aliasToCanonStmt.columnText(0)
+			}
+			if canon != virtualItemID {
+				if exists, err := peerExists(canon, updatedAt); err != nil || exists {
+					return exists, err
+				}
+			}
+			if err := canonAliasesStmt.reset(); err != nil {
+				return false, err
+			}
+			if err := canonAliasesStmt.bindAll(canon); err != nil {
+				return false, err
+			}
+			var aliasIDs []string
+			for {
+				hasRow, err := canonAliasesStmt.step()
+				if err != nil {
+					return false, err
+				}
+				if !hasRow {
+					break
+				}
+				if aliasID := canonAliasesStmt.columnText(0); aliasID != "" && aliasID != virtualItemID {
+					aliasIDs = append(aliasIDs, aliasID)
+				}
+			}
+			for _, aliasID := range aliasIDs {
+				if exists, err := peerExists(aliasID, updatedAt); err != nil || exists {
+					return exists, err
+				}
+			}
+			return false, nil
 		}
 
 		var deleteIDs, clearIDs []int64
@@ -707,7 +768,7 @@ func (ws *WatchStore) CleanupExpiredResumeBatch(proxyUserID string, cutoffMs, no
 				updatedAt := stmt.columnInt64(4)
 				total++
 				if !played && !isFavorite {
-					shadows, peerErr := hasShadowedPeer(rowID, virtualItemID, updatedAt)
+					shadows, peerErr := hasShadowedPeer(virtualItemID, updatedAt)
 					if peerErr != nil {
 						return 0, peerErr
 					}
@@ -723,13 +784,19 @@ func (ws *WatchStore) CleanupExpiredResumeBatch(proxyUserID string, cutoffMs, no
 			return total, nil
 		}
 
-		total, selErr := collect(cleanupExpiredResumePrimaryQuery, proxyUserID, cutoffMs, limit)
-		if selErr != nil {
-			return selErr
-		}
-		if total < limit {
-			if _, selErr = collect(cleanupExpiredResumeFallbackQuery, proxyUserID, cutoffMs, limit-total); selErr != nil {
+		if fallbackOnly {
+			if _, selErr := collect(cleanupExpiredResumeFallbackQuery, proxyUserID, cutoffMs, limit); selErr != nil {
 				return selErr
+			}
+		} else {
+			total, selErr := collect(cleanupExpiredResumePrimaryQuery, proxyUserID, cutoffMs, limit)
+			if selErr != nil {
+				return selErr
+			}
+			if total < limit {
+				if _, selErr = collect(cleanupExpiredResumeFallbackQuery, proxyUserID, cutoffMs, limit-total); selErr != nil {
+					return selErr
+				}
 			}
 		}
 

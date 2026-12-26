@@ -39,6 +39,7 @@ type App struct {
 	resumeNowFn        func() time.Time
 	resumeCleanupCh    chan struct{}
 	maintenanceMu      sync.Mutex
+	maintenanceClosed  bool
 	maintenanceCancel  context.CancelFunc
 	maintenanceWg      sync.WaitGroup
 	// adminMutationMu precedes grantCapacityMu and all other admin write locks.
@@ -175,6 +176,7 @@ func logTimeoutNotice(logger *Logger, timeouts TimeoutsConfig) {
 
 func (a *App) Close() error {
 	a.maintenanceMu.Lock()
+	a.maintenanceClosed = true
 	cancel := a.maintenanceCancel
 	a.maintenanceCancel = nil
 	a.maintenanceMu.Unlock()
@@ -211,6 +213,11 @@ func (a *App) Run() error {
 	// Start periodic stream URL eviction
 	evictCtx, evictCancel := context.WithCancel(context.Background())
 	a.maintenanceMu.Lock()
+	if a.maintenanceClosed {
+		a.maintenanceMu.Unlock()
+		evictCancel()
+		return nil
+	}
 	a.maintenanceCancel = evictCancel
 	a.maintenanceWg.Add(1)
 	a.maintenanceMu.Unlock()
@@ -326,6 +333,7 @@ func (a *App) cleanupExpiredResumeRecords(ctx context.Context) {
 
 userLoop:
 	for _, userID := range targetIDs {
+		fallbackCovered := false
 		for batch := 0; batch < resumeCleanupMaxBatchesPerUser; batch++ {
 			if ctx != nil && ctx.Err() != nil {
 				break userLoop
@@ -338,12 +346,14 @@ userLoop:
 			current := a.UserStore.Get(userID)
 			if current == nil || current.ResumeRetentionDays <= 0 {
 				a.watchLifecycleMu.RUnlock()
+				fallbackCovered = true
 				break
 			}
 			now := a.resumeRetentionNow()
 			cutoffMs := resumeRetentionCutoffMs(current.ResumeRetentionDays, now)
 			if cutoffMs <= 0 {
 				a.watchLifecycleMu.RUnlock()
+				fallbackCovered = true
 				break
 			}
 			deleted, cleared, err := a.WatchStore.CleanupExpiredResumeBatch(userID, cutoffMs, now.UnixMilli(), resumeCleanupBatchSize)
@@ -352,11 +362,13 @@ userLoop:
 				if a.Logger != nil {
 					a.Logger.Warnf("Resume retention cleanup failed for user %s: %s", userID, redactURLInError(err))
 				}
+				fallbackCovered = true
 				break
 			}
 			totalDeleted += deleted
 			totalCleared += cleared
 			if deleted+cleared < resumeCleanupBatchSize {
+				fallbackCovered = true
 				break
 			}
 			if batch+1 < resumeCleanupMaxBatchesPerUser {
@@ -377,6 +389,30 @@ userLoop:
 					<-timer.C
 				}
 			}
+		}
+		if !fallbackCovered && (ctx == nil || ctx.Err() == nil) {
+			a.watchLifecycleMu.RLock()
+			if a.lifecyclePending {
+				a.watchLifecycleMu.RUnlock()
+				break userLoop
+			}
+			current := a.UserStore.Get(userID)
+			if current != nil && current.ResumeRetentionDays > 0 {
+				now := a.resumeRetentionNow()
+				cutoffMs := resumeRetentionCutoffMs(current.ResumeRetentionDays, now)
+				if cutoffMs > 0 {
+					deleted, cleared, err := a.WatchStore.CleanupExpiredResumeFallbackBatch(userID, cutoffMs, resumeCleanupBatchSize)
+					if err != nil {
+						if a.Logger != nil {
+							a.Logger.Warnf("Resume retention fallback cleanup failed for user %s: %s", userID, redactURLInError(err))
+						}
+					} else {
+						totalDeleted += deleted
+						totalCleared += cleared
+					}
+				}
+			}
+			a.watchLifecycleMu.RUnlock()
 		}
 	}
 

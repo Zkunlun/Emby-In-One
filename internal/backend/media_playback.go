@@ -167,8 +167,8 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	instances := a.collectAllowedInstances(reqCtx, resolved)
 	if a.Logger != nil {
-		a.Logger.Debugf("PlaybackInfo: itemId=%s → server=[%s] originalId=%s, instances=%d",
-			r.PathValue("itemId"), resolved.Client.Name, resolved.OriginalID, len(instances))
+		a.Logger.Debugf("PlaybackInfo: itemId=%s → server=[%s], instances=%d",
+			r.PathValue("itemId"), resolved.Client.Name, len(instances))
 	}
 	// Keep the complete provisional reservation context for the rest of this
 	// PlaybackInfo request. Device identity is consumed only from the centralized
@@ -204,6 +204,7 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 
 	var base map[string]any
 	baseServerID := ""
+	baseOriginalItemID := ""
 	basePlaySessionID := ""
 	clientPlaySessionID := ""
 	allMediaSources := []map[string]any{}
@@ -338,7 +339,7 @@ collectPlayback:
 				staleIDsByServer[inst.ServerID] = appendUniqueString(staleIDsByServer[inst.ServerID], inst.OriginalID)
 			}
 			if a.Logger != nil {
-				a.Logger.Warnf("PlaybackInfo: server=[%s] originalId=%s failed: %s", inst.Client.Name, inst.OriginalID, redactURLInError(err))
+				a.Logger.Warnf("PlaybackInfo: server=[%s] failed: %s", inst.Client.Name, redactURLInError(err))
 			}
 			continue
 		}
@@ -372,6 +373,7 @@ collectPlayback:
 		if base == nil {
 			base = deepCloneMap(data)
 			baseServerID = inst.ServerID
+			baseOriginalItemID = inst.OriginalID
 			basePlaySessionID = instPlaySessionID
 			clientPlaySessionID = virtualPlaySessionID
 		}
@@ -560,7 +562,7 @@ collectPlayback:
 	// mapping server answered successfully.
 	if len(allMediaSources) > 0 {
 		if virtualItemID := r.PathValue("itemId"); virtualItemID != "" {
-			a.activatePlaybackRoute(reqCtx, virtualItemID, baseServerID, basePlaySessionID, clientPlaySessionID)
+			a.activatePlaybackRouteWithOriginal(reqCtx, virtualItemID, baseServerID, baseOriginalItemID, basePlaySessionID, clientPlaySessionID)
 		}
 	}
 	if a.Logger != nil {

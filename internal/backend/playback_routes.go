@@ -18,6 +18,7 @@ type playbackMediaRouteKey struct {
 type playbackRouteEntry struct {
 	ItemID              string
 	ServerID            string
+	OriginalItemID      string
 	PlaySessionID       string
 	ClientPlaySessionID string
 	DirectStreamPath    string
@@ -128,12 +129,16 @@ func (s *playbackRouteStore) MediaSource(owner, mediaSourceID string) (playbackR
 }
 
 func (s *playbackRouteStore) Activate(owner, itemID, serverID, playSessionID, clientPlaySessionID string) {
+	s.ActivateWithOriginal(owner, itemID, serverID, "", playSessionID, clientPlaySessionID)
+}
+
+func (s *playbackRouteStore) ActivateWithOriginal(owner, itemID, serverID, originalItemID, playSessionID, clientPlaySessionID string) {
 	if s == nil || owner == "" || itemID == "" || serverID == "" {
 		return
 	}
 	s.mu.Lock()
 	s.active[playbackRouteKey{Owner: owner, ItemID: itemID}] = playbackRouteEntry{
-		ServerID: serverID, PlaySessionID: playSessionID,
+		ServerID: serverID, OriginalItemID: originalItemID, PlaySessionID: playSessionID,
 		ClientPlaySessionID: clientPlaySessionID, UpdatedAt: time.Now(),
 	}
 	s.mu.Unlock()

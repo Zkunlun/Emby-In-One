@@ -133,7 +133,7 @@ func (a *App) translateSessionBodyIDs(reqCtx *RequestContext, body map[string]an
 		alias := a.IDStore.ResolveVirtualID(route.ClientPlaySessionID)
 		return alias != nil && alias.ServerID == play.ServerID && alias.OriginalID == play.OriginalID
 	}
-	serverID, targetSessionID := "", ""
+	serverID, targetSessionID, activeOriginalItemID := "", "", ""
 	virtualSourceID := rawMediaSourceID
 	if media != nil {
 		serverID = media.ServerID
@@ -144,7 +144,7 @@ func (a *App) translateSessionBodyIDs(reqCtx *RequestContext, body map[string]an
 	}
 	if serverID == "" && rawMediaSourceID == "" {
 		if route, ok := a.playbackRoutes.Active(owner, rawItemID); ok && routeMatchesSession(route) {
-			serverID, targetSessionID = route.ServerID, route.PlaySessionID
+			serverID, targetSessionID, activeOriginalItemID = route.ServerID, route.PlaySessionID, route.OriginalItemID
 		}
 	}
 	if serverID == "" && play != nil {
@@ -196,6 +196,9 @@ func (a *App) translateSessionBodyIDs(reqCtx *RequestContext, body map[string]an
 		}
 	}
 	originalItemID := resolvedOriginalIDForServer(item, serverID)
+	if media == nil && activeOriginalItemID != "" && resolvedHasOriginalIDForServer(item, serverID, activeOriginalItemID) {
+		originalItemID = activeOriginalItemID
+	}
 	if media != nil && media.MediaItemID != "" {
 		originalItemID = media.MediaItemID
 	}
@@ -334,7 +337,14 @@ func (a *App) populateWatchProgressMetadata(p *WatchProgress, item map[string]an
 func unmarshalJSONWithNumbers(raw []byte, out any) error {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
-	return decoder.Decode(out)
+	if err := decoder.Decode(out); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("trailing data after JSON value")
+	}
+	return nil
 }
 
 // numericInt64 extracts integer playback ticks while preserving json.Number.

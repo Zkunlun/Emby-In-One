@@ -403,12 +403,12 @@ func (a *App) resolveStreamTarget(w http.ResponseWriter, r *http.Request, resolv
 		return nil, "", false
 	}
 	if previousServerID != selection.ServerID {
-		if !a.switchPlaybackLease(w, r, selection.ServerID, previousServerID, virtualItemID,
+		if !a.switchPlaybackLeaseWithOriginal(w, r, selection.ServerID, previousServerID, virtualItemID, selection.ItemOriginalID,
 			targetPlaySessionID, previousPlaySessionID, clientPlaySessionID) {
 			return nil, "", false
 		}
 	} else {
-		a.activatePlaybackRoute(reqCtx, virtualItemID, selection.ServerID, targetPlaySessionID, clientPlaySessionID)
+		a.activatePlaybackRouteWithOriginal(reqCtx, virtualItemID, selection.ServerID, selection.ItemOriginalID, targetPlaySessionID, clientPlaySessionID)
 	}
 	return selection.Client, selection.ItemOriginalID, true
 }
@@ -431,6 +431,10 @@ func (a *App) translateStreamSession(w http.ResponseWriter, r *http.Request, que
 // accepted. The target keeps its own upstream PlaySessionID; the previous lease is
 // released only by the same resolved device and the previous exact session.
 func (a *App) switchPlaybackLease(w http.ResponseWriter, r *http.Request, targetID, previousID, virtualItemID, targetPlaySessionID, previousPlaySessionID, clientPlaySessionID string) bool {
+	return a.switchPlaybackLeaseWithOriginal(w, r, targetID, previousID, virtualItemID, "", targetPlaySessionID, previousPlaySessionID, clientPlaySessionID)
+}
+
+func (a *App) switchPlaybackLeaseWithOriginal(w http.ResponseWriter, r *http.Request, targetID, previousID, virtualItemID, targetOriginalID, targetPlaySessionID, previousPlaySessionID, clientPlaySessionID string) bool {
 	reqCtx := requestContextFrom(r.Context())
 	a.watchLifecycleMu.RLock()
 	defer a.watchLifecycleMu.RUnlock()
@@ -456,7 +460,7 @@ func (a *App) switchPlaybackLease(w http.ResponseWriter, r *http.Request, target
 		}
 	}
 	a.playbackRoutes.RegisterOwner(routeOwner, reqCtx.ProxyUser.UserID)
-	a.playbackRoutes.Activate(routeOwner, virtualItemID, targetID, targetPlaySessionID, clientPlaySessionID)
+	a.playbackRoutes.ActivateWithOriginal(routeOwner, virtualItemID, targetID, targetOriginalID, targetPlaySessionID, clientPlaySessionID)
 	a.IDStore.SetActiveStream(virtualItemID, targetID)
 	return true
 }

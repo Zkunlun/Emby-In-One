@@ -69,6 +69,7 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 	}
 	var staleMu sync.Mutex
 	staleIDsByServer := map[string][]string{}
+	exact200ByInstance := map[AdditionalInstance]bool{}
 	liveIDByServer := map[string]string{}
 	fetch := func(batch []seriesInstance) []upstreamItemsResult {
 		tasks := make([]upstreamTask, len(batch))
@@ -116,7 +117,7 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 					}
 					if actual, _ := data["Id"].(string); actual != instance.OriginalID {
 						if a.Logger != nil {
-							a.Logger.Warnf("Item detail ID mismatch: item=%s upstream=%s expected=%s returned=%s type=%v", id, instance.ServerID, instance.OriginalID, rawReturnedID, data["Type"])
+							a.Logger.Warnf("Item detail ID mismatch: item=%s upstream=%s type=%v", id, instance.ServerID, data["Type"])
 						}
 						return upstreamItemsResult{Err: errMediaMappingMissing}
 					}
@@ -128,9 +129,7 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 				}
 				if exact200Valid {
 					staleMu.Lock()
-					if liveIDByServer[instance.ServerID] == "" {
-						liveIDByServer[instance.ServerID] = instance.OriginalID
-					}
+					exact200ByInstance[AdditionalInstance{ServerID: instance.ServerID, OriginalID: instance.OriginalID}] = true
 					staleMu.Unlock()
 				}
 				return upstreamItemsResult{ServerID: instance.ServerID, Items: []map[string]any{data}, FullSources: full, RequestScope: reqCtx}
@@ -159,6 +158,11 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 				a.logMergeHTTPError(err)
 				continue
 			}
+			staleMu.Lock()
+			if exact200ByInstance[AdditionalInstance{ServerID: result.ServerID, OriginalID: original}] && liveIDByServer[result.ServerID] == "" {
+				liveIDByServer[result.ServerID] = original
+			}
+			staleMu.Unlock()
 			results = append(results, result)
 		}
 		if selected != nil {

@@ -593,11 +593,11 @@ func (a *App) filterParentScopedRawItems(
 }
 
 func (a *App) fetchContainerFallbackItems(ctx context.Context, reqCtx *RequestContext, parent *routeResolution, baseQuery url.Values, rawQuery url.Values, wanted map[string]bool) ([]map[string]any, bool, error) {
-	items, fullSources, _, err := a.fetchContainerFallbackItemsWithStatus(ctx, reqCtx, parent, baseQuery, rawQuery, wanted)
+	items, fullSources, _, _, err := a.fetchContainerFallbackItemsWithStatus(ctx, reqCtx, parent, baseQuery, rawQuery, wanted)
 	return items, fullSources, err
 }
 
-func (a *App) fetchContainerFallbackItemsWithStatus(ctx context.Context, reqCtx *RequestContext, parent *routeResolution, baseQuery url.Values, rawQuery url.Values, wanted map[string]bool) ([]map[string]any, bool, bool, error) {
+func (a *App) fetchContainerFallbackItemsWithStatus(ctx context.Context, reqCtx *RequestContext, parent *routeResolution, baseQuery url.Values, rawQuery url.Values, wanted map[string]bool) ([]map[string]any, bool, bool, bool, error) {
 	scanQuery := cloneValues(baseQuery)
 	deleteQueryKeysInsensitive(scanQuery, "StartIndex", "Limit", "Ids", "ItemIds")
 	removePathScopedItemsUserQuery(scanQuery)
@@ -616,17 +616,17 @@ func (a *App) fetchContainerFallbackItemsWithStatus(ctx context.Context, reqCtx 
 
 	for {
 		if ctx.Err() != nil {
-			return nil, fullSources, false, ctx.Err()
+			return nil, fullSources, false, false, ctx.Err()
 		}
 		pageQuery := cloneValues(scanQuery)
 		pageQuery.Set("StartIndex", strconv.Itoa(startIndex))
 		pageQuery.Set("Limit", strconv.Itoa(pageLimit))
 		payload, status, err := parent.Client.requestJSONWithStatus(ctx, reqCtx, a.Identity, http.MethodGet, "/Users/"+parent.Client.clientUserID()+"/Items", pageQuery, nil)
 		if err != nil {
-			return nil, fullSources, false, err
+			return nil, fullSources, false, !gotPage && isStaleUpstreamItemStatus(err), err
 		}
 		gotPage = true
-		if status != http.StatusOK || !validShowsCollection(payload) {
+		if status != http.StatusOK || !validReplacementItemsCollection(payload) {
 			exact200 = false
 		}
 		a.watchLifecycleMu.RLock()
@@ -634,7 +634,7 @@ func (a *App) fetchContainerFallbackItemsWithStatus(ctx context.Context, reqCtx 
 		_, allowed := scope.allowed[parent.ServerID]
 		a.watchLifecycleMu.RUnlock()
 		if !allowed {
-			return nil, fullSources, false, errMediaAccessDenied
+			return nil, fullSources, false, false, errMediaAccessDenied
 		}
 
 		pageItems := asItems(payload)
@@ -675,7 +675,7 @@ func (a *App) fetchContainerFallbackItemsWithStatus(ctx context.Context, reqCtx 
 			break
 		}
 	}
-	return matched, fullSources, exact200 && gotPage, nil
+	return matched, fullSources, exact200 && gotPage, false, nil
 }
 
 func (a *App) fallbackContainerLocalUserFilter(w http.ResponseWriter, r *http.Request, reqCtx *RequestContext, filter userStateFilter, baseQuery url.Values, parent *routeResolution, budget *batchItemBudget, wanted map[string]bool) {
@@ -775,7 +775,6 @@ func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, 
 			attemptUsedDetailFallback := false
 			attemptContainerFallback := false
 			attemptContainerExact200 := false
-			attemptRawCount := 0
 
 			for _, chunk := range chunkBatchIDs(originalIDs, maxBatchIDCount, maxBatchIDsQueryBytes) {
 				chunkQuery := cloneValues(instQuery)
@@ -813,7 +812,6 @@ func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, 
 					return
 				}
 				rawItems := asItems(payload)
-				attemptRawCount += len(rawItems)
 				rawItems, needFallback, canceled := a.filterParentScopedRawItems(r.Context(), reqCtx, attemptParent, rawItems, recursive, ancestorCache)
 				if canceled {
 					if !a.requireServerAccess(w, r, attemptParent) {
@@ -825,13 +823,13 @@ func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, 
 					if !a.requireServerAccess(w, r, attemptParent) {
 						return
 					}
-					fbItems, fbFullSources, fbExact200, scanErr := a.fetchContainerFallbackItemsWithStatus(r.Context(), reqCtx, attemptParent, instQuery, r.URL.Query(), wantedOrig)
+					fbItems, fbFullSources, fbExact200, firstPageFailedStale, scanErr := a.fetchContainerFallbackItemsWithStatus(r.Context(), reqCtx, attemptParent, instQuery, r.URL.Query(), wantedOrig)
 					if scanErr != nil {
 						if errors.Is(scanErr, errMediaAccessDenied) {
 							a.requireServerAccess(w, r, attemptParent)
 							return
 						}
-						if isStaleUpstreamItemStatus(scanErr) && len(allItems) == 0 {
+						if firstPageFailedStale && len(allItems) == 0 {
 							staleParentByServer[inst.ServerID] = appendUniqueString(staleParentByServer[inst.ServerID], inst.OriginalID)
 							attemptOK = false
 							hadError = true
@@ -885,7 +883,7 @@ func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, 
 					break
 				}
 			}
-			if attemptUsedDetailFallback && !attemptContainerFallback && attemptRawCount > 0 && len(allItems) == 0 && hasMoreSameServer {
+			if attemptUsedDetailFallback && !attemptContainerFallback && len(allItems) == 0 && hasMoreSameServer {
 				continue
 			}
 			winningParent = attemptParent
@@ -908,8 +906,7 @@ func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, 
 		}
 		if parentVirtualID != "" {
 			if staleIDs := staleParentByServer[winningParent.ServerID]; len(staleIDs) > 0 {
-				canReplace := winningContainerExact200
-				if !canReplace && winningExact200 && !winningUsedDetailFallback {
+				if winningContainerExact200 || (winningExact200 && !winningUsedDetailFallback) {
 					allConfirmed := true
 					for _, staleID := range staleIDs {
 						if !a.confirmStaleUpstreamItemID(r.Context(), reqCtx, winningParent.Client, staleID) {
@@ -917,10 +914,9 @@ func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, 
 							break
 						}
 					}
-					canReplace = allConfirmed
-				}
-				if canReplace {
-					a.replaceStaleSameServerInstances(reqCtx, parentVirtualID, winningParent.ServerID, staleIDs, winningParent.OriginalID)
+					if allConfirmed {
+						a.replaceStaleSameServerInstances(reqCtx, parentVirtualID, winningParent.ServerID, staleIDs, winningParent.OriginalID)
+					}
 				}
 			}
 		}

@@ -2012,3 +2012,712 @@ func TestStaleSameServerLogSanitization(t *testing.T) {
 		}
 	})
 }
+
+// H1: Reject malformed collection items ({"Items":[{}]}) and trailing JSON garbage.
+func TestStaleSameServerPhase3H1PayloadAndJSON(t *testing.T) {
+	for _, bad := range []string{`{"a":1} garbage`, `{"a":1}{"b":2}`, `[1] 2`} {
+		var out any
+		if err := unmarshalJSONWithNumbers([]byte(bad), &out); err == nil {
+			t.Fatalf("expected error for trailing JSON garbage %q", bad)
+		}
+	}
+	var okOut any
+	if err := unmarshalJSONWithNumbers([]byte("{\"a\":1}   \n"), &okOut); err != nil {
+		t.Fatalf("unexpected error for valid JSON with whitespace: %v", err)
+	}
+	if validThemeMediaPayload(map[string]any{
+		"ThemeVideosResult": map[string]any{"Items": []any{}},
+		"ThemeSongsResult":  map[string]any{"Items": []any{map[string]any{}}},
+	}) {
+		t.Fatal("validThemeMediaPayload accepted malformed ThemeSongsResult item")
+	}
+	if validThemeMediaPayload(map[string]any{}) {
+		t.Fatal("validThemeMediaPayload accepted empty object")
+	}
+
+	const (
+		deadNum  = "71001"
+		liveUUID = "71000000-1111-2222-3333-444444444444"
+		liveMS   = "ms-h1"
+		tmdb     = "781001"
+	)
+	malformed := map[string]any{"Items": []any{map[string]any{}}, "TotalRecordCount": 1}
+
+	routes := []struct {
+		name      string
+		isSeries  bool
+		matchDead func(r *http.Request) bool
+		matchLive func(r *http.Request) bool
+		call      func(h http.Handler, tok, userID, vID string) *httptest.ResponseRecorder
+	}{
+		{
+			name:      "Similar",
+			matchDead: func(r *http.Request) bool { return r.URL.Path == "/Items/"+deadNum+"/Similar" },
+			matchLive: func(r *http.Request) bool { return r.URL.Path == "/Items/"+liveUUID+"/Similar" },
+			call: func(h http.Handler, tok, _, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Items/"+vID+"/Similar", nil, tok, "d")
+			},
+		},
+		{
+			name: "Latest",
+			matchDead: func(r *http.Request) bool {
+				return r.URL.Path == "/Users/u1/Items/Latest" && r.URL.Query().Get("ParentId") == deadNum
+			},
+			matchLive: func(r *http.Request) bool {
+				return r.URL.Path == "/Users/u1/Items/Latest" && r.URL.Query().Get("ParentId") == liveUUID
+			},
+			call: func(h http.Handler, tok, userID, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Users/"+userID+"/Items/Latest?ParentId="+vID, nil, tok, "d")
+			},
+		},
+		{
+			name:      "Shows",
+			isSeries:  true,
+			matchDead: func(r *http.Request) bool { return r.URL.Path == "/Shows/"+deadNum+"/Seasons" },
+			matchLive: func(r *http.Request) bool { return r.URL.Path == "/Shows/"+liveUUID+"/Seasons" },
+			call: func(h http.Handler, tok, _, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Shows/"+vID+"/Seasons", nil, tok, "d")
+			},
+		},
+		{
+			name: "UserItems",
+			matchDead: func(r *http.Request) bool {
+				return r.URL.Path == "/Users/u1/Items" && r.URL.Query().Get("ParentId") == deadNum
+			},
+			matchLive: func(r *http.Request) bool {
+				return r.URL.Path == "/Users/u1/Items" && r.URL.Query().Get("ParentId") == liveUUID
+			},
+			call: func(h http.Handler, tok, userID, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Users/"+userID+"/Items?ParentId="+vID, nil, tok, "d")
+			},
+		},
+	}
+
+	for _, tc := range routes {
+		t.Run(tc.name, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+					_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+				case tc.matchDead(r):
+					w.WriteHeader(http.StatusNotFound)
+				case tc.matchLive(r):
+					_ = json.NewEncoder(w).Encode(malformed)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer up.Close()
+
+			withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+				token := createRegularUser(t, handler)
+				userID := app.Auth.ValidateToken(token).UserID
+				serverID := app.Upstream.Clients()[0].ID
+				var vID string
+				if tc.isSeries {
+					vID = testSeedSeriesGroupDeadFirst(t, app, serverID, deadNum, liveUUID, tmdb)
+				} else if tc.name == "Similar" {
+					vID = seedDeadNumericPrimaryGroup(t, app, serverID, deadNum, liveUUID, liveMS, tmdb, false)
+				} else {
+					vID = app.IDStore.GetOrCreateVirtualID(deadNum, serverID)
+					app.IDStore.AssociateAdditionalInstance(vID, liveUUID, serverID)
+				}
+				_ = tc.call(handler, token, userID, vID)
+				got := app.IDStore.ResolveVirtualID(vID)
+				if got == nil || got.OriginalID != deadNum {
+					t.Fatalf("%s must not replace dead ID on {\"Items\":[{}]}, got %+v", tc.name, got)
+				}
+			})
+		})
+	}
+}
+
+// H2: Detail returning HTTP 200 + matching Id + incompatible Type (failing observeMergeDetail) must not delete old ID.
+func TestStaleSameServerPhase3H2DetailObserveFailure(t *testing.T) {
+	const (
+		deadNum  = "72001"
+		liveUUID = "72000000-1111-2222-3333-444444444444"
+		liveMS   = "ms-h2"
+		tmdb     = "782001"
+	)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+		case r.URL.Path == "/Items/"+deadNum || r.URL.Path == "/Users/u1/Items/"+deadNum:
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/Items/"+liveUUID || r.URL.Path == "/Users/u1/Items/"+liveUUID:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id": liveUUID, "Type": "Episode", "Name": "Wrong Type",
+				"SeriesId": "wrong-series", "ParentIndexNumber": 1, "IndexNumber": 1,
+				"MediaSources": []any{map[string]any{"Id": liveMS, "Container": "mp4", "Protocol": "File"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+		token := createRegularUser(t, handler)
+		serverID := app.Upstream.Clients()[0].ID
+		vID := seedDeadNumericPrimaryGroup(t, app, serverID, deadNum, liveUUID, liveMS, tmdb, false)
+		_ = staleTestDoReq(t, handler, http.MethodGet, "/Items/"+vID, nil, token, "d")
+		got := app.IDStore.ResolveVirtualID(vID)
+		if got == nil || got.OriginalID != deadNum || len(got.OtherInstances) == 0 {
+			t.Fatalf("expected deadNum preserved when observeMergeDetail fails, got %+v", got)
+		}
+	})
+}
+
+// H3 & M2: Mixed group cross-server priority without inserting liveOriginalID into LegacyItems.
+func TestStaleSameServerPhase3H3AndM2MixedGroupPriority(t *testing.T) {
+	upA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+	}))
+	defer upA.Close()
+	upB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+	}))
+	defer upB.Close()
+
+	withTempAppConfig(t, dualUpstreamConfig(upA.URL, upB.URL), func(app *App, handler http.Handler) {
+		tok := createRegularUser(t, handler)
+		clients := app.Upstream.Clients()
+		srvA := clients[0].ID
+		srvB := clients[1].ID
+		reqCtx := &RequestContext{ProxyUser: app.Auth.ValidateToken(tok)}
+
+		saveGroup := func(g *mergeStoredGroup) {
+			t.Helper()
+			app.IDStore.mu.Lock()
+			if err := app.IDStore.db.withWriteTx(func() error { return app.IDStore.writeMergeGroupSQL(g, nil) }); err != nil {
+				app.IDStore.mu.Unlock()
+				t.Fatal(err)
+			}
+			app.IDStore.publishMergeGroupLocked(g, nil)
+			app.IDStore.mu.Unlock()
+		}
+
+		// H3: LegacyItems=[A-old, B], Members=[A-live(S1)]
+		vH3 := "mixed-h3"
+		gH3 := &mergeStoredGroup{
+			VirtualID: vH3,
+			MediaType: "Movie",
+			Policy:    mergePolicyWork,
+			LegacyItems: []AdditionalInstance{
+				{ServerID: srvA, OriginalID: "A-old-h3"},
+				{ServerID: srvB, OriginalID: "B-h3"},
+			},
+			Members: []mergeStoredMember{
+				{Ref: mergeVersionRef{ServerID: srvA, ItemID: "A-live-h3", MediaSourceID: "ms-h3"}, Identity: mergeIdentity{Type: "Movie"}},
+			},
+		}
+		saveGroup(gH3)
+		app.replaceStaleSameServerInstances(reqCtx, vH3, srvA, []string{"A-old-h3"}, "A-live-h3")
+		gotH3 := app.IDStore.ResolveMergeGroup(vH3)
+		wantH3 := []AdditionalInstance{{ServerID: srvA, OriginalID: "A-live-h3"}, {ServerID: srvB, OriginalID: "B-h3"}}
+		if insts := mergeGroupInstances(gotH3); len(insts) != len(wantH3) || insts[0] != wantH3[0] || insts[1] != wantH3[1] {
+			t.Fatalf("H3 instances=%+v, want %+v", insts, wantH3)
+		}
+		if containsInstance(gotH3.LegacyItems, AdditionalInstance{ServerID: srvA, OriginalID: "A-live-h3"}) {
+			t.Fatalf("H3 must not insert A-live into LegacyItems: %+v", gotH3.LegacyItems)
+		}
+		if !app.IDStore.MergeMemberAllowed(vH3, srvA, "A-live-h3", "ms-h3") {
+			t.Fatal("H3 expected S1 A-live allowed")
+		}
+		if app.IDStore.MergeMemberAllowed(vH3, srvB, "A-live-h3", "ms-h3") {
+			t.Fatal("H3 must reject unregistered S2 for A-live")
+		}
+
+		// M2: LegacyItems=[A-old, B, A-other], Members=[A-live(S1)]
+		vM2 := "mixed-m2"
+		gM2 := &mergeStoredGroup{
+			VirtualID: vM2,
+			MediaType: "Movie",
+			Policy:    mergePolicyWork,
+			LegacyItems: []AdditionalInstance{
+				{ServerID: srvA, OriginalID: "A-old-m2"},
+				{ServerID: srvB, OriginalID: "B-m2"},
+				{ServerID: srvA, OriginalID: "A-other-m2"},
+			},
+			Members: []mergeStoredMember{
+				{Ref: mergeVersionRef{ServerID: srvA, ItemID: "A-live-m2", MediaSourceID: "ms-m2"}, Identity: mergeIdentity{Type: "Movie"}},
+			},
+		}
+		saveGroup(gM2)
+		app.replaceStaleSameServerInstances(reqCtx, vM2, srvA, []string{"A-old-m2"}, "A-live-m2")
+		gotM2 := app.IDStore.ResolveMergeGroup(vM2)
+		wantM2 := []AdditionalInstance{
+			{ServerID: srvA, OriginalID: "A-live-m2"},
+			{ServerID: srvA, OriginalID: "A-other-m2"},
+			{ServerID: srvB, OriginalID: "B-m2"},
+		}
+		instsM2 := mergeGroupInstances(gotM2)
+		if len(instsM2) != len(wantM2) || instsM2[0] != wantM2[0] || instsM2[1] != wantM2[1] || instsM2[2] != wantM2[2] {
+			t.Fatalf("M2 instances=%+v, want %+v", instsM2, wantM2)
+		}
+		if containsInstance(gotM2.LegacyItems, AdditionalInstance{ServerID: srvA, OriginalID: "A-live-m2"}) {
+			t.Fatalf("M2 must not insert A-live into LegacyItems: %+v", gotM2.LegacyItems)
+		}
+		if !app.IDStore.MergeMemberAllowed(vM2, srvA, "A-live-m2", "ms-m2") {
+			t.Fatal("M2 expected S1 A-live allowed")
+		}
+		if app.IDStore.MergeMemberAllowed(vM2, srvB, "A-live-m2", "ms-m2") {
+			t.Fatal("M2 must reject unregistered S2 for A-live")
+		}
+	})
+}
+
+// H4: /Shows/{series}/Episodes?Season=2 requires direct confirmStaleUpstreamItemID.
+func TestStaleSameServerPhase3H4ShowsEpisodesNumericSeasonConfirm(t *testing.T) {
+	const (
+		seriesA = "74001"
+		seriesB = "74000000-1111-2222-3333-444444444444"
+		tmdb    = "784001"
+	)
+	var detailChecks atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+		case r.URL.Path == "/Shows/"+seriesA+"/Episodes":
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/Shows/"+seriesB+"/Episodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items":            []any{map[string]any{"Id": "ep-s2-1", "Type": "Episode", "SeriesId": seriesB, "ParentIndexNumber": 2, "IndexNumber": 1}},
+				"TotalRecordCount": 1,
+			})
+		case r.URL.Path == "/Users/u1/Items/"+seriesA:
+			detailChecks.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"Id": seriesA, "Type": "Series", "Name": "Still Alive"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+		token := createRegularUser(t, handler)
+		serverID := app.Upstream.Clients()[0].ID
+		vID := testSeedSeriesGroupDeadFirst(t, app, serverID, seriesA, seriesB, tmdb)
+		rr := staleTestDoReq(t, handler, http.MethodGet, "/Shows/"+vID+"/Episodes?Season=2", nil, token, "d")
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		if detailChecks.Load() == 0 {
+			t.Fatal("expected direct item detail confirmation for /Shows/{series}/Episodes?Season=2")
+		}
+		got := app.IDStore.ResolveVirtualID(vID)
+		if got == nil || got.OriginalID != seriesA || len(got.OtherInstances) == 0 {
+			t.Fatalf("valid series A must not be deleted when direct detail returns 200, got %+v", got)
+		}
+	})
+}
+
+// H5 & M4: Container fallback page 1 404 must not delete valid parent; container fallback still confirms stale ID; empty detail fallback continues to sibling parent.
+func TestStaleSameServerPhase3H5AndM4ContainerAndEmptyDetailFallback(t *testing.T) {
+	const (
+		parentA = "75001"
+		parentB = "75000000-1111-2222-3333-444444444444"
+		favOrig = "fav-h5-1"
+	)
+
+	t.Run("H5_Page1_404_DoesNotDelete", func(t *testing.T) {
+		var sawPage1 atomic.Bool
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+				_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+			case r.URL.Path == "/Items" || r.URL.Path == "/Users/u1/Items":
+				p := r.URL.Query().Get("ParentId")
+				ids := r.URL.Query().Get("Ids")
+				if ids != "" {
+					// Return item with non-matching ParentId so Recursive=true checks /Ancestors and triggers container fallback.
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"Items":            []any{map[string]any{"Id": favOrig, "Name": "Fav", "Type": "Movie", "ParentId": "other-parent"}},
+						"TotalRecordCount": 1,
+					})
+					return
+				}
+				if p == parentA {
+					if r.URL.Query().Get("StartIndex") == "0" {
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"Items":            []any{map[string]any{"Id": "non-fav", "Name": "Other", "Type": "Movie", "ParentId": parentA}},
+							"TotalRecordCount": 2,
+						})
+						return
+					}
+					sawPage1.Store(true)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if p == parentB {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"Items":            []any{map[string]any{"Id": favOrig, "Name": "Fav B", "Type": "Movie", "ParentId": parentB}},
+						"TotalRecordCount": 1,
+					})
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			case r.URL.Path == "/Users/u1/Items/"+parentA:
+				w.WriteHeader(http.StatusNotFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer up.Close()
+
+		withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+			token := createRegularUser(t, handler)
+			userID := app.Auth.ValidateToken(token).UserID
+			serverID := app.Upstream.Clients()[0].ID
+			parentVID := app.IDStore.GetOrCreateVirtualID(parentA, serverID)
+			app.IDStore.AssociateAdditionalInstance(parentVID, parentB, serverID)
+			favVID := app.IDStore.GetOrCreateVirtualID(favOrig, serverID)
+			if err := app.WatchStore.SetFavorite(userID, favVID, true); err != nil {
+				t.Fatal(err)
+			}
+			rr := staleTestDoReq(t, handler, http.MethodGet, "/Users/"+userID+"/Items?ParentId="+parentVID+"&Filters=IsFavorite&Recursive=true", nil, token, "d")
+			if rr.Code != http.StatusBadGateway {
+				t.Fatalf("expected 502 on page 1 404 during container fallback, got status=%d body=%s", rr.Code, rr.Body.String())
+			}
+			if !sawPage1.Load() {
+				t.Fatal("expected container fallback to request page 1 (StartIndex=1)")
+			}
+			got := app.IDStore.ResolveVirtualID(parentVID)
+			if got == nil || got.OriginalID != parentA || len(got.OtherInstances) == 0 {
+				t.Fatalf("parentA must not be deleted when container fallback fails on page 1, got %+v", got)
+			}
+		})
+	})
+
+	t.Run("H5_ContainerFallbackAlwaysConfirmsStale", func(t *testing.T) {
+		var detailChecks atomic.Int32
+		var sawFallback atomic.Bool
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+				_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+			case r.URL.Path == "/Items" || r.URL.Path == "/Users/u1/Items":
+				p := r.URL.Query().Get("ParentId")
+				ids := r.URL.Query().Get("Ids")
+				if p == parentA {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if p == parentB {
+					if ids != "" {
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"Items":            []any{map[string]any{"Id": favOrig, "Name": "Fav", "Type": "Movie", "ParentId": "other-parent"}},
+							"TotalRecordCount": 1,
+						})
+						return
+					}
+					sawFallback.Store(true)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"Items":            []any{map[string]any{"Id": favOrig, "Name": "Fav B", "Type": "Movie", "ParentId": parentB}},
+						"TotalRecordCount": 1,
+					})
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			case r.URL.Path == "/Users/u1/Items/"+parentA:
+				detailChecks.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"Id": parentA, "Type": "Folder", "Name": "Alive"})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer up.Close()
+
+		withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+			token := createRegularUser(t, handler)
+			userID := app.Auth.ValidateToken(token).UserID
+			serverID := app.Upstream.Clients()[0].ID
+			parentVID := app.IDStore.GetOrCreateVirtualID(parentA, serverID)
+			app.IDStore.AssociateAdditionalInstance(parentVID, parentB, serverID)
+			favVID := app.IDStore.GetOrCreateVirtualID(favOrig, serverID)
+			if err := app.WatchStore.SetFavorite(userID, favVID, true); err != nil {
+				t.Fatal(err)
+			}
+			rr := staleTestDoReq(t, handler, http.MethodGet, "/Users/"+userID+"/Items?ParentId="+parentVID+"&Filters=IsFavorite&Recursive=true", nil, token, "d")
+			if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Fav B") {
+				t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+			}
+			if !sawFallback.Load() {
+				t.Fatal("expected container fallback request on parentB")
+			}
+			if detailChecks.Load() == 0 {
+				t.Fatal("expected confirmStaleUpstreamItemID call even when container fallback returns exact 200")
+			}
+			got := app.IDStore.ResolveVirtualID(parentVID)
+			if got == nil || got.OriginalID != parentA || len(got.OtherInstances) == 0 {
+				t.Fatalf("parentA must not be deleted when direct confirmation returns 200, got %+v", got)
+			}
+		})
+	})
+
+	t.Run("M4_EmptyDetailFallbackContinuesToSibling", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+				_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+			case r.URL.Path == "/Items" || r.URL.Path == "/Users/u1/Items":
+				p := r.URL.Query().Get("ParentId")
+				if p == parentA {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				if p == parentB {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"Items":            []any{map[string]any{"Id": favOrig, "Name": "Sibling Fav", "Type": "Movie", "ParentId": parentB}},
+						"TotalRecordCount": 1,
+					})
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			case r.URL.Path == "/Users/u1/Items/"+favOrig:
+				// Return 404 on detail fallback for parentA (0 raw items).
+				w.WriteHeader(http.StatusNotFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer up.Close()
+
+		withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+			token := createRegularUser(t, handler)
+			userID := app.Auth.ValidateToken(token).UserID
+			serverID := app.Upstream.Clients()[0].ID
+			parentVID := app.IDStore.GetOrCreateVirtualID(parentA, serverID)
+			app.IDStore.AssociateAdditionalInstance(parentVID, parentB, serverID)
+			favVID := app.IDStore.GetOrCreateVirtualID(favOrig, serverID)
+			if err := app.WatchStore.SetFavorite(userID, favVID, true); err != nil {
+				t.Fatal(err)
+			}
+			rr := staleTestDoReq(t, handler, http.MethodGet, "/Users/"+userID+"/Items?ParentId="+parentVID+"&Filters=IsFavorite", nil, token, "d")
+			if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Sibling Fav") {
+				t.Fatalf("expected M4 empty detail fallback to continue to sibling parentB, status=%d body=%s", rr.Code, rr.Body.String())
+			}
+		})
+	})
+}
+
+// M1: NextUp empty current-season 200 + next-season 202 / {"Items":[{}]} must not delete stale series ID.
+func TestStaleSameServerPhase3M1NextUpNextSeasonValidation(t *testing.T) {
+	const (
+		deadNum  = "76001"
+		liveUUID = "76000000-1111-2222-3333-444444444444"
+		tmdb     = "786001"
+	)
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   any
+	}{
+		{"NextSeason202", http.StatusAccepted, map[string]any{"Items": []any{}, "TotalRecordCount": 0}},
+		{"NextSeasonMalformedItem", http.StatusOK, map[string]any{"Items": []any{map[string]any{}}, "TotalRecordCount": 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+					_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+				case r.URL.Path == "/Shows/"+deadNum+"/Episodes":
+					w.WriteHeader(http.StatusNotFound)
+				case r.URL.Path == "/Users/u1/Items/"+deadNum:
+					w.WriteHeader(http.StatusNotFound)
+				case r.URL.Path == "/Shows/"+liveUUID+"/Episodes":
+					if r.URL.Query().Get("Season") == "1" {
+						_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}, "TotalRecordCount": 0})
+						return
+					}
+					w.WriteHeader(tc.status)
+					_ = json.NewEncoder(w).Encode(tc.body)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer up.Close()
+
+			withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+				token := createRegularUser(t, handler)
+				userID := app.Auth.ValidateToken(token).UserID
+				serverID := app.Upstream.Clients()[0].ID
+				seriesVID := testSeedSeriesGroupDeadFirst(t, app, serverID, deadNum, liveUUID, tmdb)
+				epVID := app.IDStore.GetOrCreateVirtualID("ep-m1", serverID)
+				if err := app.WatchStore.RecordProgress(&WatchProgress{
+					ProxyUserID: userID, VirtualItemID: epVID, ServerID: serverID, OriginalItemID: "ep-m1",
+					ItemType: "Episode", SeriesVirtualID: seriesVID, SeriesOriginalID: deadNum,
+					SeriesName: "M1 Series", ParentIndexNumber: 1, IndexNumber: 1, Played: true, LastPlayed: 1700000000000,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				_ = staleTestDoReq(t, handler, http.MethodGet, "/Shows/NextUp?SeriesId="+seriesVID, nil, token, "d")
+				got := app.IDStore.ResolveVirtualID(seriesVID)
+				if got == nil || got.OriginalID != deadNum {
+					t.Fatalf("%s must not delete dead series ID, got %+v", tc.name, got)
+				}
+			})
+		})
+	}
+}
+
+// M5: Session-only Sessions/Playing/Progress (omitting MediaSourceId) routes ItemId to secondary original ID.
+func TestStaleSameServerPhase3M5SessionOnlyProgressSecondaryVersion(t *testing.T) {
+	const (
+		deadNum  = "77001"
+		liveUUID = "77000000-1111-2222-3333-444444444444"
+		liveMS   = "ms-m5-sec"
+		tmdb     = "787001"
+	)
+	var progressMu sync.Mutex
+	var gotItemID string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+		case r.URL.Path == "/Users/u1/Items/"+deadNum:
+			w.WriteHeader(http.StatusInternalServerError)
+		case r.URL.Path == "/Users/u1/Items/"+liveUUID:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id": liveUUID, "Type": "Movie", "Name": "M5 Secondary",
+				"ProductionYear": 2024, "ProviderIds": map[string]any{"Tmdb": tmdb},
+				"RunTimeTicks": int64(1000),
+				"MediaSources": []any{map[string]any{"Id": liveMS, "Container": "mp4", "Protocol": "File", "RunTimeTicks": int64(1000)}},
+			})
+		case r.URL.Path == "/Items/"+liveUUID+"/PlaybackInfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"PlaySessionId": "ps-m5-sec",
+				"MediaSources":  []any{map[string]any{"Id": liveMS, "Container": "mp4", "Protocol": "File", "RunTimeTicks": int64(1000)}},
+			})
+		case r.URL.Path == "/Sessions/Playing/Progress":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			progressMu.Lock()
+			gotItemID, _ = body["ItemId"].(string)
+			progressMu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+		token := createRegularUser(t, handler)
+		serverID := app.Upstream.Clients()[0].ID
+		vID := seedDeadNumericPrimaryGroup(t, app, serverID, deadNum, liveUUID, liveMS, tmdb, false)
+		vMS, err := app.IDStore.GetMergeMediaSourceID(serverID, liveUUID, liveMS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pb := staleTestDoReq(t, handler, http.MethodPost, "/Items/"+vID+"/PlaybackInfo?MediaSourceId="+vMS, map[string]any{}, token, "dev-m5")
+		if pb.Code != http.StatusOK {
+			t.Fatalf("PlaybackInfo status=%d body=%s", pb.Code, pb.Body.String())
+		}
+		var pbData map[string]any
+		_ = json.Unmarshal(pb.Body.Bytes(), &pbData)
+		psID, _ := pbData["PlaySessionId"].(string)
+		if psID == "" {
+			t.Fatal("missing PlaySessionId")
+		}
+		rr := staleTestDoReq(t, handler, http.MethodPost, "/Sessions/Playing/Progress", map[string]any{
+			"ItemId":        vID,
+			"PlaySessionId": psID,
+			"PositionTicks": 500,
+		}, token, "dev-m5")
+		if rr.Code != http.StatusNoContent {
+			t.Fatalf("Progress status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		progressMu.Lock()
+		actual := gotItemID
+		progressMu.Unlock()
+		if actual != liveUUID {
+			t.Fatalf("upstream Progress ItemId=%q, want secondary %q", actual, liveUUID)
+		}
+	})
+}
+
+// L1: Verify PlaybackInfo failure logs and item detail ID mismatch logs do not leak raw upstream UUIDs.
+func TestStaleSameServerPhase3L1PlaybackAndDetailLogSanitization(t *testing.T) {
+	const (
+		deadUUID  = "l1dead00-1111-2222-3333-444444444444"
+		liveUUID  = "l1live00-5555-6666-7777-888888888888"
+		wrongUUID = "l1wrng00-9999-aaaa-bbbb-cccccccccccc"
+	)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+		case r.URL.Path == "/Items/"+liveUUID+"/PlaybackInfo" || r.URL.Path == "/Items/"+deadUUID+"/PlaybackInfo":
+			w.WriteHeader(http.StatusInternalServerError)
+		case r.URL.Path == "/Items/"+liveUUID || r.URL.Path == "/Users/u1/Items/"+liveUUID:
+			_ = json.NewEncoder(w).Encode(map[string]any{"Id": wrongUUID, "Type": "Movie", "Name": "Mismatch"})
+		case r.URL.Path == "/Items/"+deadUUID || r.URL.Path == "/Users/u1/Items/"+deadUUID:
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+		tok := createRegularUser(t, handler)
+		serverID := app.Upstream.Clients()[0].ID
+		vID := seedDeadNumericPrimaryGroup(t, app, serverID, deadUUID, liveUUID, "ms-l1", "789001", false)
+		_ = staleTestDoReq(t, handler, http.MethodPost, "/Items/"+vID+"/PlaybackInfo", map[string]any{}, tok, "dev-l1")
+		_ = staleTestDoReq(t, handler, http.MethodGet, "/Items/"+vID, nil, tok, "dev-l1")
+		sawPBItem := false
+		sawPB := false
+		sawMismatch := false
+		for _, entry := range app.Logger.Entries(200) {
+			if strings.Contains(entry.Message, "PlaybackInfo: itemId=") {
+				sawPBItem = true
+				if strings.Contains(entry.Message, "originalId=") ||
+					strings.Contains(entry.Message, deadUUID) ||
+					strings.Contains(entry.Message, liveUUID) ||
+					strings.Contains(entry.Message, wrongUUID) {
+					t.Fatalf("PlaybackInfo itemId log leaked raw upstream ID: %s", entry.Message)
+				}
+			}
+			if strings.Contains(entry.Message, "PlaybackInfo: server=") && strings.Contains(entry.Message, "failed:") {
+				sawPB = true
+				if strings.Contains(entry.Message, "originalId=") {
+					t.Fatalf("PlaybackInfo failure log still contains originalId=: %s", entry.Message)
+				}
+			}
+			if strings.Contains(entry.Message, "Item detail ID mismatch:") {
+				sawMismatch = true
+				if strings.Contains(entry.Message, "expected=") ||
+					strings.Contains(entry.Message, "returned=") ||
+					strings.Contains(entry.Message, deadUUID) ||
+					strings.Contains(entry.Message, liveUUID) ||
+					strings.Contains(entry.Message, wrongUUID) {
+					t.Fatalf("Item detail ID mismatch log leaked raw upstream UUID: %s", entry.Message)
+				}
+			}
+		}
+		if !sawPBItem {
+			t.Fatal("expected PlaybackInfo itemId debug log entry")
+		}
+		if !sawPB {
+			t.Fatal("expected PlaybackInfo failure log entry")
+		}
+		if !sawMismatch {
+			t.Fatal("expected Item detail ID mismatch log entry")
+		}
+	})
+}

@@ -62,6 +62,7 @@ type mergeStoredGroup struct {
 	Aliases        []string
 	Proofs         []mergeStoredProof
 	LegacyVersions []mergeLegacyVersions
+	ServerOrder    []string `json:",omitempty"`
 }
 
 type mergeStoreState struct {
@@ -116,6 +117,7 @@ func cloneMergeGroup(group *mergeStoredGroup) *mergeStoredGroup {
 	}
 	copy.LegacyItems = slices.Clone(group.LegacyItems)
 	copy.Aliases = slices.Clone(group.Aliases)
+	copy.ServerOrder = slices.Clone(group.ServerOrder)
 	if group.Proofs != nil {
 		copy.Proofs = make([]mergeStoredProof, len(group.Proofs))
 		for i, proof := range group.Proofs {
@@ -493,6 +495,40 @@ func (s *IDStore) storedMergeGroupLocked(id string) *mergeStoredGroup {
 }
 
 func mergeGroupInstances(group *mergeStoredGroup) []AdditionalInstance {
+	natural := mergeGroupInstancesNatural(group)
+	if len(natural) == 0 || group == nil || len(group.ServerOrder) == 0 {
+		return natural
+	}
+	buckets := make(map[string][]AdditionalInstance)
+	naturalServers := make([]string, 0)
+	for _, inst := range natural {
+		if _, exists := buckets[inst.ServerID]; !exists {
+			naturalServers = append(naturalServers, inst.ServerID)
+		}
+		buckets[inst.ServerID] = append(buckets[inst.ServerID], inst)
+	}
+	result := make([]AdditionalInstance, 0, len(natural))
+	emitted := make(map[string]bool, len(buckets))
+	for _, server := range group.ServerOrder {
+		if emitted[server] {
+			continue
+		}
+		if items := buckets[server]; len(items) > 0 {
+			emitted[server] = true
+			result = append(result, items...)
+		}
+	}
+	for _, server := range naturalServers {
+		if emitted[server] {
+			continue
+		}
+		emitted[server] = true
+		result = append(result, buckets[server]...)
+	}
+	return result
+}
+
+func mergeGroupInstancesNatural(group *mergeStoredGroup) []AdditionalInstance {
 	if group == nil {
 		return nil
 	}
