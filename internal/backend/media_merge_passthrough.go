@@ -30,7 +30,7 @@ func (a *App) rewriteVersionAwarePayload(r *http.Request, value any, server stri
 			original, _ := typed["Id"].(string)
 			for _, part := range strings.Split(r.URL.Path, "/") {
 				mapped := a.IDStore.ResolveVirtualID(part)
-				if mapped != nil && resolvedOriginalIDForServer(mapped, server) == original {
+				if mapped != nil && resolvedHasOriginalIDForServer(mapped, server, original) {
 					return a.projectMergeItem(typed, server, part, a.clientFacingUserIDFor(r))
 				}
 			}

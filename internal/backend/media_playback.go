@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"path"
@@ -131,10 +132,6 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	if !a.requireServerAccess(w, r, resolved) {
 		return
 	}
-	if err := a.prepareMergePlaybackItem(r, r.PathValue("itemId"), resolved); err != nil {
-		writeMediaSelectionError(w, err)
-		return
-	}
 	query := cloneValues(r.URL.Query())
 	regularUser := isRegularProxyUser(r)
 	body := map[string]any{}
@@ -149,12 +146,24 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	var selected *mediaSourceSelection
 	if sourceID != "" {
 		selected, err = a.selectAuthorizedMediaSource(r, r.PathValue("itemId"), sourceID, resolved)
+		if errors.Is(err, errMediaMappingMissing) {
+			if prepErr := a.prepareMergePlaybackItem(r, r.PathValue("itemId"), resolved); prepErr != nil {
+				writeMediaSelectionError(w, prepErr)
+				return
+			}
+			selected, err = a.selectAuthorizedMediaSource(r, r.PathValue("itemId"), sourceID, resolved)
+		}
 		if err != nil {
 			writeMediaSelectionError(w, err)
 			return
 		}
 		resolved = &routeResolution{OriginalID: selected.ItemOriginalID, ServerID: selected.ServerID, Client: selected.Client}
 		setSelectedMediaSource(query, body, selected)
+	} else {
+		if err := a.prepareMergePlaybackItem(r, r.PathValue("itemId"), resolved); err != nil {
+			writeMediaSelectionError(w, err)
+			return
+		}
 	}
 	instances := a.collectAllowedInstances(reqCtx, resolved)
 	if a.Logger != nil {
@@ -316,12 +325,17 @@ collectPlayback:
 
 	// Preserve deterministic source priority, MediaSource routing, session
 	// ownership and provisional lease handling regardless of network order.
+	staleIDsByServer := map[string][]string{}
+	liveIDByServer := map[string]string{}
 	for i, inst := range instances {
 		if !requests[i].allowed || !a.isServerAllowed(reqCtx, inst.ServerID) {
 			continue
 		}
 		payload, err := results[i].payload, results[i].err
 		if err != nil {
+			if isStaleUpstreamItemStatus(err) {
+				staleIDsByServer[inst.ServerID] = appendUniqueString(staleIDsByServer[inst.ServerID], inst.OriginalID)
+			}
 			if a.Logger != nil {
 				a.Logger.Warnf("PlaybackInfo: server=[%s] originalId=%s failed: %s", inst.Client.Name, inst.OriginalID, redactURLInError(err))
 			}
@@ -342,6 +356,9 @@ collectPlayback:
 		filtered := a.mergePlaybackSources(r.PathValue("itemId"), inst.ServerID, inst.OriginalID, asItems(map[string]any{"Items": data["MediaSources"]}), explicitSource)
 		if len(filtered) == 0 {
 			continue
+		}
+		if liveIDByServer[inst.ServerID] == "" {
+			liveIDByServer[inst.ServerID] = inst.OriginalID
 		}
 		data["MediaSources"] = toAnySlice(filtered)
 		instPlaySessionID, _ := data["PlaySessionId"].(string)
@@ -505,6 +522,11 @@ collectPlayback:
 				sanitizeMediaSourcePrivacy(mediaSource)
 			}
 			allMediaSources = append(allMediaSources, mediaSource)
+		}
+	}
+	for serverID, staleIDs := range staleIDsByServer {
+		if liveID := liveIDByServer[serverID]; liveID != "" {
+			a.replaceStaleSameServerInstances(r.PathValue("itemId"), serverID, staleIDs, liveID)
 		}
 	}
 	if base == nil || len(allMediaSources) == 0 {

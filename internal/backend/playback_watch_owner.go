@@ -393,7 +393,7 @@ func (a *App) confirmPlaybackWatchStarted(reqCtx *RequestContext, admission *pla
 	a.watchLifecycleMu.RLock()
 	defer a.watchLifecycleMu.RUnlock()
 	if !a.mediaAccessScopeLocked(reqCtx).allows(session.Source.ServerID) ||
-		a.watchItemOriginalID(admission.SharedKey.ItemID, session.Source.ServerID) != session.Source.OriginalItemID {
+		!a.watchItemHasOriginalID(admission.SharedKey.ItemID, session.Source.ServerID, session.Source.OriginalItemID) {
 		return false
 	}
 	return a.watchPlayback.confirmStarted(admission, session)
@@ -422,9 +422,9 @@ func (a *App) admitPlaybackWatchRequest(r *http.Request, virtualItemID, playSess
 	if reqCtx != nil && reqCtx.ProxyUser != nil && reqCtx.ProxyUser.Role != "admin" {
 		a.watchLifecycleMu.RLock()
 		scope := a.mediaAccessScopeLocked(reqCtx)
-		stableID, originalID := a.watchItemIdentity(virtualItemID, event.Source.ServerID)
-		if scope.allows(event.Source.ServerID) && originalID != "" && originalID == event.Source.OriginalItemID &&
-			(event.Source.MediaSourceID == "" || a.IDStore.MergeMemberAllowed(stableID, event.Source.ServerID, originalID, event.Source.MediaSourceID)) {
+		stableID, _ := a.watchItemIdentity(virtualItemID, event.Source.ServerID)
+		if scope.allows(event.Source.ServerID) && stableID != "" && a.watchItemHasOriginalID(stableID, event.Source.ServerID, event.Source.OriginalItemID) &&
+			(event.Source.MediaSourceID == "" || a.IDStore.MergeMemberAllowed(stableID, event.Source.ServerID, event.Source.OriginalItemID, event.Source.MediaSourceID)) {
 			key := playbackWatchCacheKey{Session: watchSession(reqCtx, event.Source, playSessionID), VirtualItemID: stableID}
 			if a.WatchStore != nil {
 				admission = a.watchPlayback.admit(key, event.Kind)

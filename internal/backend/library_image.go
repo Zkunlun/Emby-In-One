@@ -212,6 +212,20 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 	// A slow secondary must not hold the entire show's season/episode list.
 	// Reuse the bounded parallel aggregator already used by other media lists.
 	instances := a.collectAllowedInstances(reqCtx, resolved)
+	var seasonMapping *ResolvedID
+	if seasonID != "" {
+		seasonMapping = a.IDStore.ResolveVirtualID(seasonID)
+	}
+	type showTaskOutcome struct {
+		serverID   string
+		originalID string
+		stale      bool
+		succeeded  bool
+	}
+	var outcomeMu sync.Mutex
+	outcomes := make([]showTaskOutcome, 0, len(instances))
+	staleSeasonByServer := map[string][]string{}
+	liveSeasonByServer := map[string]string{}
 	tasks := make([]upstreamTask, 0, len(instances))
 	for _, inst := range instances {
 		if !a.isServerAllowed(reqCtx, inst.ServerID) {
@@ -219,23 +233,53 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 		}
 		query := cloneValues(queryTemplate)
 		query.Set("UserId", inst.Client.clientUserID())
+		var seasonCandidates []string
 		if seasonID != "" {
-			raw := resolvedOriginalIDForServer(a.IDStore.ResolveVirtualID(seasonID), inst.ServerID)
-			if raw == "" {
+			seasonCandidates = resolvedOriginalIDsForServer(seasonMapping, inst.ServerID)
+			if len(seasonCandidates) == 0 {
 				continue
 			}
 			query.Del("seasonId")
 			query.Del("seasonid")
-			query.Set("SeasonId", raw)
 		}
+		taskIdx := len(tasks)
+		outcomes = append(outcomes, showTaskOutcome{serverID: inst.ServerID, originalID: inst.OriginalID})
 		current := inst
 		queryCopy := query
+		seasonsCopy := seasonCandidates
 		tasks = append(tasks, upstreamTask{
-			index: len(tasks),
+			index: taskIdx,
 			fn: func(ctx context.Context) upstreamItemsResult {
-				payload, err := current.Client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet,
-					"/Shows/"+current.OriginalID+"/"+endpoint, queryCopy, nil)
+				var payload any
+				var err error
+				var staleSeasons []string
+				winningSeason := ""
+				if len(seasonsCopy) > 0 {
+					for _, candidateSeason := range seasonsCopy {
+						attemptQuery := cloneValues(queryCopy)
+						attemptQuery.Set("SeasonId", candidateSeason)
+						payload, err = current.Client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet,
+							"/Shows/"+current.OriginalID+"/"+endpoint, attemptQuery, nil)
+						if err == nil {
+							winningSeason = candidateSeason
+							break
+						}
+						if isStaleUpstreamItemStatus(err) {
+							staleSeasons = appendUniqueString(staleSeasons, candidateSeason)
+							continue
+						}
+						break
+					}
+				} else {
+					payload, err = current.Client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet,
+						"/Shows/"+current.OriginalID+"/"+endpoint, queryCopy, nil)
+				}
 				if err != nil {
+					if isStaleUpstreamItemStatus(err) {
+						outcomeMu.Lock()
+						outcomes[taskIdx].stale = true
+						outcomeMu.Unlock()
+					}
 					return upstreamItemsResult{Err: err}
 				}
 				if !a.isServerAllowed(reqCtx, current.ServerID) {
@@ -250,6 +294,17 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 					a.logMergeHTTPError(err)
 					return upstreamItemsResult{Err: err}
 				}
+				outcomeMu.Lock()
+				outcomes[taskIdx].succeeded = true
+				if winningSeason != "" && len(staleSeasons) > 0 {
+					for _, staleS := range staleSeasons {
+						staleSeasonByServer[current.ServerID] = appendUniqueString(staleSeasonByServer[current.ServerID], staleS)
+					}
+					if liveSeasonByServer[current.ServerID] == "" {
+						liveSeasonByServer[current.ServerID] = winningSeason
+					}
+				}
+				outcomeMu.Unlock()
 				items := asItems(payload)
 				for _, item := range items {
 					if _, exists := item["Type"]; !exists {
@@ -269,6 +324,50 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 		globalTimeout:   time.Duration(cfg.Timeouts.Global) * time.Millisecond,
 		graceAfterItems: true,
 	}, tasks)
+	outcomeMu.Lock()
+	succeededServers := make(map[string]bool)
+	liveSeriesByServer := make(map[string]string)
+	staleSeriesByServer := make(map[string][]string)
+	for _, out := range outcomes {
+		if out.succeeded {
+			succeededServers[out.serverID] = true
+			if liveSeriesByServer[out.serverID] == "" {
+				liveSeriesByServer[out.serverID] = out.originalID
+			}
+		} else if out.stale {
+			staleSeriesByServer[out.serverID] = appendUniqueString(staleSeriesByServer[out.serverID], out.originalID)
+		}
+	}
+	ignoredStaleTasks := 0
+	for _, out := range outcomes {
+		if !out.succeeded && out.stale && succeededServers[out.serverID] {
+			ignoredStaleTasks++
+		}
+	}
+	seasonReplacements := make([]struct {
+		serverID string
+		staleIDs []string
+		liveID   string
+	}, 0, len(staleSeasonByServer))
+	for serverID, staleIDs := range staleSeasonByServer {
+		if liveID := liveSeasonByServer[serverID]; liveID != "" && len(staleIDs) > 0 {
+			seasonReplacements = append(seasonReplacements, struct {
+				serverID string
+				staleIDs []string
+				liveID   string
+			}{serverID: serverID, staleIDs: append([]string(nil), staleIDs...), liveID: liveID})
+		}
+	}
+	outcomeMu.Unlock()
+	seriesID := r.PathValue("seriesId")
+	for serverID, staleIDs := range staleSeriesByServer {
+		if liveID := liveSeriesByServer[serverID]; liveID != "" {
+			a.replaceStaleSameServerInstances(seriesID, serverID, staleIDs, liveID)
+		}
+	}
+	for _, pair := range seasonReplacements {
+		a.replaceStaleSameServerInstances(seasonID, pair.serverID, pair.staleIDs, pair.liveID)
+	}
 	hasItems := false
 	for _, result := range results {
 		if len(result.Items) > 0 {
@@ -277,8 +376,10 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 		}
 	}
 	// If every received response was empty but one or more requested sources
-	// failed/timed out, the aggregate is unknown, not an empty series.
-	if len(tasks) > 0 && (len(results) == 0 || (!hasItems && len(results) < len(tasks))) {
+	// failed/timed out (excluding confirmed stale 400/404 IDs on a server that
+	// returned HTTP 200 on a sibling ID), the aggregate is unknown, not empty.
+	effectiveTasks := len(tasks) - ignoredStaleTasks
+	if len(tasks) > 0 && (len(results) == 0 || (!hasItems && len(results) < effectiveTasks)) {
 		if r.Context().Err() == nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream shows collection incomplete"})
 		}

@@ -245,7 +245,7 @@ func (a *App) ensureWatchRecordMetadata(r *http.Request, reqCtx *RequestContext,
 	virtualItemID = a.IDStore.CanonicalMergeID(virtualItemID)
 	seed.VirtualItemID = virtualItemID
 	if !a.mediaAccessScopeLocked(reqCtx).allows(resolved.ServerID) ||
-		a.watchItemOriginalID(virtualItemID, resolved.ServerID) != resolved.OriginalID {
+		!a.watchItemHasOriginalID(virtualItemID, resolved.ServerID, resolved.OriginalID) {
 		return fmt.Errorf("watch metadata authorization changed")
 	}
 	if err := a.WatchStore.SeedMergeState(seed.ProxyUserID, virtualItemID); err != nil {

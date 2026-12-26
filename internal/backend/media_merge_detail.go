@@ -2,9 +2,11 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -46,11 +48,14 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 	}
 	var selected *mediaSourceSelection
 	if sourceID != "" {
-		if err := a.prepareMergePlaybackItem(r, id, resolved); err != nil {
-			writeMediaSelectionError(w, err)
-			return
-		}
 		selected, err = a.selectAuthorizedMediaSource(r, id, sourceID, resolved)
+		if errors.Is(err, errMediaMappingMissing) {
+			if prepErr := a.prepareMergePlaybackItem(r, id, resolved); prepErr != nil {
+				writeMediaSelectionError(w, prepErr)
+				return
+			}
+			selected, err = a.selectAuthorizedMediaSource(r, id, sourceID, resolved)
+		}
 		if err != nil {
 			writeMediaSelectionError(w, err)
 			return
@@ -62,6 +67,9 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
+	var staleMu sync.Mutex
+	staleIDsByServer := map[string][]string{}
+	liveIDByServer := map[string]string{}
 	fetch := func(batch []seriesInstance) []upstreamItemsResult {
 		tasks := make([]upstreamTask, len(batch))
 		for i, inst := range batch {
@@ -85,6 +93,11 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 				}
 				payload, err := instance.Client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, endpoint, query, nil)
 				if err != nil {
+					if isStaleUpstreamItemStatus(err) {
+						staleMu.Lock()
+						staleIDsByServer[instance.ServerID] = appendUniqueString(staleIDsByServer[instance.ServerID], instance.OriginalID)
+						staleMu.Unlock()
+					}
 					return upstreamItemsResult{Err: err}
 				}
 				data, valid := payload.(map[string]any)
@@ -137,6 +150,11 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 				a.logMergeHTTPError(err)
 				continue
 			}
+			staleMu.Lock()
+			if liveIDByServer[result.ServerID] == "" {
+				liveIDByServer[result.ServerID] = original
+			}
+			staleMu.Unlock()
 			results = append(results, result)
 		}
 		if selected != nil {
@@ -152,6 +170,25 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 				pending = append(pending, inst)
 			}
 		}
+	}
+	staleMu.Lock()
+	replacePairs := make([]struct {
+		serverID string
+		staleIDs []string
+		liveID   string
+	}, 0, len(staleIDsByServer))
+	for serverID, staleIDs := range staleIDsByServer {
+		if liveID := liveIDByServer[serverID]; liveID != "" && len(staleIDs) > 0 {
+			replacePairs = append(replacePairs, struct {
+				serverID string
+				staleIDs []string
+				liveID   string
+			}{serverID: serverID, staleIDs: append([]string(nil), staleIDs...), liveID: liveID})
+		}
+	}
+	staleMu.Unlock()
+	for _, pair := range replacePairs {
+		a.replaceStaleSameServerInstances(id, pair.serverID, pair.staleIDs, pair.liveID)
 	}
 	order := make(map[string]int, len(cfg.Upstream))
 	for rank, server := range cfg.Upstream {
@@ -242,10 +279,14 @@ func (a *App) prepareMergePlaybackItem(r *http.Request, id string, resolved *rou
 	if group == nil || group.MediaType == "" || (group.MediaType != "Movie" && group.MediaType != "Episode") {
 		return nil
 	}
+	reqCtx := requestContextFrom(r.Context())
+	instances := a.collectAllowedInstances(reqCtx, resolved)
 	if group.Policy == mergePolicyWork {
-		for _, member := range group.Members {
-			if member.Ref.ServerID == resolved.ServerID && member.Ref.ItemID == resolved.OriginalID && member.Ref.MediaSourceID != "" {
-				return nil
+		for _, inst := range instances {
+			for _, member := range group.Members {
+				if member.Ref.ServerID == inst.ServerID && member.Ref.ItemID == inst.OriginalID && member.Ref.MediaSourceID != "" {
+					return nil
+				}
 			}
 		}
 	}
@@ -255,27 +296,59 @@ func (a *App) prepareMergePlaybackItem(r *http.Request, id string, resolved *rou
 	requestMergeFields(query)
 	// Single-item detail has no Fields Query parameter.
 	query.Del("Fields")
-	payload, err := resolved.Client.RequestJSON(r.Context(), requestContextFrom(r.Context()), a.Identity, http.MethodGet,
-		"/Users/"+resolved.Client.clientUserID()+"/Items/"+resolved.OriginalID, query, nil)
-	if err != nil {
-		return errMediaSourceUnavailable
+	staleIDsByServer := map[string][]string{}
+	for _, inst := range instances {
+		if !a.isServerAllowed(reqCtx, inst.ServerID) {
+			continue
+		}
+		payload, err := inst.Client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet,
+			"/Users/"+inst.Client.clientUserID()+"/Items/"+inst.OriginalID, query, nil)
+		if err != nil {
+			if isStaleUpstreamItemStatus(err) {
+				staleIDsByServer[inst.ServerID] = appendUniqueString(staleIDsByServer[inst.ServerID], inst.OriginalID)
+			}
+			continue
+		}
+		data, ok := payload.(map[string]any)
+		if !ok {
+			continue
+		}
+		if err := a.observeMergeDetail(reqCtx, id, inst.ServerID, inst.OriginalID, data, true); err != nil {
+			continue
+		}
+		if staleIDs := staleIDsByServer[inst.ServerID]; len(staleIDs) > 0 {
+			a.replaceStaleSameServerInstances(id, inst.ServerID, staleIDs, inst.OriginalID)
+		}
+		updated, err := a.resolveAuthorizedRouteID(reqCtx, id)
+		if err == nil && updated != nil {
+			if updated.ServerID == inst.ServerID && updated.OriginalID != inst.OriginalID {
+				remaining := make([]AdditionalInstance, 0, len(updated.OtherInstances)+1)
+				remaining = append(remaining, AdditionalInstance{OriginalID: updated.OriginalID, ServerID: updated.ServerID})
+				for _, other := range updated.OtherInstances {
+					if other.ServerID == inst.ServerID && other.OriginalID == inst.OriginalID {
+						continue
+					}
+					remaining = append(remaining, other)
+				}
+				*resolved = routeResolution{
+					OriginalID:     inst.OriginalID,
+					ServerID:       inst.ServerID,
+					Client:         inst.Client,
+					OtherInstances: remaining,
+				}
+			} else {
+				*resolved = *updated
+			}
+			return nil
+		}
+		if a.isServerAllowed(reqCtx, inst.ServerID) {
+			resolved.OriginalID = inst.OriginalID
+			resolved.ServerID = inst.ServerID
+			resolved.Client = inst.Client
+			return nil
+		}
 	}
-	data, ok := payload.(map[string]any)
-	if !ok {
-		return errMediaMappingMissing
-	}
-	if err := a.observeMergeDetail(requestContextFrom(r.Context()), id, resolved.ServerID, resolved.OriginalID, data, true); err != nil {
-		return err
-	}
-	updated, err := a.resolveAuthorizedRouteID(requestContextFrom(r.Context()), id)
-	if err != nil {
-		return err
-	}
-	if updated == nil {
-		return errMediaMappingMissing
-	}
-	*resolved = *updated
-	return nil
+	return errMediaSourceUnavailable
 }
 
 // PlaybackInfo may reveal additional versions after an earlier partial list.

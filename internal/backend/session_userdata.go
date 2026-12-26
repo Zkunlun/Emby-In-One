@@ -68,6 +68,43 @@ func resolvedOriginalIDForServer(resolved *ResolvedID, serverID string) string {
 	return "" // No instance on this source: never forward another source's raw ID.
 }
 
+func resolvedOriginalIDsForServer(resolved *ResolvedID, serverID string) []string {
+	if resolved == nil {
+		return nil
+	}
+	if serverID == "" {
+		if resolved.OriginalID == "" {
+			return nil
+		}
+		return []string{resolved.OriginalID}
+	}
+	var ids []string
+	if resolved.ServerID == serverID && resolved.OriginalID != "" {
+		ids = append(ids, resolved.OriginalID)
+	}
+	for _, other := range resolved.OtherInstances {
+		if other.ServerID == serverID && other.OriginalID != "" && !containsString(ids, other.OriginalID) {
+			ids = append(ids, other.OriginalID)
+		}
+	}
+	return ids
+}
+
+func resolvedHasOriginalIDForServer(resolved *ResolvedID, serverID, originalID string) bool {
+	if resolved == nil || serverID == "" || originalID == "" {
+		return false
+	}
+	if resolved.ServerID == serverID && resolved.OriginalID == originalID {
+		return true
+	}
+	for _, other := range resolved.OtherInstances {
+		if other.ServerID == serverID && other.OriginalID == originalID {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) translateSessionBodyIDs(reqCtx *RequestContext, body map[string]any) (string, bool) {
 	rawItemID, _ := body["ItemId"].(string)
 	rawMediaSourceID, _ := body["MediaSourceId"].(string)
@@ -168,7 +205,17 @@ func (a *App) translateSessionBodyIDs(reqCtx *RequestContext, body map[string]an
 	if rawMediaSourceID != "" {
 		if media == nil {
 			var known bool
-			virtualSourceID, media, known = a.IDStore.ResolveMergeMediaSourceForItem(rawMediaSourceID, serverID, originalItemID)
+			for _, candidateOrigID := range resolvedOriginalIDsForServer(item, serverID) {
+				if vID, m, ok := a.IDStore.ResolveMergeMediaSourceForItem(rawMediaSourceID, serverID, candidateOrigID); ok {
+					virtualSourceID, media, known = vID, m, true
+					if m.MediaItemID != "" {
+						originalItemID = m.MediaItemID
+					} else {
+						originalItemID = candidateOrigID
+					}
+					break
+				}
+			}
 			if !known {
 				return "", false
 			}
@@ -246,7 +293,7 @@ func (a *App) enrichWatchProgressMetadata(r *http.Request, reqCtx *RequestContex
 	}
 	a.watchLifecycleMu.RLock()
 	defer a.watchLifecycleMu.RUnlock()
-	if !a.mediaAccessScopeLocked(reqCtx).allows(serverID) || a.watchItemOriginalID(p.VirtualItemID, serverID) != originalItemID {
+	if !a.mediaAccessScopeLocked(reqCtx).allows(serverID) || !a.watchItemHasOriginalID(p.VirtualItemID, serverID, originalItemID) {
 		return
 	}
 	a.populateWatchProgressMetadata(p, item, serverID)

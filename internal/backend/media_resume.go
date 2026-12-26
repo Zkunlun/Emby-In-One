@@ -110,27 +110,38 @@ func (a *App) handleLocalResume(w http.ResponseWriter, r *http.Request, reqCtx *
 // When a recorded server is offline, items are remapped to an online OtherInstance via IDStore.
 func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []WatchProgress) ([]map[string]any, bool) {
 
-	// Group by server ID, remapping offline servers to online alternatives
+	// Group by server ID, collecting ALL authorized online original IDs per server
+	// so merged UUID siblings are fetched and matched, while keeping ordered
+	// candidates per item for cross-server fallback.
 	type serverGroup struct {
 		originalIDs []string
-		watchItems  []WatchProgress
+		seenIDs     map[string]bool
 	}
 	groups := map[string]*serverGroup{}
+	itemCandidates := make([][]seriesInstance, len(items))
 	for i := range items {
 		resolved, err := a.resolveAuthorizedRouteID(reqCtx, items[i].VirtualItemID)
 		if err != nil || resolved == nil {
 			continue // all instances offline
 		}
-		serverID, originalID := resolved.ServerID, resolved.OriginalID
-		items[i].ServerID = serverID
-		items[i].OriginalItemID = originalID
-		g, exists := groups[serverID]
-		if !exists {
-			g = &serverGroup{}
-			groups[serverID] = g
+		instances := a.collectAllowedInstances(reqCtx, resolved)
+		if len(instances) == 0 {
+			continue
 		}
-		g.originalIDs = append(g.originalIDs, originalID)
-		g.watchItems = append(g.watchItems, items[i])
+		itemCandidates[i] = instances
+		items[i].ServerID = instances[0].ServerID
+		items[i].OriginalItemID = instances[0].OriginalID
+		for _, inst := range instances {
+			g, exists := groups[inst.ServerID]
+			if !exists {
+				g = &serverGroup{seenIDs: map[string]bool{}}
+				groups[inst.ServerID] = g
+			}
+			if !g.seenIDs[inst.OriginalID] {
+				g.seenIDs[inst.OriginalID] = true
+				g.originalIDs = append(g.originalIDs, inst.OriginalID)
+			}
+		}
 	}
 
 	// Fetch metadata per server (all groups now point to online servers)
@@ -172,30 +183,49 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 	// Build result in original order, then run the same local UserData normalizer
 	// used by every other media response so percentage/history fields cannot leak.
 	var result []map[string]any
-	for _, wp := range items {
-		if !a.isServerAllowed(reqCtx, wp.ServerID) {
+	for i, wp := range items {
+		candidates := itemCandidates[i]
+		if len(candidates) == 0 {
 			continue
 		}
-		key := resumeMetadataKey{serverID: wp.ServerID, originalID: wp.OriginalItemID}
-		matchedOrigID := wp.OriginalItemID
-		item, ok := fetched[key]
-		if !ok && a.IDStore != nil {
-			if sibID, sibItem, sibOK := findFetchedSameServerSibling(a.IDStore, wp.VirtualItemID, wp.ServerID, wp.OriginalItemID, fetched); sibOK {
-				matchedOrigID = sibID
-				key = resumeMetadataKey{serverID: wp.ServerID, originalID: sibID}
-				item = sibItem
+		matchedServerID := ""
+		matchedOrigID := ""
+		var item map[string]any
+		var key resumeMetadataKey
+		ok := false
+		for _, cand := range candidates {
+			if !a.isServerAllowed(reqCtx, cand.ServerID) {
+				continue
+			}
+			candKey := resumeMetadataKey{serverID: cand.ServerID, originalID: cand.OriginalID}
+			if foundItem, found := fetched[candKey]; found {
+				matchedServerID = cand.ServerID
+				matchedOrigID = cand.OriginalID
+				key = candKey
+				item = foundItem
 				ok = true
+				break
+			}
+			if a.IDStore != nil {
+				if sibID, sibItem, sibOK := findFetchedSameServerSibling(a.IDStore, wp.VirtualItemID, cand.ServerID, cand.OriginalID, fetched); sibOK {
+					matchedServerID = cand.ServerID
+					matchedOrigID = sibID
+					key = resumeMetadataKey{serverID: cand.ServerID, originalID: sibID}
+					item = sibItem
+					ok = true
+					break
+				}
 			}
 		}
-		if !ok {
+		if !ok || !a.isServerAllowed(reqCtx, matchedServerID) {
 			continue
 		}
 		item = deepCloneMap(item)
-		if err := a.observeMergeDetail(reqCtx, wp.VirtualItemID, wp.ServerID, matchedOrigID, item, fetchedFull[key]); err != nil {
+		if err := a.observeMergeDetail(reqCtx, wp.VirtualItemID, matchedServerID, matchedOrigID, item, fetchedFull[key]); err != nil {
 			a.logMergeHTTPError(err)
 			continue
 		}
-		item = a.projectMergeItem(item, wp.ServerID, a.IDStore.CanonicalMergeID(wp.VirtualItemID), a.clientFacingUserIDFor(r))
+		item = a.projectMergeItem(item, matchedServerID, a.IDStore.CanonicalMergeID(wp.VirtualItemID), a.clientFacingUserIDFor(r))
 		if item == nil {
 			continue
 		}

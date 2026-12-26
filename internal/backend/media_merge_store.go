@@ -500,6 +500,51 @@ func mergeGroupInstances(group *mergeStoredGroup) []AdditionalInstance {
 	if total == 0 {
 		return nil
 	}
+	if len(group.LegacyItems) > 0 && len(group.Members) > 0 {
+		legacySet := make(map[AdditionalInstance]struct{}, len(group.LegacyItems))
+		for _, item := range group.LegacyItems {
+			legacySet[item] = struct{}{}
+		}
+		membersByServer := make(map[string][]AdditionalInstance)
+		memberSeen := make(map[AdditionalInstance]struct{}, len(group.Members))
+		for _, member := range group.Members {
+			inst := AdditionalInstance{OriginalID: member.Ref.ItemID, ServerID: member.Ref.ServerID}
+			if _, ok := legacySet[inst]; ok {
+				continue
+			}
+			if _, dup := memberSeen[inst]; dup {
+				continue
+			}
+			memberSeen[inst] = struct{}{}
+			membersByServer[inst.ServerID] = append(membersByServer[inst.ServerID], inst)
+		}
+		result := make([]AdditionalInstance, 0, total)
+		seen := make(map[AdditionalInstance]struct{}, total)
+		promotedServer := make(map[string]bool, len(membersByServer))
+		for _, item := range group.LegacyItems {
+			if !promotedServer[item.ServerID] {
+				promotedServer[item.ServerID] = true
+				for _, newer := range membersByServer[item.ServerID] {
+					if _, dup := seen[newer]; !dup {
+						seen[newer] = struct{}{}
+						result = append(result, newer)
+					}
+				}
+			}
+			if _, dup := seen[item]; !dup {
+				seen[item] = struct{}{}
+				result = append(result, item)
+			}
+		}
+		for _, member := range group.Members {
+			inst := AdditionalInstance{OriginalID: member.Ref.ItemID, ServerID: member.Ref.ServerID}
+			if _, dup := seen[inst]; !dup {
+				seen[inst] = struct{}{}
+				result = append(result, inst)
+			}
+		}
+		return result
+	}
 	result := make([]AdditionalInstance, 0, total)
 	if total > 8 {
 		seen := make(map[AdditionalInstance]struct{}, total)

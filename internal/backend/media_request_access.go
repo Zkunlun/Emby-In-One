@@ -157,8 +157,12 @@ func (a *App) selectAuthorizedMediaSource(r *http.Request, virtualItemID, source
 			serverID = preferred.ServerID
 		}
 		var ok bool
-		originalItem := resolvedOriginalIDForServer(a.IDStore.ResolveVirtualID(virtualItemID), serverID)
-		virtualSourceID, mapped, ok = a.IDStore.ResolveMergeMediaSourceForItem(sourceID, serverID, originalItem)
+		for _, candidateOrig := range resolvedOriginalIDsForServer(a.IDStore.ResolveVirtualID(virtualItemID), serverID) {
+			if vID, m, matched := a.IDStore.ResolveMergeMediaSourceForItem(sourceID, serverID, candidateOrig); matched {
+				virtualSourceID, mapped, ok = vID, m, true
+				break
+			}
+		}
 		if !ok {
 			return nil, errMediaMappingMissing
 		}
@@ -171,9 +175,21 @@ func (a *App) selectAuthorizedMediaSource(r *http.Request, virtualItemID, source
 	itemOriginalID := resolvedOriginalIDForServer(item, serverID)
 	if mapped.MediaItemID != "" {
 		itemOriginalID = mapped.MediaItemID
-	}
-	if !a.IDStore.MergeMemberAllowed(virtualItemID, serverID, itemOriginalID, mapped.OriginalID) {
-		return nil, errMediaMappingMissing
+		if !a.IDStore.MergeMemberAllowed(virtualItemID, serverID, itemOriginalID, mapped.OriginalID) {
+			return nil, errMediaMappingMissing
+		}
+	} else {
+		matchedOrig := ""
+		for _, candidateOrig := range resolvedOriginalIDsForServer(item, serverID) {
+			if a.IDStore.MergeMemberAllowed(virtualItemID, serverID, candidateOrig, mapped.OriginalID) {
+				matchedOrig = candidateOrig
+				break
+			}
+		}
+		if matchedOrig == "" {
+			return nil, errMediaMappingMissing
+		}
+		itemOriginalID = matchedOrig
 	}
 	if itemOriginalID == "" {
 		return nil, errMediaMappingMissing

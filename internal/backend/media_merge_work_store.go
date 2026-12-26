@@ -179,13 +179,50 @@ func (s *IDStore) mergeObservedItemsLocked(candidates []mergeCandidate, observat
 		group.Aliases = append(group.Aliases, other.Aliases...)
 		absorbed = append(absorbed, owner)
 	}
+	existingItems := make(map[mergeItemKey]bool, len(group.Members))
+	for _, member := range group.Members {
+		existingItems[mergeItemKey{member.Ref.ServerID, member.Ref.ItemID}] = true
+	}
+	promotedByServer := map[string][]mergeStoredMember{}
+	var promotedOrder []string
+	var appended []mergeStoredMember
 	for _, members := range observations {
 		for _, member := range members {
-			if !mergeGroupHasMember(group, mergeRefKey(member.Ref)) {
-				group.Members = append(group.Members, member)
+			if mergeGroupHasMember(group, mergeRefKey(member.Ref)) {
+				continue
+			}
+			if len(existingItems) > 0 && !existingItems[mergeItemKey{member.Ref.ServerID, member.Ref.ItemID}] {
+				if _, seen := promotedByServer[member.Ref.ServerID]; !seen {
+					promotedOrder = append(promotedOrder, member.Ref.ServerID)
+				}
+				promotedByServer[member.Ref.ServerID] = append(promotedByServer[member.Ref.ServerID], member)
+			} else {
+				appended = append(appended, member)
 			}
 		}
 	}
+	if len(promotedOrder) > 0 {
+		for _, serverID := range promotedOrder {
+			promoted := promotedByServer[serverID]
+			insertAt := -1
+			for i, existing := range group.Members {
+				if existing.Ref.ServerID == serverID {
+					insertAt = i
+					break
+				}
+			}
+			if insertAt < 0 {
+				group.Members = append(group.Members, promoted...)
+				continue
+			}
+			next := make([]mergeStoredMember, 0, len(group.Members)+len(promoted))
+			next = append(next, group.Members[:insertAt]...)
+			next = append(next, promoted...)
+			next = append(next, group.Members[insertAt:]...)
+			group.Members = next
+		}
+	}
+	group.Members = append(group.Members, appended...)
 	if proof != nil {
 		group.Proofs = append(group.Proofs, *proof)
 	}

@@ -44,6 +44,25 @@ func (a *App) watchItemOriginalID(itemID, serverID string) string {
 	return originalID
 }
 
+func (a *App) watchItemHasOriginalID(itemID, serverID, originalID string) bool {
+	if a.IDStore == nil || itemID == "" || serverID == "" || originalID == "" {
+		return false
+	}
+	if resolved := a.IDStore.ResolveVirtualID(itemID); resolved != nil {
+		return resolvedHasOriginalIDForServer(resolved, serverID, originalID)
+	}
+	if _, resolved, ok := a.IDStore.ResolveOriginalIDForServer(itemID, serverID); ok && resolved != nil {
+		if resolvedHasOriginalIDForServer(resolved, serverID, originalID) {
+			return true
+		}
+	}
+	groups := a.IDStore.MergeGroupsForItem(serverID, itemID)
+	if len(groups) == 1 {
+		return resolvedHasOriginalIDForServer(a.IDStore.ResolveVirtualID(groups[0]), serverID, originalID)
+	}
+	return false
+}
+
 // The event has already passed its route's upstream-success/terminal gate.
 // Its source is the actual translated source, never a newly guessed upstream.
 func (a *App) recordPlaybackWatchEvent(r *http.Request, virtualItemID, playSessionID string, event playbackWatchEvent) {
@@ -121,9 +140,8 @@ func (a *App) recordPlaybackWatchEvent(r *http.Request, virtualItemID, playSessi
 	// Phase4 management takes the write side of this gate before publishing changes.
 	a.watchLifecycleMu.RLock()
 	scope := a.mediaAccessScopeLocked(reqCtx)
-	_, originalID := a.watchItemIdentity(virtualItemID, event.Source.ServerID)
 	var err error
-	if scope.allows(event.Source.ServerID) && originalID == event.Source.OriginalItemID && a.IDStore.MergeMemberAllowed(virtualItemID, event.Source.ServerID, originalID, event.Source.MediaSourceID) {
+	if scope.allows(event.Source.ServerID) && a.watchItemHasOriginalID(virtualItemID, event.Source.ServerID, event.Source.OriginalItemID) && a.IDStore.MergeMemberAllowed(virtualItemID, event.Source.ServerID, event.Source.OriginalItemID, event.Source.MediaSourceID) {
 		if metadata.SeriesVirtualID != "" {
 			if canon := a.IDStore.CanonicalMergeID(metadata.SeriesVirtualID); canon != "" {
 				metadata.SeriesVirtualID = canon
@@ -178,7 +196,7 @@ func (a *App) fetchPlaybackWatchMetadata(r *http.Request, reqCtx *RequestContext
 	a.watchLifecycleMu.RLock()
 	defer a.watchLifecycleMu.RUnlock()
 	if !a.mediaAccessScopeLocked(reqCtx).allows(source.ServerID) ||
-		a.watchItemOriginalID(metadata.VirtualItemID, source.ServerID) != source.OriginalItemID {
+		!a.watchItemHasOriginalID(metadata.VirtualItemID, source.ServerID, source.OriginalItemID) {
 		return empty, false, false
 	}
 	a.populateWatchProgressMetadata(metadata, item, source.ServerID)
@@ -224,7 +242,7 @@ func (a *App) rememberPlaybackInfoWatch(reqCtx *RequestContext, virtualItemID, s
 	}
 	a.watchLifecycleMu.RLock()
 	defer a.watchLifecycleMu.RUnlock()
-	if !a.mediaAccessScopeLocked(reqCtx).allows(serverID) || a.watchItemOriginalID(virtualItemID, serverID) != originalItemID {
+	if !a.mediaAccessScopeLocked(reqCtx).allows(serverID) || !a.watchItemHasOriginalID(virtualItemID, serverID, originalItemID) {
 		return
 	}
 	virtualItemID = a.IDStore.CanonicalMergeID(virtualItemID)
