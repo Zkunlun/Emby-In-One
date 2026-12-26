@@ -1,5 +1,34 @@
 # Emby-In-One 更新日志
 
+## V1.6.0
+
+发布日期：以 GitHub Release 页面为准（V1.6.0）
+
+> 新增每用户可配置继续播放自动清理（`resumeRetentionDays`），支持读时零写入过滤与后台分批索引清理并保留已看与收藏历史；同时新增同服失效旧 ID 自动回退与两阶段 ID 覆盖机制，解决上游切换 ID 规则（如纯数字迁移 UUID）后引发的 `PlaybackInfo` / 播放 `502` 与映射失效问题。
+
+### 每用户继续播放自动清理（Resume Retention）
+
+- **用户级配置与管理后台 UI**：
+  - `users` 表启动时幂等迁移新增 `resume_retention_days` 列（`0` = 不限，`1–3650` 天），管理后台「用户管理」新增 `续播保留` 列与编辑抽屉开关/数值输入（沿用严格 CSP、支持 `1–3650` 校验及重复提交错误提示自动滚入可视区）。
+  - 管理员账号继续播放由上游服务端维护、不受本地保留策略影响；仅修改普通用户的保留天数不会递增 `auth_revision`，不会吊销现有客户端登录态。
+- **读时零写入过滤**：
+  - `GetVisibleResumableItems`、`visibleResumeRows`、`GetVisibleNextUpSeries`、`GetVisibleNextUpForSeries`、`readVisibleWatchSQL` 与 `GetVisibleProgressBatch` 均在读时按用户保留截止线过滤超期续播（零写库，保留 `played`、`is_favorite` 与 `last_played` 状态）。
+- **后台分批索引清理（Option A）**：
+  - 复用现有 30 分钟维护周期，并在收紧保留阈值（`0 -> N` 或调小天数）时即时异步触发；每批处理 200 行（每用户每轮上限 10 批并附带独立兜底清扫），全部查询命中现有索引或主键（零全表扫描）。
+  - 纯超期续播记录执行删除（若在规范合并组内覆盖或平齐较旧同组记录，则改为清零进度以防历史旧状态复活）；已看或收藏的超期记录仅清零 `position_ticks` 与 `hidden_from_resume`，不改写 `updated_at` 排序优先级。
+  - 每批前均在生命周期读锁下实时复核用户最新保留策略（在线调宽/关闭立即生效）；停机 `Close()` 取消并等待维护协程安全退出后关闭 SQLite。
+
+### 同服失效旧 ID 自动回退与两阶段 ID 覆盖机制
+
+- **Phase A（同服新 ID 优先与跨服顺序保护）**：
+  - 合并组在保留合法多版本与既有跨服 `ServerOrder` 优先级的前提下，让同服新观测 ID 优先于历史旧 ID 参与主路由，降低失效旧 ID 抢占导致的播放失败概率；不污染 `LegacyItems` 历史成员关系。
+- **Phase B（严格确认后原子覆盖）**：
+  - 仅在旧 ID 返回明确 HTTP `400`/`404`、且同服存活兄弟返回精确 HTTP `200` 与路由级有效可用载荷（拒绝非 200、残缺对象与尾随 JSON 垃圾）时触发覆盖；涉及 `SeasonId` / 数字 `Season` / `Episodes` / 过滤容器回退等歧义查询时，必须先经 3 秒有界直查 `GET /Users/{uid}/Items/{staleID}` 确认 `400`/`404`。
+  - 变更前在全局锁序（`watchLifecycleMu -> watchPlayback.mu -> IDStore.mu -> WatchStore.mu -> db.withWriteTx`）下复核当前请求实时授权，原子移除失效旧 ID 及其无其他存活归属方的 `mergeSourceRoute` handle，并同步迁移 `user_watch_progress` 与活跃会话缓存中的系列元数据。
+  - 保证 `PlaybackInfo` 与直接流请求回退时保留会话与目标版本，字幕/附件等辅助流请求不改写活跃路由或租约；统一脱敏 `PlaybackInfo` HTTP 与非 HTTP 传输错误日志，杜绝暴露上游路径与原始 ID。
+
+---
+
 ## V1.5.3
 
 发布日期：以 GitHub Release 页面为准（V1.5.3）
