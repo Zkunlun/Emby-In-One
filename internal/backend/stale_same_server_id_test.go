@@ -2,9 +2,12 @@ package backend
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2735,6 +2738,64 @@ func TestStaleSameServerPhase3L1PlaybackAndDetailLogSanitization(t *testing.T) {
 		if !sawMismatch {
 			t.Fatal("expected Item detail ID mismatch log entry")
 		}
+
+		// Directly verify fixed non-HTTP classification never exposes URLs/paths/IDs.
+		for _, tc := range []struct {
+			name string
+			err  error
+			want string
+		}{
+			{
+				name: "url_error",
+				err:  &url.Error{Op: "Post", URL: "http://upstream.invalid/Items/" + deadUUID + "/PlaybackInfo", Err: errors.New("connection refused")},
+				want: "upstream transport error",
+			},
+			{
+				name: "deadline_exceeded",
+				err:  context.DeadlineExceeded,
+				want: "request timeout",
+			},
+			{
+				name: "canceled",
+				err:  context.Canceled,
+				want: "request canceled",
+			},
+			{
+				name: "generic_error",
+				err:  errors.New("failure for " + deadUUID + " /Items/" + liveUUID),
+				want: "upstream request error",
+			},
+		} {
+			got := sanitizeUpstreamErrorForLog(tc.err)
+			if got != tc.want {
+				t.Fatalf("sanitizeUpstreamErrorForLog(%s)=%q, want %q", tc.name, got, tc.want)
+			}
+			if strings.Contains(got, deadUUID) || strings.Contains(got, liveUUID) || strings.Contains(got, "/Items/") {
+				t.Fatalf("sanitizeUpstreamErrorForLog(%s) leaked sensitive path/ID: %q", tc.name, got)
+			}
+		}
+
+		// End-to-end transport failure after upstream server closes.
+		up.Close()
+		_ = staleTestDoReq(t, handler, http.MethodPost, "/Items/"+vID+"/PlaybackInfo", map[string]any{}, tok, "dev-l1-transport")
+		sawTransport := false
+		for _, entry := range app.Logger.Entries(200) {
+			if strings.Contains(entry.Message, "PlaybackInfo: server=") && strings.Contains(entry.Message, "failed:") {
+				if strings.Contains(entry.Message, deadUUID) ||
+					strings.Contains(entry.Message, liveUUID) ||
+					strings.Contains(entry.Message, wrongUUID) ||
+					strings.Contains(entry.Message, "/Items/") ||
+					strings.Contains(entry.Message, "boom") {
+					t.Fatalf("PlaybackInfo failure log leaked sensitive/raw upstream details: %s", entry.Message)
+				}
+				if strings.Contains(entry.Message, "upstream transport error") {
+					sawTransport = true
+				}
+			}
+		}
+		if !sawTransport {
+			t.Fatal("expected PlaybackInfo failure log entry with sanitized 'upstream transport error'")
+		}
 	})
 }
 
@@ -2980,6 +3041,8 @@ func TestStaleSameServerRound2Medium2AuxiliaryStreamPreservesActiveRoute(t *test
 
 	withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
 		token := createRegularUser(t, handler)
+		userID := app.Auth.ValidateToken(token).UserID
+		owner := "token:" + token
 		serverID := app.Upstream.Clients()[0].ID
 		vID := seedDeadNumericPrimaryGroup(t, app, serverID, origA, origB, msB, tmdb, true)
 		vMSA, err := app.IDStore.GetMergeMediaSourceID(serverID, origA, msA)
@@ -3001,6 +3064,15 @@ func TestStaleSameServerRound2Medium2AuxiliaryStreamPreservesActiveRoute(t *test
 			t.Fatal("missing PlaySessionId for version A")
 		}
 
+		beforeRoute, ok := app.playbackRoutes.Active(owner, vID)
+		if !ok || beforeRoute.ServerID != serverID || beforeRoute.OriginalItemID != origA || beforeRoute.PlaySessionID == "" {
+			t.Fatalf("unexpected active route before auxiliary requests: ok=%v route=%+v", ok, beforeRoute)
+		}
+		beforeRev := app.PlaybackLimiter.PlaybackRevision(userID, serverID, "dev-r2-m2", vID, beforeRoute.PlaySessionID)
+		if beforeRev == 0 {
+			t.Fatal("expected non-zero playback lease revision before auxiliary requests")
+		}
+
 		subRR := staleTestDoReq(t, handler, http.MethodGet, "/Videos/"+vID+"/"+vMSB+"/Subtitles/0/Stream.srt", nil, token, "dev-r2-m2")
 		if subRR.Code != http.StatusOK {
 			t.Fatalf("subtitle B status=%d body=%s", subRR.Code, subRR.Body.String())
@@ -3009,6 +3081,19 @@ func TestStaleSameServerRound2Medium2AuxiliaryStreamPreservesActiveRoute(t *test
 		if attRR.Code != http.StatusOK {
 			t.Fatalf("attachment B status=%d body=%s", attRR.Code, attRR.Body.String())
 		}
+
+		afterRoute, ok := app.playbackRoutes.Active(owner, vID)
+		if !ok || afterRoute.ServerID != beforeRoute.ServerID ||
+			afterRoute.OriginalItemID != beforeRoute.OriginalItemID ||
+			afterRoute.PlaySessionID != beforeRoute.PlaySessionID ||
+			afterRoute.ClientPlaySessionID != beforeRoute.ClientPlaySessionID {
+			t.Fatalf("auxiliary requests corrupted active route: before=%+v after=%+v", beforeRoute, afterRoute)
+		}
+		afterRev := app.PlaybackLimiter.PlaybackRevision(userID, serverID, "dev-r2-m2", vID, beforeRoute.PlaySessionID)
+		if afterRev != beforeRev {
+			t.Fatalf("auxiliary requests changed lease revision: before=%d after=%d", beforeRev, afterRev)
+		}
+
 		progRR := staleTestDoReq(t, handler, http.MethodPost, "/Sessions/Playing/Progress", map[string]any{
 			"ItemId":        vID,
 			"PlaySessionId": vPSA,

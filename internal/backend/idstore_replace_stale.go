@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -18,7 +20,21 @@ func sanitizeUpstreamErrorForLog(err error) string {
 	if errors.As(err, &httpErr) {
 		return fmt.Sprintf("HTTP %d", httpErr.StatusCode)
 	}
-	return redactURLInError(err)
+	if errors.Is(err, context.Canceled) {
+		return "request canceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "request timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "upstream timeout"
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return "upstream transport error"
+	}
+	return "upstream request error"
 }
 
 // isStaleUpstreamItemStatus reports strictly HTTP 400 or 404 from an upstream
