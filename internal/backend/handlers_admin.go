@@ -857,10 +857,10 @@ func upstreamDisplayName(cfg Config, serverID string) string {
 	return serverID
 }
 
-func writeAdminUpstreamCapacityError(w http.ResponseWriter, cfg Config, err error) bool {
+func adminUpstreamCapacityError(cfg Config, err error) (int, map[string]any, bool) {
 	capacityErr, ok := asUpstreamCapacityError(err)
 	if !ok {
-		return false
+		return 0, nil, false
 	}
 
 	name := upstreamDisplayName(cfg, capacityErr.ServerID)
@@ -871,13 +871,21 @@ func writeAdminUpstreamCapacityError(w http.ResponseWriter, cfg Config, err erro
 	case UpstreamCapacityBelowAssigned:
 		message = name + " 的最大允许数量不能低于当前已授权用户数（" + strconv.Itoa(capacityErr.Assigned) + "/" + strconv.Itoa(capacityErr.Limit) + "）"
 	}
-	writeJSON(w, http.StatusConflict, map[string]any{
+	return http.StatusConflict, map[string]any{
 		"code":     string(capacityErr.Code),
 		"message":  message,
 		"serverId": capacityErr.ServerID,
 		"limit":    capacityErr.Limit,
 		"assigned": capacityErr.Assigned,
-	})
+	}, true
+}
+
+func writeAdminUpstreamCapacityError(w http.ResponseWriter, cfg Config, err error) bool {
+	status, payload, ok := adminUpstreamCapacityError(cfg, err)
+	if !ok {
+		return false
+	}
+	writeJSON(w, status, payload)
 	return true
 }
 
@@ -951,44 +959,42 @@ func (a *App) handleAdminUsersCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.grantCapacityMu.Lock()
-	defer a.grantCapacityMu.Unlock()
+	statusCode, payload := func() (int, map[string]any) {
+		a.grantCapacityMu.Lock()
+		defer a.grantCapacityMu.Unlock()
 
-	cfg = a.ConfigStore.Snapshot()
-	if strings.EqualFold(input.Username, cfg.Admin.Username) {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名与管理员冲突"})
-		return
-	}
-	normalizedAllowed, limits, unknownServerID = adminUserGrantContext(cfg, input.AllowedServers)
-	if unknownServerID != "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"code":     "UNKNOWN_UPSTREAM",
-			"message":  "未知的上游服务器",
-			"serverId": unknownServerID,
-		})
-		return
-	}
-	a.watchLifecycleMu.Lock()
-	defer a.watchLifecycleMu.Unlock()
-	if a.lifecyclePending {
-		if err := a.recoverWatchLifecycleLocked(); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "cleanupPending": true})
-			return
+		cfg = a.ConfigStore.Snapshot()
+		if strings.EqualFold(input.Username, cfg.Admin.Username) {
+			return http.StatusConflict, map[string]any{"error": "用户名与管理员冲突"}
 		}
-	}
-	user, err := a.UserStore.createWithServerLimitsPrehashedAndRetention(input.Username, input.Password, hashed, normalizedAllowed, limits, resumeRetentionDays)
-	if err != nil {
-		if writeAdminUpstreamCapacityError(w, cfg, err) {
-			return
+		normalizedAllowed, limits, unknownServerID = adminUserGrantContext(cfg, input.AllowedServers)
+		if unknownServerID != "" {
+			return http.StatusBadRequest, map[string]any{
+				"code":     "UNKNOWN_UPSTREAM",
+				"message":  "未知的上游服务器",
+				"serverId": unknownServerID,
+			}
 		}
-		if strings.Contains(err.Error(), "UNIQUE") || strings.Contains(err.Error(), "already exists") {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名已存在"})
-			return
+		a.watchLifecycleMu.Lock()
+		defer a.watchLifecycleMu.Unlock()
+		if a.lifecyclePending {
+			if err := a.recoverWatchLifecycleLocked(); err != nil {
+				return http.StatusInternalServerError, map[string]any{"error": err.Error(), "cleanupPending": true}
+			}
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"id": user.ID, "username": user.Username})
+		user, err := a.UserStore.createWithServerLimitsPrehashedAndRetention(input.Username, input.Password, hashed, normalizedAllowed, limits, resumeRetentionDays)
+		if err != nil {
+			if status, body, ok := adminUpstreamCapacityError(cfg, err); ok {
+				return status, body
+			}
+			if strings.Contains(err.Error(), "UNIQUE") || strings.Contains(err.Error(), "already exists") {
+				return http.StatusConflict, map[string]any{"error": "用户名已存在"}
+			}
+			return http.StatusInternalServerError, map[string]any{"error": err.Error()}
+		}
+		return http.StatusCreated, map[string]any{"id": user.ID, "username": user.Username}
+	}()
+	writeJSON(w, statusCode, payload)
 }
 
 func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
@@ -1070,52 +1076,56 @@ func (a *App) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		prehashed = hashed
 	}
-	a.grantCapacityMu.Lock()
-	defer a.grantCapacityMu.Unlock()
+	shouldTriggerCleanup := false
+	statusCode, payload := func() (int, map[string]any) {
+		a.grantCapacityMu.Lock()
+		defer a.grantCapacityMu.Unlock()
 
-	cfg := a.ConfigStore.Snapshot()
-	if input.Username != nil {
-		if strings.EqualFold(*input.Username, cfg.Admin.Username) {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "用户名与管理员冲突"})
-			return
+		cfg := a.ConfigStore.Snapshot()
+		if input.Username != nil {
+			if strings.EqualFold(*input.Username, cfg.Admin.Username) {
+				return http.StatusConflict, map[string]any{"error": "用户名与管理员冲突"}
+			}
 		}
-	}
-	var normalizedAllowed *[]string
-	limits := ServerGrantLimits(nil)
-	if input.AllowedServers != nil {
-		normalized, currentLimits, unknownServerID := adminUserGrantContext(cfg, *input.AllowedServers)
-		if unknownServerID != "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"code":     "UNKNOWN_UPSTREAM",
-				"message":  "未知的上游服务器",
-				"serverId": unknownServerID,
-			})
-			return
+		var normalizedAllowed *[]string
+		limits := ServerGrantLimits(nil)
+		if input.AllowedServers != nil {
+			normalized, currentLimits, unknownServerID := adminUserGrantContext(cfg, *input.AllowedServers)
+			if unknownServerID != "" {
+				return http.StatusBadRequest, map[string]any{
+					"code":     "UNKNOWN_UPSTREAM",
+					"message":  "未知的上游服务器",
+					"serverId": unknownServerID,
+				}
+			}
+			normalizedAllowed = &normalized
+			limits = currentLimits
 		}
-		normalizedAllowed = &normalized
-		limits = currentLimits
-	}
-	a.watchLifecycleMu.Lock()
-	defer a.watchLifecycleMu.Unlock()
-	oldRetentionDays := 0
-	if prev := a.UserStore.Get(id); prev != nil {
-		oldRetentionDays = prev.ResumeRetentionDays
-	}
-	if err := a.updateUserLifecycleWithRetentionLocked(id, input.Username, input.Password, prehashed, input.Enabled,
-		normalizedAllowed, limits, input.ResumeRetentionDays, input.HiddenLibraries); err != nil {
-		if writeAdminUpstreamCapacityError(w, cfg, err) {
-			return
+		a.watchLifecycleMu.Lock()
+		defer a.watchLifecycleMu.Unlock()
+		oldRetentionDays := 0
+		if prev := a.UserStore.Get(id); prev != nil {
+			oldRetentionDays = prev.ResumeRetentionDays
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "cleanupPending": a.lifecyclePending})
-		return
-	}
-	if input.ResumeRetentionDays != nil {
-		newRetentionDays := *input.ResumeRetentionDays
-		if newRetentionDays > 0 && (oldRetentionDays == 0 || newRetentionDays < oldRetentionDays) {
-			a.triggerResumeRetentionCleanup()
+		if err := a.updateUserLifecycleWithRetentionLocked(id, input.Username, input.Password, prehashed, input.Enabled,
+			normalizedAllowed, limits, input.ResumeRetentionDays, input.HiddenLibraries); err != nil {
+			if status, body, ok := adminUpstreamCapacityError(cfg, err); ok {
+				return status, body
+			}
+			return http.StatusInternalServerError, map[string]any{"error": err.Error(), "cleanupPending": a.lifecyclePending}
 		}
+		if input.ResumeRetentionDays != nil {
+			newRetentionDays := *input.ResumeRetentionDays
+			if newRetentionDays > 0 && (oldRetentionDays == 0 || newRetentionDays < oldRetentionDays) {
+				shouldTriggerCleanup = true
+			}
+		}
+		return http.StatusOK, map[string]any{"success": true}
+	}()
+	if shouldTriggerCleanup {
+		a.triggerResumeRetentionCleanup()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+	writeJSON(w, statusCode, payload)
 }
 
 func (a *App) handleAdminUsersDelete(w http.ResponseWriter, r *http.Request) {

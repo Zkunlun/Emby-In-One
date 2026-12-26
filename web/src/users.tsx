@@ -27,7 +27,7 @@ export function Users() {
     </tr></thead><tbody>
       <tr><td><div className="pills"><strong>管理员（我）</strong><Pill tone="accent">Admin</Pill></div>
         {data.settings?.adminUsername && <p className="muted mt-1">{data.settings.adminUsername}</p>}</td>
-        <td>全部节点</td><td><Pill tone="good">启用</Pill></td><td className="mono muted" title="管理员继续播放由上游服务端维护">—</td><td className="mono muted">—</td>
+        <td>全部节点</td><td><Pill tone="good">启用</Pill></td><td className="mono muted" title="管理员继续播放由上游服务端维护" aria-label="管理员继续播放由上游服务端维护">—</td><td className="mono muted">—</td>
         <td><Button variant="ghost" disabled={busy || !data.upstream} onClick={() => setLibraries({})}>首页库显示</Button></td>
       </tr>
       {data.users?.map(user => <tr key={user.id}><td><strong>{user.username}</strong></td>
@@ -138,6 +138,8 @@ function UserEditor({ user, close }: { user?: User; close: () => void }) {
   const [form, setForm] = useState(() => userForm(user));
   const [mode, setMode] = useState<UserPasswordMode>(user ? 'keep' : 'set');
   const [error, setError] = useState('');
+  const errorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (error) errorRef.current?.scrollIntoView({ block: 'nearest' }); }, [error]);
   const nodes = data.upstream ?? [];
   const scope = user ? nodes.filter(node => form.allowedServers.includes(node.id)) : [];
   const library = useLibraries(scope, user?.hiddenLibraries ?? {});
@@ -162,7 +164,7 @@ function UserEditor({ user, close }: { user?: User; close: () => void }) {
   return <Modal title={user ? '编辑用户' : '添加用户'} onClose={close} drawer busy={busy}>
     <form className="dialog-form" onSubmit={event => { event.preventDefault(); if (!blocked) void save(); }}>
       <div className="dialog-content fields">
-        {error && <Notice tone="bad">{error}</Notice>}
+        {error && <div ref={errorRef}><Notice tone="bad">{error}</Notice></div>}
         <Field label="用户名"><input value={form.username} autoComplete="off" maxLength={50} onChange={event => setForm({ ...form, username: event.target.value })} required /></Field>
         {user && <fieldset><legend>密码设置</legend><div className="password-options">
           {([['keep', '保持现有密码'], ['set', '设置新密码'], ['clear', '清空密码']] as const).map(([value, label]) =>
@@ -173,8 +175,8 @@ function UserEditor({ user, close }: { user?: User; close: () => void }) {
           <input type="password" autoComplete="new-password" maxLength={128} value={form.password} onChange={event => setForm({ ...form, password: event.target.value })} />
         </Field>}
         {user && <Toggle label="启用用户" checked={form.enabled} onChange={enabled => setForm({ ...form, enabled })} />}
-        <Toggle label="自动清理继续播放记录" checked={form.resumeRetentionEnabled} onChange={enabled => setForm({ ...form, resumeRetentionEnabled: enabled })} />
-        {form.resumeRetentionEnabled && <Field label="保留天数" help="1–3650 天。超期记录会从继续播放移除；已看与收藏状态会保留。">
+        <Toggle label="自动清理续播进度（关闭时不限）" checked={form.resumeRetentionEnabled} onChange={enabled => setForm({ ...form, resumeRetentionEnabled: enabled })} />
+        {form.resumeRetentionEnabled && <Field label="保留天数" help="1–3650 天。超期将清除续播进度，保留已看和收藏状态。">
           <span className="input-unit"><input type="number" className="mono" min="1" max="3650" step="1" required value={form.resumeRetentionDays} onChange={event => setForm({ ...form, resumeRetentionDays: event.target.value })} /><span>天</span></span>
         </Field>}
         <fieldset className="form-card"><legend>授权节点</legend><p className="muted">不勾选任何节点时，用户无上游访问权限。</p>

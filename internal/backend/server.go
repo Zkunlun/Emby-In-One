@@ -38,6 +38,9 @@ type App struct {
 	keepaliveScheduler keepaliveSchedulerState
 	resumeNowFn        func() time.Time
 	resumeCleanupCh    chan struct{}
+	maintenanceMu      sync.Mutex
+	maintenanceCancel  context.CancelFunc
+	maintenanceWg      sync.WaitGroup
 	// adminMutationMu precedes grantCapacityMu and all other admin write locks.
 	adminMutationMu sync.Mutex
 	// grantCapacityMu serializes full-config admin writes with authorization-grant
@@ -171,6 +174,14 @@ func logTimeoutNotice(logger *Logger, timeouts TimeoutsConfig) {
 }
 
 func (a *App) Close() error {
+	a.maintenanceMu.Lock()
+	cancel := a.maintenanceCancel
+	a.maintenanceCancel = nil
+	a.maintenanceMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	a.maintenanceWg.Wait()
 	if a.Upstream != nil {
 		a.Upstream.stopHealthChecks()
 	}
@@ -199,8 +210,20 @@ func (a *App) Run() error {
 
 	// Start periodic stream URL eviction
 	evictCtx, evictCancel := context.WithCancel(context.Background())
-	defer evictCancel()
+	a.maintenanceMu.Lock()
+	a.maintenanceCancel = evictCancel
+	a.maintenanceWg.Add(1)
+	a.maintenanceMu.Unlock()
+	// LIFO defer order ensures cancel runs before Wait.
+	defer a.maintenanceWg.Wait()
+	defer func() {
+		a.maintenanceMu.Lock()
+		a.maintenanceCancel = nil
+		a.maintenanceMu.Unlock()
+		evictCancel()
+	}()
 	go func() {
+		defer a.maintenanceWg.Done()
 		maintenanceTicker := time.NewTicker(30 * time.Minute)
 		defer maintenanceTicker.Stop()
 		leaseTicker := time.NewTicker(time.Minute)
@@ -288,37 +311,46 @@ func (a *App) cleanupExpiredResumeRecords(ctx context.Context) {
 		return
 	}
 	users := a.UserStore.List()
-	targets := make([]*User, 0, len(users))
+	targetIDs := make([]string, 0, len(users))
 	for _, user := range users {
 		if user.ResumeRetentionDays > 0 {
-			targets = append(targets, user)
+			targetIDs = append(targetIDs, user.ID)
 		}
 	}
-	if len(targets) == 0 {
+	if len(targetIDs) == 0 {
 		return
 	}
 
-	now := a.resumeRetentionNow()
-	nowMs := now.UnixMilli()
 	totalDeleted := 0
 	totalCleared := 0
 
-	for _, user := range targets {
-		if ctx != nil && ctx.Err() != nil {
-			break
-		}
-		cutoffMs := resumeRetentionCutoffMs(user.ResumeRetentionDays, now)
-		if cutoffMs <= 0 {
-			continue
-		}
+userLoop:
+	for _, userID := range targetIDs {
 		for batch := 0; batch < resumeCleanupMaxBatchesPerUser; batch++ {
 			if ctx != nil && ctx.Err() != nil {
+				break userLoop
+			}
+			a.watchLifecycleMu.RLock()
+			if a.lifecyclePending {
+				a.watchLifecycleMu.RUnlock()
+				break userLoop
+			}
+			current := a.UserStore.Get(userID)
+			if current == nil || current.ResumeRetentionDays <= 0 {
+				a.watchLifecycleMu.RUnlock()
 				break
 			}
-			deleted, cleared, err := a.WatchStore.CleanupExpiredResumeBatch(user.ID, cutoffMs, nowMs, resumeCleanupBatchSize)
+			now := a.resumeRetentionNow()
+			cutoffMs := resumeRetentionCutoffMs(current.ResumeRetentionDays, now)
+			if cutoffMs <= 0 {
+				a.watchLifecycleMu.RUnlock()
+				break
+			}
+			deleted, cleared, err := a.WatchStore.CleanupExpiredResumeBatch(userID, cutoffMs, now.UnixMilli(), resumeCleanupBatchSize)
+			a.watchLifecycleMu.RUnlock()
 			if err != nil {
 				if a.Logger != nil {
-					a.Logger.Warnf("Resume retention cleanup failed for user %s: %s", user.ID, redactURLInError(err))
+					a.Logger.Warnf("Resume retention cleanup failed for user %s: %s", userID, redactURLInError(err))
 				}
 				break
 			}
@@ -332,8 +364,13 @@ func (a *App) cleanupExpiredResumeRecords(ctx context.Context) {
 				if ctx != nil {
 					select {
 					case <-ctx.Done():
-						timer.Stop()
-						break
+						if !timer.Stop() {
+							select {
+							case <-timer.C:
+							default:
+							}
+						}
+						break userLoop
 					case <-timer.C:
 					}
 				} else {
@@ -343,6 +380,9 @@ func (a *App) cleanupExpiredResumeRecords(ctx context.Context) {
 		}
 	}
 
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	if totalDeleted+totalCleared >= resumeCleanupCheckpointThreshold {
 		if err := a.WatchStore.CheckpointWALPassive(); err != nil && a.Logger != nil {
 			a.Logger.Warnf("Resume retention WAL checkpoint failed: %s", redactURLInError(err))

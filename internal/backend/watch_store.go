@@ -617,23 +617,39 @@ func (ws *WatchStore) DeleteVirtualItems(virtualItemIDs []string) error {
 
 const (
 	cleanupExpiredResumePrimaryQuery = `
-		SELECT rowid, played, is_favorite
+		SELECT rowid, virtual_item_id, played, is_favorite, updated_at
 		FROM user_watch_progress
 		WHERE proxy_user_id = ? AND position_ticks > 0 AND last_played > 0 AND last_played < ?
 		ORDER BY last_played ASC
 		LIMIT ?`
 
 	cleanupExpiredResumeFallbackQuery = `
-		SELECT rowid, played, is_favorite
+		SELECT rowid, virtual_item_id, played, is_favorite, updated_at
 		FROM user_watch_progress
-		WHERE proxy_user_id = ? AND position_ticks > 0 AND last_played <= 0 AND updated_at > 0 AND updated_at < ?
+		WHERE proxy_user_id = ? AND position_ticks > 0 AND last_played <= 0 AND updated_at < ?
 		LIMIT ?`
+
+	cleanupExpiredResumePeerQuery = `
+		SELECT 1 FROM user_watch_progress AS p
+		WHERE p.proxy_user_id = ? AND p.rowid != ?
+		  AND (
+		    p.virtual_item_id = COALESCE((SELECT virtual_id FROM media_merge_aliases WHERE alias_id = ?), ?)
+		    OR p.virtual_item_id IN (
+		      SELECT alias_id FROM media_merge_aliases
+		      WHERE virtual_id = COALESCE((SELECT virtual_id FROM media_merge_aliases WHERE alias_id = ?), ?)
+		    )
+		  )
+		  AND p.updated_at <= ?
+		LIMIT 1`
 )
 
-// CleanupExpiredResumeBatch deletes pure expired resume rows and clears
+// CleanupExpiredResumeBatch deletes pure expired resume rows (unless they
+// shadow or tie a peer in the same canonical merge group) and clears
 // position_ticks/hidden_from_resume on expired rows that carry played or
-// favorite history, in a single bounded transaction.
+// favorite history or shadow peers, in a single bounded transaction without
+// modifying updated_at.
 func (ws *WatchStore) CleanupExpiredResumeBatch(proxyUserID string, cutoffMs, nowMs int64, limit int) (deleted int, cleared int, err error) {
+	_ = nowMs
 	if ws == nil || ws.db == nil {
 		return 0, 0, fmt.Errorf("watch store: database unavailable")
 	}
@@ -643,54 +659,76 @@ func (ws *WatchStore) CleanupExpiredResumeBatch(proxyUserID string, cutoffMs, no
 	if limit <= 0 {
 		limit = 200
 	}
-	if nowMs <= 0 {
-		nowMs = time.Now().UnixMilli()
-	}
 
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 
 	var batchDeleted, batchCleared int
 	err = ws.db.withWriteTx(func() error {
-		collect := func(query string, args ...any) ([]int64, []int64, int, error) {
+		peerStmt, prepErr := ws.db.prepare(cleanupExpiredResumePeerQuery)
+		if prepErr != nil {
+			return prepErr
+		}
+		defer peerStmt.finalize()
+
+		hasShadowedPeer := func(rowID int64, virtualItemID string, updatedAt int64) (bool, error) {
+			if err := peerStmt.reset(); err != nil {
+				return false, err
+			}
+			if err := peerStmt.bindAll(proxyUserID, rowID, virtualItemID, virtualItemID, virtualItemID, virtualItemID, updatedAt); err != nil {
+				return false, err
+			}
+			return peerStmt.step()
+		}
+
+		var deleteIDs, clearIDs []int64
+		collect := func(query string, args ...any) (int, error) {
 			stmt, prepErr := ws.db.prepare(query)
 			if prepErr != nil {
-				return nil, nil, 0, prepErr
+				return 0, prepErr
 			}
 			defer stmt.finalize()
 			if bindErr := stmt.bindAll(args...); bindErr != nil {
-				return nil, nil, 0, bindErr
+				return 0, bindErr
 			}
-			var deleteIDs, clearIDs []int64
 			total := 0
 			for {
 				hasRow, stepErr := stmt.step()
 				if stepErr != nil {
-					return nil, nil, 0, stepErr
+					return 0, stepErr
 				}
 				if !hasRow {
 					break
 				}
 				rowID := stmt.columnInt64(0)
-				played := stmt.columnInt(1) != 0
-				isFavorite := stmt.columnInt(2) != 0
+				virtualItemID := stmt.columnText(1)
+				played := stmt.columnInt(2) != 0
+				isFavorite := stmt.columnInt(3) != 0
+				updatedAt := stmt.columnInt64(4)
 				total++
 				if !played && !isFavorite {
-					deleteIDs = append(deleteIDs, rowID)
+					shadows, peerErr := hasShadowedPeer(rowID, virtualItemID, updatedAt)
+					if peerErr != nil {
+						return 0, peerErr
+					}
+					if shadows {
+						clearIDs = append(clearIDs, rowID)
+					} else {
+						deleteIDs = append(deleteIDs, rowID)
+					}
 				} else {
 					clearIDs = append(clearIDs, rowID)
 				}
 			}
-			return deleteIDs, clearIDs, total, nil
+			return total, nil
 		}
 
-		deleteIDs, clearIDs, total, selErr := collect(cleanupExpiredResumePrimaryQuery, proxyUserID, cutoffMs, limit)
+		total, selErr := collect(cleanupExpiredResumePrimaryQuery, proxyUserID, cutoffMs, limit)
 		if selErr != nil {
 			return selErr
 		}
-		if total == 0 {
-			deleteIDs, clearIDs, _, selErr = collect(cleanupExpiredResumeFallbackQuery, proxyUserID, cutoffMs, limit)
-			if selErr != nil {
+		if total < limit {
+			if _, selErr = collect(cleanupExpiredResumeFallbackQuery, proxyUserID, cutoffMs, limit-total); selErr != nil {
 				return selErr
 			}
 		}
@@ -707,12 +745,11 @@ func (ws *WatchStore) CleanupExpiredResumeBatch(proxyUserID string, cutoffMs, no
 		}
 		for chunk := range slices.Chunk(clearIDs, watchProgressBatchChunkSize) {
 			placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
-			args := make([]any, 0, len(chunk)+1)
-			args = append(args, nowMs)
+			args := make([]any, 0, len(chunk))
 			for _, id := range chunk {
 				args = append(args, id)
 			}
-			if execErr := ws.db.execParams(`UPDATE user_watch_progress SET position_ticks = 0, hidden_from_resume = 0, updated_at = ? WHERE rowid IN (`+placeholders+`)`, args...); execErr != nil {
+			if execErr := ws.db.execParams(`UPDATE user_watch_progress SET position_ticks = 0, hidden_from_resume = 0 WHERE rowid IN (`+placeholders+`)`, args...); execErr != nil {
 				return execErr
 			}
 		}

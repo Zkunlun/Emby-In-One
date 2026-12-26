@@ -58,6 +58,15 @@ func (b *batchItemBudget) stop() {
 	b.mu.Unlock()
 }
 
+func (b *batchItemBudget) used() int {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.requests
+}
+
 func upstreamStatusIs(err error, status int) bool {
 	var response *upstreamHTTPStatusError
 	return errors.As(err, &response) && response.StatusCode == status
@@ -178,7 +187,8 @@ func emptyItemsPayload() map[string]any {
 // query carries IDs already translated into this client's namespace. Return
 // whether all results are detail DTOs so callers can skip duplicate hydration.
 func (a *App) requestBatchItems(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values, budget *batchItemBudget) (any, bool, error) {
-	return a.requestBatchItemsMode(ctx, reqCtx, client, query, budget, false)
+	payload, fullSources, _, _, err := a.requestBatchItemsModeStatus(ctx, reqCtx, client, query, budget, false)
+	return payload, fullSources, err
 }
 
 // requestBatchItemsManaged is for EIO-managed callers that enforce ParentId,
@@ -186,26 +196,31 @@ func (a *App) requestBatchItems(ctx context.Context, reqCtx *RequestContext, cli
 // During detail fallback it ignores unsupported list query parameters and caps
 // IDs to the remaining budget instead of failing the entire list.
 func (a *App) requestBatchItemsManaged(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values, budget *batchItemBudget) (any, bool, error) {
-	return a.requestBatchItemsMode(ctx, reqCtx, client, query, budget, true)
+	payload, fullSources, _, _, err := a.requestBatchItemsModeStatus(ctx, reqCtx, client, query, budget, true)
+	return payload, fullSources, err
 }
 
-func (a *App) requestBatchItemsMode(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values, budget *batchItemBudget, relaxed bool) (_ any, _ bool, retErr error) {
+func (a *App) requestBatchItemsManagedWithStatus(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values, budget *batchItemBudget) (any, bool, bool, bool, error) {
+	return a.requestBatchItemsModeStatus(ctx, reqCtx, client, query, budget, true)
+}
+
+func (a *App) requestBatchItemsModeStatus(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, query url.Values, budget *batchItemBudget, relaxed bool) (_ any, _ bool, _ bool, _ bool, retErr error) {
 	defer func() {
 		if retErr != nil {
 			budget.stop()
 		}
 	}()
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, false, false, false, err
 	}
 	if !a.isServerAllowed(reqCtx, client.ID) {
-		return nil, false, errMediaAccessDenied
+		return nil, false, false, false, errMediaAccessDenied
 	}
-	fetch := func(callCtx context.Context, path string, params url.Values) (any, error) {
+	fetch := func(callCtx context.Context, path string, params url.Values) (any, int, error) {
 		if !budget.reserve() {
-			return nil, errBatchItemBudgetExhausted
+			return nil, 0, errBatchItemBudgetExhausted
 		}
-		return client.RequestJSON(callCtx, reqCtx, a.Identity, http.MethodGet, path, params, nil)
+		return client.requestJSONWithStatus(callCtx, reqCtx, a.Identity, http.MethodGet, path, params, nil)
 	}
 
 	rootQuery := cloneValues(query)
@@ -222,58 +237,60 @@ func (a *App) requestBatchItemsMode(ctx context.Context, reqCtx *RequestContext,
 	detailOnly, capGen := client.batchIDsCapability()
 	if userID != "" && detailOnly {
 		if ids, detailQuery, ok := batchDetailQuery(userQuery, relaxed); ok {
-			return a.fetchBatchDetailItems(ctx, reqCtx, client, userPath, query, ids, detailQuery, budget, relaxed, true, false, capGen)
+			payload, fullSources, err := a.fetchBatchDetailItems(ctx, reqCtx, client, userPath, query, ids, detailQuery, budget, relaxed, true, false, capGen)
+			return payload, fullSources, false, true, err
 		}
 	}
 
-	payload, err := fetch(ctx, "/Items", rootQuery)
+	payload, status, err := fetch(ctx, "/Items", rootQuery)
 	step1Ignored := false
 	step1FallbackStatus := false
 	if err == nil {
 		payload, step1Ignored = inspectBatchIDsPayload(payload, wantedIDs)
 		if !step1Ignored {
-			return payload, false, nil
+			return payload, false, status == http.StatusOK && validShowsCollection(payload), false, nil
 		}
 	} else {
 		step1FallbackStatus = shouldFallbackBatchStatus(err)
 	}
 	if userID == "" || (!step1Ignored && !step1FallbackStatus) {
 		if step1Ignored {
-			return emptyItemsPayload(), false, nil
+			return emptyItemsPayload(), false, false, false, nil
 		}
-		return payload, false, err
+		return payload, false, false, false, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, false, false, false, err
 	}
 	if !a.isServerAllowed(reqCtx, client.ID) {
-		return nil, false, errMediaAccessDenied
+		return nil, false, false, false, errMediaAccessDenied
 	}
 
-	payload, err = fetch(ctx, userPath, userQuery)
+	payload, status, err = fetch(ctx, userPath, userQuery)
 	step2Ignored := false
 	step2FallbackStatus := false
 	if err == nil {
 		payload, step2Ignored = inspectBatchIDsPayload(payload, wantedIDs)
 		if !step2Ignored {
-			return payload, false, nil
+			return payload, false, status == http.StatusOK && validShowsCollection(payload), false, nil
 		}
 	} else {
 		step2FallbackStatus = shouldFallbackBatchStatus(err)
 	}
 	if !step2Ignored && !step2FallbackStatus {
-		return payload, false, err
+		return payload, false, false, false, err
 	}
 
 	ids, detailQuery, ok := batchDetailQuery(userQuery, relaxed)
 	if !ok {
 		if step2Ignored {
-			return emptyItemsPayload(), false, nil
+			return emptyItemsPayload(), false, false, false, nil
 		}
-		return nil, false, err
+		return nil, false, false, false, err
 	}
 	markDetailOnlyOnSuccess := step2Ignored || (step1FallbackStatus && step2FallbackStatus)
-	return a.fetchBatchDetailItems(ctx, reqCtx, client, userPath, query, ids, detailQuery, budget, relaxed, false, markDetailOnlyOnSuccess, capGen)
+	payload, fullSources, err := a.fetchBatchDetailItems(ctx, reqCtx, client, userPath, query, ids, detailQuery, budget, relaxed, false, markDetailOnlyOnSuccess, capGen)
+	return payload, fullSources, false, true, err
 }
 
 func (a *App) fetchBatchDetailItems(

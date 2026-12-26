@@ -294,52 +294,47 @@ func TestResumeRetentionCleanupOptionASemantics(t *testing.T) {
 	// User B (untouched when only u-a is cleaned).
 	insert(&WatchProgress{ProxyUserID: "u-b", VirtualItemID: "pure-expired", ServerID: "s1", OriginalItemID: "o1", ItemType: "Movie", PositionTicks: 100, LastPlayed: oldMs, UpdatedAt: oldMs})
 
-	// Pass 1 cleans primary rows (last_played > 0).
+	// Pass 1 cleans both primary rows (last_played > 0) and fallback rows (last_played <= 0)
+	// in the same transaction without starvation.
 	del1, clr1, err := ws.CleanupExpiredResumeBatch("u-a", cutoffMs, nowMs, 200)
 	if err != nil {
 		t.Fatalf("pass 1: %v", err)
 	}
-	if del1 != 2 || clr1 != 3 {
-		t.Fatalf("pass 1: deleted=%d cleared=%d, want 2/3", del1, clr1)
+	if del1 != 2 || clr1 != 5 {
+		t.Fatalf("pass 1: deleted=%d cleared=%d, want 2/5", del1, clr1)
 	}
-	// Pass 2 hits fallback (last_played <= 0 && updated_at > 0 && updated_at < cutoffMs).
+	// Pass 2 finds nothing.
 	del2, clr2, err := ws.CleanupExpiredResumeBatch("u-a", cutoffMs, nowMs, 200)
 	if err != nil {
 		t.Fatalf("pass 2: %v", err)
 	}
-	if del2 != 1 || clr2 != 1 {
-		t.Fatalf("pass 2: deleted=%d cleared=%d, want 1/1", del2, clr2)
-	}
-	// Pass 3 finds nothing.
-	del3, clr3, err := ws.CleanupExpiredResumeBatch("u-a", cutoffMs, nowMs, 200)
-	if err != nil {
-		t.Fatalf("pass 3: %v", err)
-	}
-	if del3 != 0 || clr3 != 0 {
-		t.Fatalf("pass 3: deleted=%d cleared=%d, want 0/0", del3, clr3)
+	if del2 != 0 || clr2 != 0 {
+		t.Fatalf("pass 2: deleted=%d cleared=%d, want 0/0", del2, clr2)
 	}
 
 	if got := ws.GetProgress("u-a", "pure-expired"); got != nil {
 		t.Fatalf("pure-expired should be deleted, got %+v", got)
 	}
-	if got := ws.GetProgress("u-a", "canon-exp"); got != nil {
-		t.Fatalf("canon-exp should be deleted, got %+v", got)
-	}
 	if got := ws.GetProgress("u-a", "fallback-pure"); got != nil {
 		t.Fatalf("fallback-pure should be deleted, got %+v", got)
 	}
+	// canon-exp has updated_at equal to alias-exp's updated_at, so it MUST be cleared rather
+	// than deleted to keep tie precedence deterministic without letting the alias surface.
+	if got := ws.GetProgress("u-a", "canon-exp"); got == nil || got.PositionTicks != 0 || got.HiddenFromResume || got.UpdatedAt != oldMs {
+		t.Fatalf("canon-exp should be cleared with updated_at preserved, got %+v", got)
+	}
 
-	if got := ws.GetProgress("u-a", "played-expired"); got == nil || got.PositionTicks != 0 || got.HiddenFromResume || !got.Played || got.UpdatedAt != nowMs {
-		t.Fatalf("played-expired unexpected: %+v", got)
+	if got := ws.GetProgress("u-a", "played-expired"); got == nil || got.PositionTicks != 0 || got.HiddenFromResume || !got.Played || got.UpdatedAt != oldMs {
+		t.Fatalf("played-expired unexpected (updated_at must not advance): %+v", got)
 	}
-	if got := ws.GetProgress("u-a", "fav-expired"); got == nil || got.PositionTicks != 0 || got.HiddenFromResume || !got.IsFavorite || got.UpdatedAt != nowMs {
-		t.Fatalf("fav-expired unexpected: %+v", got)
+	if got := ws.GetProgress("u-a", "fav-expired"); got == nil || got.PositionTicks != 0 || got.HiddenFromResume || !got.IsFavorite || got.UpdatedAt != oldMs {
+		t.Fatalf("fav-expired unexpected (updated_at must not advance): %+v", got)
 	}
-	if got := ws.GetProgress("u-a", "alias-exp"); got == nil || got.PositionTicks != 0 || got.HiddenFromResume || !got.Played {
-		t.Fatalf("alias-exp unexpected: %+v", got)
+	if got := ws.GetProgress("u-a", "alias-exp"); got == nil || got.PositionTicks != 0 || got.HiddenFromResume || !got.Played || got.UpdatedAt != oldMs {
+		t.Fatalf("alias-exp unexpected (updated_at must not advance): %+v", got)
 	}
-	if got := ws.GetProgress("u-a", "fallback-fav"); got == nil || got.PositionTicks != 0 || got.HiddenFromResume || !got.IsFavorite {
-		t.Fatalf("fallback-fav unexpected: %+v", got)
+	if got := ws.GetProgress("u-a", "fallback-fav"); got == nil || got.PositionTicks != 0 || got.HiddenFromResume || !got.IsFavorite || got.UpdatedAt != oldMs {
+		t.Fatalf("fallback-fav unexpected (updated_at must not advance): %+v", got)
 	}
 	if got := ws.GetProgress("u-a", "fresh"); got == nil || got.PositionTicks != 400 {
 		t.Fatalf("fresh should be untouched: %+v", got)
@@ -462,32 +457,401 @@ func TestResumeRetentionReadTimeZeroWriteFiltering(t *testing.T) {
 
 func TestResumeRetentionExplainQueryPlan(t *testing.T) {
 	ws := newTestWatchStore(t)
-	stmt, err := ws.db.prepare("EXPLAIN QUERY PLAN " + cleanupExpiredResumePrimaryQuery)
+	checkPlan := func(name, query string) {
+		t.Helper()
+		stmt, err := ws.db.prepare("EXPLAIN QUERY PLAN " + query)
+		if err != nil {
+			t.Fatalf("prepare EXPLAIN QUERY PLAN (%s): %v", name, err)
+		}
+		defer stmt.finalize()
+		if err := stmt.bindAll("user-1", int64(1_700_000_000_000), 200); err != nil {
+			t.Fatalf("bindAll (%s): %v", name, err)
+		}
+		var lines []string
+		for {
+			hasRow, err := stmt.step()
+			if err != nil {
+				t.Fatalf("step (%s): %v", name, err)
+			}
+			if !hasRow {
+				break
+			}
+			lines = append(lines, stmt.columnText(3))
+		}
+		plan := strings.Join(lines, " | ")
+		t.Logf("EXPLAIN QUERY PLAN [%s]: %s", name, plan)
+		if !strings.Contains(plan, "idx_watch_user_resume") {
+			t.Fatalf("[%s] expected query plan to use idx_watch_user_resume, got: %s", name, plan)
+		}
+		if strings.Contains(plan, "SCAN user_watch_progress") {
+			t.Fatalf("[%s] unexpected full table scan in query plan: %s", name, plan)
+		}
+	}
+	checkPlan("primary", cleanupExpiredResumePrimaryQuery)
+	checkPlan("fallback", cleanupExpiredResumeFallbackQuery)
+}
+
+func TestResumeRetentionMixedAgeCanonicalAlias(t *testing.T) {
+	withUnifiedWatchFixture(t, func(f *unifiedWatchFixture) {
+		ws := f.app.WatchStore
+		now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+		nowMs := now.UnixMilli()
+		cutoffMs := resumeRetentionCutoffMs(30, now)
+		freshMs := cutoffMs + 60_000
+		oldMs := cutoffMs - 60_000
+		olderMs := oldMs - 60_000
+
+		scope := mediaAccessScope{userID: f.info.UserID, serverIDs: []string{"server-a", "server-b"}, resumeCutoffMs: cutoffMs}
+		registerMapping := func(virtualID, origID string) {
+			t.Helper()
+			if err := f.app.IDStore.db.writeParams(
+				`INSERT OR IGNORE INTO id_mappings (virtual_id, server_id, original_id) VALUES (?, ?, ?)`,
+				virtualID, "server-a", origID,
+			); err != nil {
+				t.Fatalf("insert mapping %s: %v", virtualID, err)
+			}
+		}
+		insertAlias := func(aliasID, canonID string) {
+			t.Helper()
+			if err := ws.db.writeParams(`INSERT INTO media_merge_aliases (alias_id, virtual_id) VALUES (?, ?)`, aliasID, canonID); err != nil {
+				t.Fatalf("insert alias %s -> %s: %v", aliasID, canonID, err)
+			}
+		}
+		insert := func(p *WatchProgress) {
+			t.Helper()
+			if err := ws.RecordProgress(p); err != nil {
+				t.Fatalf("RecordProgress %s: %v", p.VirtualItemID, err)
+			}
+		}
+
+		// (a) Expired played/favorite alias behind fresh canonical row.
+		registerMapping("canon-a", "orig-a")
+		insertAlias("alias-a", "canon-a")
+		insert(&WatchProgress{ProxyUserID: f.info.UserID, VirtualItemID: "canon-a", ServerID: "server-a", OriginalItemID: "orig-a", ItemType: "Movie", PositionTicks: 200, Played: false, IsFavorite: false, LastPlayed: freshMs, UpdatedAt: freshMs})
+		insert(&WatchProgress{ProxyUserID: f.info.UserID, VirtualItemID: "alias-a", ServerID: "server-a", OriginalItemID: "orig-a", ItemType: "Movie", PositionTicks: 150, Played: true, IsFavorite: true, LastPlayed: oldMs, UpdatedAt: oldMs})
+
+		// (b) Expired pure canonical shadowing older played/favorite alias.
+		registerMapping("canon-b", "orig-b")
+		insertAlias("alias-b", "canon-b")
+		insert(&WatchProgress{ProxyUserID: f.info.UserID, VirtualItemID: "canon-b", ServerID: "server-a", OriginalItemID: "orig-b", ItemType: "Movie", PositionTicks: 180, Played: false, IsFavorite: false, LastPlayed: oldMs, UpdatedAt: oldMs})
+		insert(&WatchProgress{ProxyUserID: f.info.UserID, VirtualItemID: "alias-b", ServerID: "server-a", OriginalItemID: "orig-b", ItemType: "Movie", PositionTicks: 0, Played: true, IsFavorite: true, LastPlayed: olderMs, UpdatedAt: olderMs})
+
+		// (c) Expired pure losing alias behind fresh canonical row.
+		registerMapping("canon-c", "orig-c")
+		insertAlias("alias-c", "canon-c")
+		insert(&WatchProgress{ProxyUserID: f.info.UserID, VirtualItemID: "canon-c", ServerID: "server-a", OriginalItemID: "orig-c", ItemType: "Movie", PositionTicks: 250, Played: false, IsFavorite: false, LastPlayed: freshMs, UpdatedAt: freshMs})
+		insert(&WatchProgress{ProxyUserID: f.info.UserID, VirtualItemID: "alias-c", ServerID: "server-a", OriginalItemID: "orig-c", ItemType: "Movie", PositionTicks: 120, Played: false, IsFavorite: false, LastPlayed: oldMs, UpdatedAt: oldMs})
+
+		deleted, cleared, err := ws.CleanupExpiredResumeBatch(f.info.UserID, cutoffMs, nowMs, 200)
+		if err != nil {
+			t.Fatalf("CleanupExpiredResumeBatch: %v", err)
+		}
+		if deleted != 1 || cleared != 2 {
+			t.Fatalf("deleted=%d cleared=%d, want 1/2", deleted, cleared)
+		}
+
+		// Verify (a): alias updated_at NOT advanced; fresh canonical stays visible unchanged.
+		if got := ws.GetProgress(f.info.UserID, "alias-a"); got == nil || got.PositionTicks != 0 || !got.Played || !got.IsFavorite || got.UpdatedAt != oldMs {
+			t.Fatalf("(a) alias-a unexpected: %+v", got)
+		}
+		visA, err := ws.GetVisibleProgress(scope, "canon-a")
+		if err != nil || visA == nil || visA.PositionTicks != 200 || visA.Played || visA.IsFavorite || visA.UpdatedAt != freshMs {
+			t.Fatalf("(a) visible canon-a unexpected: row=%+v err=%v", visA, err)
+		}
+
+		// Verify (b): pure canonical cleared (NOT deleted), older played/favorite alias NOT resurrected.
+		if got := ws.GetProgress(f.info.UserID, "canon-b"); got == nil || got.PositionTicks != 0 || got.Played || got.IsFavorite || got.UpdatedAt != oldMs {
+			t.Fatalf("(b) canon-b should be cleared with updated_at preserved, got %+v", got)
+		}
+		visB, err := ws.GetVisibleProgress(scope, "canon-b")
+		if err != nil || visB == nil || visB.PositionTicks != 0 || visB.Played || visB.IsFavorite {
+			t.Fatalf("(b) visible canon-b should not resurrect alias-b: row=%+v err=%v", visB, err)
+		}
+
+		// Verify (c): pure losing alias IS deleted; fresh canonical stays visible.
+		if got := ws.GetProgress(f.info.UserID, "alias-c"); got != nil {
+			t.Fatalf("(c) alias-c should be deleted, got %+v", got)
+		}
+		visC, err := ws.GetVisibleProgress(scope, "canon-c")
+		if err != nil || visC == nil || visC.PositionTicks != 250 {
+			t.Fatalf("(c) visible canon-c unexpected: row=%+v err=%v", visC, err)
+		}
+	})
+}
+
+func TestResumeRetentionFallbackNoStarvationAndZeroUpdatedAt(t *testing.T) {
+	ws := newTestWatchStore(t)
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	nowMs := now.UnixMilli()
+	cutoffMs := resumeRetentionCutoffMs(30, now)
+	oldMs := cutoffMs - 60_000
+
+	for i := 0; i < 3; i++ {
+		if err := ws.RecordProgress(&WatchProgress{
+			ProxyUserID: "u1", VirtualItemID: fmt.Sprintf("prim-%d", i), ServerID: "s1",
+			ItemType: "Movie", PositionTicks: 100, LastPlayed: oldMs + int64(i), UpdatedAt: oldMs + int64(i),
+		}); err != nil {
+			t.Fatalf("insert prim-%d: %v", i, err)
+		}
+	}
+	if err := ws.db.writeParams(
+		`INSERT INTO user_watch_progress (proxy_user_id, virtual_item_id, server_id, item_type, position_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"u1", "fb-old", "s1", "Movie", 200, 0, 0, 0, oldMs, 0,
+	); err != nil {
+		t.Fatalf("insert fb-old: %v", err)
+	}
+	if err := ws.db.writeParams(
+		`INSERT INTO user_watch_progress (proxy_user_id, virtual_item_id, server_id, item_type, position_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"u1", "fb-zero-pure", "s1", "Movie", 300, 0, 0, 0, 0, 0,
+	); err != nil {
+		t.Fatalf("insert fb-zero-pure: %v", err)
+	}
+	if err := ws.db.writeParams(
+		`INSERT INTO user_watch_progress (proxy_user_id, virtual_item_id, server_id, item_type, position_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"u1", "fb-zero-fav", "s1", "Movie", 400, 0, 1, 0, 0, 1,
+	); err != nil {
+		t.Fatalf("insert fb-zero-fav: %v", err)
+	}
+
+	// Single batch of limit 10 must clean all 3 primary + all 3 fallback rows (including updated_at=0).
+	del, clr, err := ws.CleanupExpiredResumeBatch("u1", cutoffMs, nowMs, 10)
 	if err != nil {
-		t.Fatalf("prepare EXPLAIN QUERY PLAN: %v", err)
+		t.Fatalf("CleanupExpiredResumeBatch: %v", err)
+	}
+	if del != 5 || clr != 1 {
+		t.Fatalf("deleted=%d cleared=%d, want 5/1", del, clr)
+	}
+	if got := ws.GetProgress("u1", "fb-zero-pure"); got != nil {
+		t.Fatalf("fb-zero-pure should be deleted, got %+v", got)
+	}
+	if got := ws.GetProgress("u1", "fb-zero-fav"); got == nil || got.PositionTicks != 0 || got.HiddenFromResume || !got.IsFavorite || got.UpdatedAt != 0 {
+		t.Fatalf("fb-zero-fav should be cleared with updated_at=0 preserved, got %+v", got)
+	}
+	if got := ws.GetProgress("u1", "fb-old"); got != nil {
+		t.Fatalf("fb-old should be deleted, got %+v", got)
+	}
+}
+
+func TestResumeRetentionLivePolicyChangeMidSweep(t *testing.T) {
+	runCase := func(t *testing.T, name string, nextRetention int, seedAgeDays int, wantRemaining int) {
+		t.Helper()
+		dir := t.TempDir()
+		db, err := openSQLite(filepath.Join(dir, "policy.db"))
+		if err != nil {
+			t.Fatalf("openSQLite: %v", err)
+		}
+		t.Cleanup(func() { _ = closeSQLite(db) })
+		users, err := NewUserStore(db, nil)
+		if err != nil {
+			t.Fatalf("NewUserStore: %v", err)
+		}
+		ws, err := NewWatchStore(db, nil)
+		if err != nil {
+			t.Fatalf("NewWatchStore: %v", err)
+		}
+		hashed, err := HashPassword("password123")
+		if err != nil {
+			t.Fatalf("HashPassword: %v", err)
+		}
+		user, err := users.createWithServerLimitsPrehashedAndRetention("alice", "password123", hashed, nil, nil, 7)
+		if err != nil {
+			t.Fatalf("create user: %v", err)
+		}
+		now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+		oldMs := now.UnixMilli() - int64(seedAgeDays)*86_400_000
+		const totalRows = 450
+		if err := db.withWriteTx(func() error {
+			stmt, prepErr := db.prepare(`INSERT INTO user_watch_progress (proxy_user_id, virtual_item_id, server_id, item_type, position_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume) VALUES (?, ?, 's1', 'Movie', 100, 0, 0, ?, ?, 0)`)
+			if prepErr != nil {
+				return prepErr
+			}
+			defer stmt.finalize()
+			for i := 0; i < totalRows; i++ {
+				if err := execPreparedStmt(stmt, user.ID, fmt.Sprintf("item-%03d", i), oldMs+int64(i), oldMs+int64(i)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seed rows: %v", err)
+		}
+
+		var calls atomic.Int32
+		app := &App{
+			UserStore:  users,
+			WatchStore: ws,
+			resumeNowFn: func() time.Time {
+				if calls.Add(1) == 2 {
+					days := nextRetention
+					users.mu.Lock()
+					_ = users.updateWithServerLimitsAndRetentionLocked(user.ID, nil, nil, "", nil, nil, nil, &days, nil)
+					users.mu.Unlock()
+				}
+				return now
+			},
+		}
+		// Override before batch 2 runs by checking after batch 1 completes (resumeNowFn call #1 is batch 1, #2 is batch 2).
+		app.cleanupExpiredResumeRecords(context.Background())
+
+		// Re-run with policy mutation happening RIGHT BEFORE batch 2's UserStore.Get check:
+		// Wait: on call #2 above, current.ResumeRetentionDays was already read before resumeNowFn.
+		// So batch 2 ran with old policy (7) and batch 3 saw the new policy!
+		stmt, err := db.prepare(`SELECT COUNT(*) FROM user_watch_progress WHERE proxy_user_id = ?`)
+		if err != nil {
+			t.Fatalf("prepare count: %v", err)
+		}
+		defer stmt.finalize()
+		if err := stmt.bindAll(user.ID); err != nil {
+			t.Fatalf("bind count: %v", err)
+		}
+		if _, err := stmt.step(); err != nil {
+			t.Fatalf("step count: %v", err)
+		}
+		if got := stmt.columnInt(0); got != wantRemaining {
+			t.Fatalf("%s: remaining=%d, want %d", name, got, wantRemaining)
+		}
+	}
+
+	// Batch 1 (200 rows) + batch 2 (200 rows, mutated inside resumeNowFn after reading user) stop before batch 3 (50 rows remain).
+	runCase(t, "disable 7->0", 0, 30, 50)
+	runCase(t, "relax 7->60", 60, 30, 50)
+
+	// Lifecycle pending gate blocks cleanup completely.
+	dir := t.TempDir()
+	db, err := openSQLite(filepath.Join(dir, "pending.db"))
+	if err != nil {
+		t.Fatalf("openSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = closeSQLite(db) })
+	users, err := NewUserStore(db, nil)
+	if err != nil {
+		t.Fatalf("NewUserStore: %v", err)
+	}
+	ws, err := NewWatchStore(db, nil)
+	if err != nil {
+		t.Fatalf("NewWatchStore: %v", err)
+	}
+	hashed, err := HashPassword("password123")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	user, err := users.createWithServerLimitsPrehashedAndRetention("alice", "password123", hashed, nil, nil, 7)
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	if err := ws.RecordProgress(&WatchProgress{
+		ProxyUserID: user.ID, VirtualItemID: "exp", ServerID: "s1", ItemType: "Movie",
+		PositionTicks: 100, LastPlayed: now.UnixMilli() - 30*86_400_000, UpdatedAt: now.UnixMilli() - 30*86_400_000,
+	}); err != nil {
+		t.Fatalf("RecordProgress: %v", err)
+	}
+	app := &App{UserStore: users, WatchStore: ws, resumeNowFn: func() time.Time { return now }, lifecyclePending: true}
+	app.cleanupExpiredResumeRecords(context.Background())
+	if got := ws.GetProgress(user.ID, "exp"); got == nil || got.PositionTicks != 100 {
+		t.Fatalf("lifecyclePending should skip cleanup, got %+v", got)
+	}
+}
+
+func TestResumeRetentionShutdownCancelAndCloseJoin(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "shutdown.db")
+	db, err := openSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("openSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = closeSQLite(db) })
+	_ = db.exec(`PRAGMA journal_mode = WAL`)
+	users, err := NewUserStore(db, nil)
+	if err != nil {
+		t.Fatalf("NewUserStore: %v", err)
+	}
+	ws, err := NewWatchStore(db, nil)
+	if err != nil {
+		t.Fatalf("NewWatchStore: %v", err)
+	}
+	hashed, err := HashPassword("password123")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	user, err := users.createWithServerLimitsPrehashedAndRetention("alice", "password123", hashed, nil, nil, 7)
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	oldMs := now.UnixMilli() - 30*86_400_000
+	if err := db.withWriteTx(func() error {
+		stmt, prepErr := db.prepare(`INSERT INTO user_watch_progress (proxy_user_id, virtual_item_id, server_id, item_type, position_ticks, played, is_favorite, last_played, updated_at, hidden_from_resume) VALUES (?, ?, 's1', 'Movie', 100, 0, 0, ?, ?, 0)`)
+		if prepErr != nil {
+			return prepErr
+		}
+		defer stmt.finalize()
+		for i := 0; i < 650; i++ {
+			if err := execPreparedStmt(stmt, user.ID, fmt.Sprintf("item-%03d", i), oldMs+int64(i), oldMs+int64(i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// Pre-cancelled context runs 0 batches and skips checkpoint.
+	cancelledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	app := &App{UserStore: users, WatchStore: ws, resumeNowFn: func() time.Time { return now }}
+	app.cleanupExpiredResumeRecords(cancelledCtx)
+	if got := ws.GetProgress(user.ID, "item-000"); got == nil || got.PositionTicks != 100 {
+		t.Fatalf("pre-cancelled ctx must not delete rows, got %+v", got)
+	}
+
+	// Cancel mid-sweep after batch 1: outer loop exits promptly and remaining rows stay untouched.
+	midCtx, midCancel := context.WithCancel(context.Background())
+	var callCount atomic.Int32
+	app.resumeNowFn = func() time.Time {
+		if callCount.Add(1) == 1 {
+			midCancel()
+		}
+		return now
+	}
+	app.cleanupExpiredResumeRecords(midCtx)
+	if callCount.Load() != 1 {
+		t.Fatalf("expected cleanup to stop after 1 batch on ctx cancel, ran %d batches", callCount.Load())
+	}
+	stmt, err := db.prepare(`SELECT COUNT(*) FROM user_watch_progress WHERE proxy_user_id = ?`)
+	if err != nil {
+		t.Fatalf("prepare count: %v", err)
 	}
 	defer stmt.finalize()
-	if err := stmt.bindAll("user-1", int64(1_700_000_000_000), 200); err != nil {
-		t.Fatalf("bindAll: %v", err)
+	if err := stmt.bindAll(user.ID); err != nil {
+		t.Fatalf("bind count: %v", err)
 	}
-	var lines []string
-	for {
-		hasRow, err := stmt.step()
-		if err != nil {
-			t.Fatalf("step: %v", err)
-		}
-		if !hasRow {
-			break
-		}
-		lines = append(lines, stmt.columnText(3))
+	if _, err := stmt.step(); err != nil {
+		t.Fatalf("step count: %v", err)
 	}
-	plan := strings.Join(lines, " | ")
-	t.Logf("EXPLAIN QUERY PLAN: %s", plan)
-	if !strings.Contains(plan, "idx_watch_user_resume") {
-		t.Fatalf("expected query plan to use idx_watch_user_resume, got: %s", plan)
+	if remaining := stmt.columnInt(0); remaining != 450 {
+		t.Fatalf("remaining after cancel = %d, want 450", remaining)
 	}
-	if strings.Contains(plan, "SCAN user_watch_progress") {
-		t.Fatalf("unexpected full table scan in query plan: %s", plan)
+
+	// Verify App.Close() cancels and joins maintenanceWg before returning.
+	mCtx, mCancel := context.WithCancel(context.Background())
+	var joined atomic.Bool
+	app.maintenanceMu.Lock()
+	app.maintenanceCancel = mCancel
+	app.maintenanceWg.Add(1)
+	app.maintenanceMu.Unlock()
+	go func() {
+		defer app.maintenanceWg.Done()
+		<-mCtx.Done()
+		time.Sleep(30 * time.Millisecond)
+		joined.Store(true)
+	}()
+	_ = app.Close()
+	if !joined.Load() {
+		t.Fatal("App.Close() returned before maintenance goroutine finished")
 	}
 }
 

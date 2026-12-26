@@ -1426,11 +1426,16 @@ var upstreamGzipPool = sync.Pool{New: func() any {
 }}
 
 func (c *UpstreamClient) RequestJSON(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, method, path string, params url.Values, body any) (any, error) {
+	decoded, _, err := c.requestJSONWithStatus(ctx, reqCtx, identity, method, path, params, body)
+	return decoded, err
+}
+
+func (c *UpstreamClient) requestJSONWithStatus(ctx context.Context, reqCtx *RequestContext, identity *ClientIdentityService, method, path string, params url.Values, body any) (any, int, error) {
 	headers := c.requestHeaders(reqCtx, identity)
 	headers.Set("Accept-Encoding", "gzip")
 	resp, err := c.doRequest(ctx, reqCtx, method, path, params, body, headers, false)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 
@@ -1454,23 +1459,23 @@ func (c *UpstreamClient) RequestJSON(ctx context.Context, reqCtx *RequestContext
 			payload, _ = io.ReadAll(io.LimitReader(reader, maxUpstreamErrorBytes+1))
 			payload = payload[:min(len(payload), maxUpstreamErrorBytes)]
 		}
-		return nil, &upstreamHTTPStatusError{Method: method, Path: path, StatusCode: resp.StatusCode, Status: resp.Status, Body: strings.TrimSpace(string(payload))}
+		return nil, resp.StatusCode, &upstreamHTTPStatusError{Method: method, Path: path, StatusCode: resp.StatusCode, Status: resp.Status, Body: strings.TrimSpace(string(payload))}
 	}
 	if err != nil {
-		return nil, err
+		return nil, resp.StatusCode, err
 	}
 	raw, err := io.ReadAll(io.LimitReader(reader, maxUpstreamJSONBytes+1))
 	if len(raw) > maxUpstreamJSONBytes {
-		return nil, fmt.Errorf("upstream JSON exceeds the %d-byte limit", maxUpstreamJSONBytes)
+		return nil, resp.StatusCode, fmt.Errorf("upstream JSON exceeds the %d-byte limit", maxUpstreamJSONBytes)
 	}
 	if err != nil {
-		return nil, err
+		return nil, resp.StatusCode, err
 	}
 	var decoded any
 	if err := unmarshalJSONWithNumbers(raw, &decoded); err != nil {
-		return nil, err
+		return nil, resp.StatusCode, err
 	}
-	return decoded, nil
+	return decoded, resp.StatusCode, nil
 }
 
 // Stream keeps the historical GET-only helper for image, subtitle and test

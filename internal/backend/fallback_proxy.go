@@ -69,10 +69,10 @@ func (a *App) handleFallbackProxyWithWatchEvent(w http.ResponseWriter, r *http.R
 		return
 	}
 	if watchKind != nil {
-		r = a.admitLegacyWatchRequest(r, serverID, query, *watchKind)
+		r = a.admitLegacyWatchRequest(r, serverID, legacyUpstreamItemID, query, *watchKind)
 		if _, available := a.sessionUpstreamClient(serverID); !available {
 			if *watchKind == playbackWatchStopped {
-				a.recordLegacyWatchEvent(r, serverID, query, *watchKind)
+				a.recordLegacyWatchEvent(r, serverID, legacyUpstreamItemID, query, *watchKind)
 				w.WriteHeader(http.StatusNoContent)
 			} else {
 				writeSessionUpstreamUnavailable(w)
@@ -90,7 +90,7 @@ func (a *App) handleFallbackProxyWithWatchEvent(w http.ResponseWriter, r *http.R
 	resp, err := a.performUpstreamRequest(r, targetClient, r.Method, rewrittenPath, query, body)
 	if watchKind != nil && (*watchKind == playbackWatchStopped ||
 		(err == nil && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices)) {
-		a.recordLegacyWatchEvent(r, serverID, query, *watchKind)
+		a.recordLegacyWatchEvent(r, serverID, legacyUpstreamItemID, query, *watchKind)
 	}
 	if err != nil {
 		if writePreparationError(w, err) {

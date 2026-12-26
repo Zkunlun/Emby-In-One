@@ -113,15 +113,15 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 		allowedAtStart := len(instances) > 0
 		staleIDsByServer := map[string][]string{}
 		var nextEp map[string]any
-		var loaded bool
+		var loaded, winningExact200 bool
 		var winning seriesInstance
 		for _, inst := range instances {
 			if !a.isServerAllowed(reqCtx, inst.ServerID) {
 				continue
 			}
-			ep, ok, stale := a.fetchNextEpisodeWithStatus(r, reqCtx, inst.Client, inst.OriginalID, inst.ServerID, seriesProgress)
+			ep, ok, stale, exact200 := a.fetchNextEpisodeWithStatus(r, reqCtx, inst.Client, inst.OriginalID, inst.ServerID, seriesProgress)
 			if ok {
-				nextEp, loaded, winning = ep, true, inst
+				nextEp, loaded, winning, winningExact200 = ep, true, inst, exact200
 				break
 			}
 			if stale {
@@ -134,9 +134,17 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream next-up metadata unavailable"})
 			return
 		}
-		if loaded {
+		if loaded && winningExact200 {
 			if staleIDs := staleIDsByServer[winning.ServerID]; len(staleIDs) > 0 {
-				a.replaceStaleSameServerInstances(seriesID, winning.ServerID, staleIDs, winning.OriginalID)
+				var confirmed []string
+				for _, staleID := range staleIDs {
+					if a.confirmStaleUpstreamItemID(r.Context(), reqCtx, winning.Client, staleID) {
+						confirmed = append(confirmed, staleID)
+					}
+				}
+				if len(confirmed) > 0 {
+					a.replaceStaleSameServerInstances(reqCtx, seriesID, winning.ServerID, confirmed, winning.OriginalID)
+				}
 			}
 		}
 		if nextEp == nil || !a.isServerAllowed(reqCtx, winning.ServerID) {
@@ -180,15 +188,15 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 		attempted++
 		staleIDsByServer := map[string][]string{}
 		var nextEp map[string]any
-		var loaded bool
+		var loaded, winningExact200 bool
 		var winning seriesInstance
 		for _, inst := range instances {
 			if !a.isServerAllowed(reqCtx, inst.ServerID) {
 				continue
 			}
-			ep, ok, stale := a.fetchNextEpisodeWithStatus(r, reqCtx, inst.Client, inst.OriginalID, inst.ServerID, &sp)
+			ep, ok, stale, exact200 := a.fetchNextEpisodeWithStatus(r, reqCtx, inst.Client, inst.OriginalID, inst.ServerID, &sp)
 			if ok {
-				nextEp, loaded, winning = ep, true, inst
+				nextEp, loaded, winning, winningExact200 = ep, true, inst, exact200
 				break
 			}
 			if stale {
@@ -199,8 +207,18 @@ func (a *App) handleLocalNextUp(w http.ResponseWriter, r *http.Request, reqCtx *
 		}
 		if loaded {
 			confirmed++
-			if staleIDs := staleIDsByServer[winning.ServerID]; len(staleIDs) > 0 {
-				a.replaceStaleSameServerInstances(sp.SeriesVirtualID, winning.ServerID, staleIDs, winning.OriginalID)
+			if winningExact200 {
+				if staleIDs := staleIDsByServer[winning.ServerID]; len(staleIDs) > 0 {
+					var confirmedStale []string
+					for _, staleID := range staleIDs {
+						if a.confirmStaleUpstreamItemID(r.Context(), reqCtx, winning.Client, staleID) {
+							confirmedStale = append(confirmedStale, staleID)
+						}
+					}
+					if len(confirmedStale) > 0 {
+						a.replaceStaleSameServerInstances(reqCtx, sp.SeriesVirtualID, winning.ServerID, confirmedStale, winning.OriginalID)
+					}
+				}
 			}
 		}
 		if nextEp != nil && a.isServerAllowed(reqCtx, winning.ServerID) {
@@ -254,13 +272,13 @@ func (a *App) resolveSeriesServer(sp *WatchProgress) (serverID string, seriesOri
 // genuinely has no next episode. This prevents HTTP errors from becoming an
 // indistinguishable empty NextUp page while retaining offline/empty behavior.
 func (a *App) fetchNextEpisode(r *http.Request, reqCtx *RequestContext, client *UpstreamClient, seriesOriginalID string, serverID string, lastPlayed *WatchProgress) (map[string]any, bool) {
-	item, loaded, _ := a.fetchNextEpisodeWithStatus(r, reqCtx, client, seriesOriginalID, serverID, lastPlayed)
+	item, loaded, _, _ := a.fetchNextEpisodeWithStatus(r, reqCtx, client, seriesOriginalID, serverID, lastPlayed)
 	return item, loaded
 }
 
-func (a *App) fetchNextEpisodeWithStatus(r *http.Request, reqCtx *RequestContext, client *UpstreamClient, seriesOriginalID string, serverID string, lastPlayed *WatchProgress) (map[string]any, bool, bool) {
+func (a *App) fetchNextEpisodeWithStatus(r *http.Request, reqCtx *RequestContext, client *UpstreamClient, seriesOriginalID string, serverID string, lastPlayed *WatchProgress) (map[string]any, bool, bool, bool) {
 	if !a.isServerAllowed(reqCtx, serverID) {
-		return nil, false, false
+		return nil, false, false, false
 	}
 	q := url.Values{}
 	q.Set("Fields", "BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,Overview,DateCreated,MediaSources,Path,SortName,Studios,Taglines,Genres,CommunityRating,OfficialRating,CumulativeRunTimeTicks,Chapters,ProviderIds")
@@ -269,10 +287,11 @@ func (a *App) fetchNextEpisodeWithStatus(r *http.Request, reqCtx *RequestContext
 	q.Set("SortBy", "SortName")
 	q.Set("SortOrder", "Ascending")
 
-	payload, err := client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Shows/"+seriesOriginalID+"/Episodes", q, nil)
+	payload, status, err := client.requestJSONWithStatus(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Shows/"+seriesOriginalID+"/Episodes", q, nil)
 	if err != nil {
-		return nil, false, isStaleUpstreamItemStatus(err)
+		return nil, false, isStaleUpstreamItemStatus(err), false
 	}
+	exact200 := status == http.StatusOK && validShowsCollection(payload)
 	items := asItems(payload)
 	// Find the first episode after the user's last played one
 	foundCurrent := false
@@ -287,12 +306,12 @@ func (a *App) fetchNextEpisodeWithStatus(r *http.Request, reqCtx *RequestContext
 			// If the current episode is not fully played yet (still in progress),
 			// it IS the next-up item (user hasn't finished it)
 			if !lastPlayed.Played && lastPlayed.PositionTicks > 0 {
-				return ep, true, false
+				return ep, true, false, exact200
 			}
 			continue
 		}
 		if foundCurrent {
-			return ep, true, false
+			return ep, true, false, exact200
 		}
 		// The remembered episode is not in this page — an upstream that renumbered the
 		// season, or a page that stops before reaching it. Remember the first same-season
@@ -306,18 +325,18 @@ func (a *App) fetchNextEpisodeWithStatus(r *http.Request, reqCtx *RequestContext
 		}
 		// Handle case where episodes are in a later season
 		if parentIdx > lastPlayed.ParentIndexNumber {
-			return ep, true, false
+			return ep, true, false, exact200
 		}
 	}
 	if sameSeasonFallback != nil {
-		return sameSeasonFallback, true, false
+		return sameSeasonFallback, true, false, exact200
 	}
 
 	// If we didn't find a next episode in this season and the current one was played,
 	// try the next season
 	if lastPlayed.Played {
 		if !a.isServerAllowed(reqCtx, client.ID) {
-			return nil, true, false
+			return nil, true, false, false
 		}
 		q2 := url.Values{}
 		q2.Set("Fields", q.Get("Fields"))
@@ -327,16 +346,17 @@ func (a *App) fetchNextEpisodeWithStatus(r *http.Request, reqCtx *RequestContext
 		q2.Set("SortOrder", "Ascending")
 		q2.Set("Limit", "1")
 
-		payload2, err2 := client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Shows/"+seriesOriginalID+"/Episodes", q2, nil)
+		payload2, _, err2 := client.requestJSONWithStatus(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Shows/"+seriesOriginalID+"/Episodes", q2, nil)
 		if err2 != nil {
 			// The next-season lookup is required to determine NextUp. A
 			// successful empty current season cannot mask its upstream failure.
-			return nil, false, isStaleUpstreamItemStatus(err2)
+			// Never treat a next-season 400/404 as proof the series itself is stale.
+			return nil, false, false, false
 		}
 		items2 := asItems(payload2)
 		if len(items2) > 0 {
-			return items2[0], true, false
+			return items2[0], true, false, exact200
 		}
 	}
-	return nil, true, false
+	return nil, true, false, exact200
 }

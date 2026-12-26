@@ -1032,3 +1032,983 @@ func TestStaleSameServerSingleInstanceRouteFallbacks(t *testing.T) {
 		})
 	})
 }
+
+func testSeedEpisodeCandidate(serverID, itemID, seriesID, msID, tmdb string, seasonNum, epNum int) mergeCandidate {
+	raw := map[string]any{
+		"Id":                itemID,
+		"Type":              "Episode",
+		"Name":              "Ep",
+		"SeriesId":          seriesID,
+		"SeriesName":        "Test Series",
+		"ParentIndexNumber": seasonNum,
+		"IndexNumber":       epNum,
+		"ProviderIds":       map[string]any{"Tmdb": tmdb},
+		"RunTimeTicks":      int64(36000000000),
+		"MediaSources": []any{
+			map[string]any{
+				"Id":           msID,
+				"Name":         "1080p",
+				"Container":    "mp4",
+				"Protocol":     "File",
+				"RunTimeTicks": int64(36000000000),
+			},
+		},
+	}
+	return newMergeCandidate(serverID, raw, nil, true)
+}
+
+func testPutMemberFirst(t *testing.T, app *App, vID, firstItemID string) {
+	t.Helper()
+	app.IDStore.mu.Lock()
+	g := cloneMergeGroup(app.IDStore.storedMergeGroupLocked(vID))
+	var first, rest []mergeStoredMember
+	for _, m := range g.Members {
+		if m.Ref.ItemID == firstItemID {
+			first = append(first, m)
+		} else {
+			rest = append(rest, m)
+		}
+	}
+	g.Members = append(first, rest...)
+	if err := app.IDStore.db.withWriteTx(func() error { return app.IDStore.writeMergeGroupSQL(g, nil) }); err != nil {
+		app.IDStore.mu.Unlock()
+		t.Fatal(err)
+	}
+	app.IDStore.publishMergeGroupLocked(g, nil)
+	app.IDStore.mu.Unlock()
+}
+
+func testSeedSeriesGroupDeadFirst(t *testing.T, app *App, serverID, deadID, liveID, tmdb string) string {
+	t.Helper()
+	oldS := staleTestSeriesCandidate(serverID, deadID, tmdb)
+	newS := staleTestSeriesCandidate(serverID, liveID, tmdb)
+	vID, err := app.IDStore.RegisterMergeItem(oldS, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.IDStore.AssociateMergePair(oldS, newS, "", "", vID); err != nil {
+		t.Fatal(err)
+	}
+	testPutMemberFirst(t, app, vID, deadID)
+	return vID
+}
+
+// Finding #3: HTTP 202 and malformed {} (and Detail with missing "Id") must never delete old IDs.
+func TestStaleSameServerExact200AndPayloadValidation(t *testing.T) {
+	const (
+		deadNum  = "60001"
+		liveUUID = "60000000-1111-2222-3333-444444444444"
+		liveMS   = "ms-exact200"
+		tmdb     = "780001"
+	)
+
+	makeServer := func(t *testing.T, extra func(w http.ResponseWriter, r *http.Request) bool) *httptest.Server {
+		t.Helper()
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+				return
+			}
+			if extra(w, r) {
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(s.Close)
+		return s
+	}
+
+	routes := []struct {
+		name      string
+		isSeries  bool
+		status    int
+		body      any
+		call      func(handler http.Handler, token, userID, vID string) *httptest.ResponseRecorder
+		matchLive func(r *http.Request) bool
+		matchDead func(r *http.Request) bool
+	}{
+		{
+			name:   "PlaybackInfo_202",
+			status: http.StatusAccepted,
+			body: map[string]any{
+				"PlaySessionId": "ps-202",
+				"MediaSources":  []any{map[string]any{"Id": liveMS, "Name": "1080p", "Container": "mp4", "Protocol": "File"}},
+			},
+			call: func(h http.Handler, tok, _, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodPost, "/Items/"+vID+"/PlaybackInfo", map[string]any{}, tok, "d1")
+			},
+			matchDead: func(r *http.Request) bool {
+				return r.URL.Path == "/Items/"+deadNum+"/PlaybackInfo" || r.URL.Path == "/Users/u1/Items/"+deadNum
+			},
+			matchLive: func(r *http.Request) bool {
+				return r.URL.Path == "/Items/"+liveUUID+"/PlaybackInfo" || r.URL.Path == "/Users/u1/Items/"+liveUUID
+			},
+		},
+		{
+			name:   "Detail_202",
+			status: http.StatusAccepted,
+			body:   map[string]any{"Id": liveUUID, "Type": "Movie", "Name": "M", "MediaSources": []any{map[string]any{"Id": liveMS}}},
+			call: func(h http.Handler, tok, _, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Items/"+vID, nil, tok, "d1")
+			},
+			matchDead: func(r *http.Request) bool {
+				return r.URL.Path == "/Items/"+deadNum || r.URL.Path == "/Users/u1/Items/"+deadNum
+			},
+			matchLive: func(r *http.Request) bool {
+				return r.URL.Path == "/Items/"+liveUUID || r.URL.Path == "/Users/u1/Items/"+liveUUID
+			},
+		},
+		{
+			name:   "Detail_MissingId",
+			status: http.StatusOK,
+			body:   map[string]any{"Type": "Movie", "Name": "NoId", "MediaSources": []any{map[string]any{"Id": liveMS}}},
+			call: func(h http.Handler, tok, _, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Items/"+vID, nil, tok, "d1")
+			},
+			matchDead: func(r *http.Request) bool {
+				return r.URL.Path == "/Items/"+deadNum || r.URL.Path == "/Users/u1/Items/"+deadNum
+			},
+			matchLive: func(r *http.Request) bool {
+				return r.URL.Path == "/Items/"+liveUUID || r.URL.Path == "/Users/u1/Items/"+liveUUID
+			},
+		},
+		{
+			name:   "Similar_202",
+			status: http.StatusAccepted,
+			body:   map[string]any{"Items": []any{map[string]any{"Id": "s1", "Type": "Movie"}}, "TotalRecordCount": 1},
+			call: func(h http.Handler, tok, _, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Items/"+vID+"/Similar", nil, tok, "d1")
+			},
+			matchDead: func(r *http.Request) bool { return r.URL.Path == "/Items/"+deadNum+"/Similar" },
+			matchLive: func(r *http.Request) bool { return r.URL.Path == "/Items/"+liveUUID+"/Similar" },
+		},
+		{
+			name:   "Similar_Malformed",
+			status: http.StatusOK,
+			body:   map[string]any{},
+			call: func(h http.Handler, tok, _, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Items/"+vID+"/Similar", nil, tok, "d1")
+			},
+			matchDead: func(r *http.Request) bool { return r.URL.Path == "/Items/"+deadNum+"/Similar" },
+			matchLive: func(r *http.Request) bool { return r.URL.Path == "/Items/"+liveUUID+"/Similar" },
+		},
+		{
+			name:   "ThemeMedia_202",
+			status: http.StatusAccepted,
+			body:   map[string]any{"ThemeVideosResult": map[string]any{"Items": []any{}, "TotalRecordCount": 0}},
+			call: func(h http.Handler, tok, _, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Items/"+vID+"/ThemeMedia", nil, tok, "d1")
+			},
+			matchDead: func(r *http.Request) bool { return r.URL.Path == "/Items/"+deadNum+"/ThemeMedia" },
+			matchLive: func(r *http.Request) bool { return r.URL.Path == "/Items/"+liveUUID+"/ThemeMedia" },
+		},
+		{
+			name:   "ThemeMedia_Malformed",
+			status: http.StatusOK,
+			body:   map[string]any{},
+			call: func(h http.Handler, tok, _, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Items/"+vID+"/ThemeMedia", nil, tok, "d1")
+			},
+			matchDead: func(r *http.Request) bool { return r.URL.Path == "/Items/"+deadNum+"/ThemeMedia" },
+			matchLive: func(r *http.Request) bool { return r.URL.Path == "/Items/"+liveUUID+"/ThemeMedia" },
+		},
+		{
+			name:   "UserItemsParentId_202",
+			status: http.StatusAccepted,
+			body:   map[string]any{"Items": []any{}, "TotalRecordCount": 0},
+			call: func(h http.Handler, tok, uid, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Users/"+uid+"/Items?ParentId="+vID, nil, tok, "d1")
+			},
+			matchDead: func(r *http.Request) bool {
+				return r.URL.Path == "/Users/u1/Items" && r.URL.Query().Get("ParentId") == deadNum
+			},
+			matchLive: func(r *http.Request) bool {
+				return r.URL.Path == "/Users/u1/Items" && r.URL.Query().Get("ParentId") == liveUUID
+			},
+		},
+		{
+			name:   "UserItemsParentId_Malformed",
+			status: http.StatusOK,
+			body:   map[string]any{},
+			call: func(h http.Handler, tok, uid, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Users/"+uid+"/Items?ParentId="+vID, nil, tok, "d1")
+			},
+			matchDead: func(r *http.Request) bool {
+				return r.URL.Path == "/Users/u1/Items" && r.URL.Query().Get("ParentId") == deadNum
+			},
+			matchLive: func(r *http.Request) bool {
+				return r.URL.Path == "/Users/u1/Items" && r.URL.Query().Get("ParentId") == liveUUID
+			},
+		},
+		{
+			name:   "LatestParentId_202",
+			status: http.StatusAccepted,
+			body:   []any{map[string]any{"Id": "lat-1", "Type": "Movie"}},
+			call: func(h http.Handler, tok, uid, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Users/"+uid+"/Items/Latest?ParentId="+vID, nil, tok, "d1")
+			},
+			matchDead: func(r *http.Request) bool {
+				return r.URL.Path == "/Users/u1/Items/Latest" && r.URL.Query().Get("ParentId") == deadNum
+			},
+			matchLive: func(r *http.Request) bool {
+				return r.URL.Path == "/Users/u1/Items/Latest" && r.URL.Query().Get("ParentId") == liveUUID
+			},
+		},
+		{
+			name:   "LatestParentId_Malformed",
+			status: http.StatusOK,
+			body:   map[string]any{},
+			call: func(h http.Handler, tok, uid, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Users/"+uid+"/Items/Latest?ParentId="+vID, nil, tok, "d1")
+			},
+			matchDead: func(r *http.Request) bool {
+				return r.URL.Path == "/Users/u1/Items/Latest" && r.URL.Query().Get("ParentId") == deadNum
+			},
+			matchLive: func(r *http.Request) bool {
+				return r.URL.Path == "/Users/u1/Items/Latest" && r.URL.Query().Get("ParentId") == liveUUID
+			},
+		},
+		{
+			name:     "Shows_202",
+			isSeries: true,
+			status:   http.StatusAccepted,
+			body:     map[string]any{"Items": []any{}, "TotalRecordCount": 0},
+			call: func(h http.Handler, tok, _, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Shows/"+vID+"/Seasons", nil, tok, "d1")
+			},
+			matchDead: func(r *http.Request) bool { return r.URL.Path == "/Shows/"+deadNum+"/Seasons" },
+			matchLive: func(r *http.Request) bool { return r.URL.Path == "/Shows/"+liveUUID+"/Seasons" },
+		},
+		{
+			name:     "NextUp_202",
+			isSeries: true,
+			status:   http.StatusAccepted,
+			body: map[string]any{
+				"Items":            []any{map[string]any{"Id": "ep-2", "Type": "Episode", "SeriesId": liveUUID, "ParentIndexNumber": 1, "IndexNumber": 2}},
+				"TotalRecordCount": 1,
+			},
+			call: func(h http.Handler, tok, _, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Shows/NextUp?SeriesId="+vID, nil, tok, "d1")
+			},
+			matchDead: func(r *http.Request) bool {
+				return r.URL.Path == "/Shows/"+deadNum+"/Episodes" || r.URL.Path == "/Users/u1/Items/"+deadNum
+			},
+			matchLive: func(r *http.Request) bool { return r.URL.Path == "/Shows/"+liveUUID+"/Episodes" },
+		},
+		{
+			name:     "NextUp_Malformed",
+			isSeries: true,
+			status:   http.StatusOK,
+			body:     map[string]any{},
+			call: func(h http.Handler, tok, _, vID string) *httptest.ResponseRecorder {
+				return staleTestDoReq(t, h, http.MethodGet, "/Shows/NextUp?SeriesId="+vID, nil, tok, "d1")
+			},
+			matchDead: func(r *http.Request) bool {
+				return r.URL.Path == "/Shows/"+deadNum+"/Episodes" || r.URL.Path == "/Users/u1/Items/"+deadNum
+			},
+			matchLive: func(r *http.Request) bool { return r.URL.Path == "/Shows/"+liveUUID+"/Episodes" },
+		},
+	}
+
+	for _, tc := range routes {
+		t.Run(tc.name, func(t *testing.T) {
+			up := makeServer(t, func(w http.ResponseWriter, r *http.Request) bool {
+				if tc.matchDead(r) {
+					w.WriteHeader(http.StatusNotFound)
+					return true
+				}
+				if tc.matchLive(r) {
+					w.WriteHeader(tc.status)
+					_ = json.NewEncoder(w).Encode(tc.body)
+					return true
+				}
+				return false
+			})
+			withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+				token := createRegularUser(t, handler)
+				userID := app.Auth.ValidateToken(token).UserID
+				serverID := app.Upstream.Clients()[0].ID
+
+				var vID string
+				if tc.isSeries {
+					vID = testSeedSeriesGroupDeadFirst(t, app, serverID, deadNum, liveUUID, tmdb)
+					if strings.HasPrefix(tc.name, "NextUp") {
+						epVID := app.IDStore.GetOrCreateVirtualID("ep-1", serverID)
+						_ = app.WatchStore.RecordProgress(&WatchProgress{
+							ProxyUserID: userID, VirtualItemID: epVID, ServerID: serverID, OriginalItemID: "ep-1",
+							ItemType: "Episode", SeriesVirtualID: vID, SeriesOriginalID: deadNum,
+							ParentIndexNumber: 1, IndexNumber: 1, Played: true, LastPlayed: 1700000000000,
+						})
+					}
+				} else if strings.Contains(tc.name, "ParentId") {
+					vID = app.IDStore.GetOrCreateVirtualID(deadNum, serverID)
+					app.IDStore.AssociateAdditionalInstance(vID, liveUUID, serverID)
+				} else {
+					vID = seedDeadNumericPrimaryGroup(t, app, serverID, deadNum, liveUUID, liveMS, tmdb, false)
+				}
+
+				_ = tc.call(handler, token, userID, vID)
+				resolved := app.IDStore.ResolveVirtualID(vID)
+				if !testResolvedHasOriginalID(resolved, serverID, deadNum) {
+					t.Fatalf("%s unexpectedly deleted stale ID %s: %+v", tc.name, deadNum, resolved)
+				}
+			})
+		})
+	}
+}
+
+// Finding #4: Ambiguous season/series failures and NextUp next-season 404 must not delete live IDs.
+func TestStaleSameServerAmbiguousSeasonAndNextUpProtection(t *testing.T) {
+	t.Run("OverlappingValidSeriesSeason", func(t *testing.T) {
+		const (
+			seriesA = "series-a-live"
+			seriesB = "series-b-live"
+			seasonX = "season-x-live"
+			seasonY = "season-y-live"
+		)
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+				_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+			case r.URL.Path == "/Shows/"+seriesA+"/Episodes":
+				if r.URL.Query().Get("SeasonId") == seasonX {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"Items":            []any{map[string]any{"Id": "ep-ax", "Type": "Episode", "SeriesId": seriesA, "ParentIndexNumber": 1, "IndexNumber": 1}},
+						"TotalRecordCount": 1,
+					})
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			case r.URL.Path == "/Shows/"+seriesB+"/Episodes":
+				switch r.URL.Query().Get("SeasonId") {
+				case seasonX:
+					w.WriteHeader(http.StatusNotFound)
+				case seasonY:
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"Items":            []any{map[string]any{"Id": "ep-by", "Type": "Episode", "SeriesId": seriesB, "ParentIndexNumber": 1, "IndexNumber": 1}},
+						"TotalRecordCount": 1,
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			case r.URL.Path == "/Users/u1/Items/"+seriesB:
+				_ = json.NewEncoder(w).Encode(map[string]any{"Id": seriesB, "Type": "Series"})
+			case r.URL.Path == "/Users/u1/Items/"+seasonX:
+				_ = json.NewEncoder(w).Encode(map[string]any{"Id": seasonX, "Type": "Season"})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer up.Close()
+
+		withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+			token := createRegularUser(t, handler)
+			serverID := app.Upstream.Clients()[0].ID
+			seriesVID := testSeedSeriesGroupDeadFirst(t, app, serverID, seriesA, seriesB, "780010")
+			seasonVID := app.IDStore.GetOrCreateVirtualID(seasonX, serverID)
+			app.IDStore.AssociateAdditionalInstance(seasonVID, seasonY, serverID)
+
+			rr := staleTestDoReq(t, handler, http.MethodGet, "/Shows/"+seriesVID+"/Episodes?SeasonId="+seasonVID, nil, token, "d")
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+			}
+			if !testResolvedHasOriginalID(app.IDStore.ResolveVirtualID(seriesVID), serverID, seriesB) {
+				t.Fatalf("seriesB was deleted: %+v", app.IDStore.ResolveVirtualID(seriesVID))
+			}
+			if !testResolvedHasOriginalID(app.IDStore.ResolveVirtualID(seasonVID), serverID, seasonX) {
+				t.Fatalf("seasonX was deleted: %+v", app.IDStore.ResolveVirtualID(seasonVID))
+			}
+		})
+	})
+
+	t.Run("NextUpNextSeason404PreservesSeries", func(t *testing.T) {
+		const (
+			seriesOld  = "series-s1-ok-s2-404"
+			seriesLive = "series-live-ok"
+		)
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+				_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+			case r.URL.Path == "/Shows/"+seriesOld+"/Episodes":
+				if r.URL.Query().Get("Season") == "1" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"Items":            []any{map[string]any{"Id": "ep-1", "Type": "Episode", "SeriesId": seriesOld, "ParentIndexNumber": 1, "IndexNumber": 1}},
+						"TotalRecordCount": 1,
+					})
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			case r.URL.Path == "/Shows/"+seriesLive+"/Episodes":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Items":            []any{map[string]any{"Id": "ep-2", "Type": "Episode", "SeriesId": seriesLive, "ParentIndexNumber": 1, "IndexNumber": 2}},
+					"TotalRecordCount": 1,
+				})
+			case r.URL.Path == "/Users/u1/Items/"+seriesOld:
+				_ = json.NewEncoder(w).Encode(map[string]any{"Id": seriesOld, "Type": "Series"})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer up.Close()
+
+		withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+			token := createRegularUser(t, handler)
+			userID := app.Auth.ValidateToken(token).UserID
+			serverID := app.Upstream.Clients()[0].ID
+			seriesVID := testSeedSeriesGroupDeadFirst(t, app, serverID, seriesOld, seriesLive, "780011")
+			epVID := app.IDStore.GetOrCreateVirtualID("ep-1", serverID)
+			_ = app.WatchStore.RecordProgress(&WatchProgress{
+				ProxyUserID: userID, VirtualItemID: epVID, ServerID: serverID, OriginalItemID: "ep-1",
+				ItemType: "Episode", SeriesVirtualID: seriesVID, SeriesOriginalID: seriesOld,
+				ParentIndexNumber: 1, IndexNumber: 1, Played: true, LastPlayed: 1700000000000,
+			})
+
+			_ = staleTestDoReq(t, handler, http.MethodGet, "/Shows/NextUp?SeriesId="+seriesVID, nil, token, "d")
+			if !testResolvedHasOriginalID(app.IDStore.ResolveVirtualID(seriesVID), serverID, seriesOld) {
+				t.Fatalf("seriesOld deleted on next-season 404: %+v", app.IDStore.ResolveVirtualID(seriesVID))
+			}
+		})
+	})
+
+	t.Run("NextUpMissingCurrentSeasonAliveDetailPreservesSeries", func(t *testing.T) {
+		const (
+			seriesAlive = "series-missing-season"
+			seriesLive  = "series-live-alt"
+		)
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+				_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+			case r.URL.Path == "/Shows/"+seriesAlive+"/Episodes":
+				w.WriteHeader(http.StatusNotFound)
+			case r.URL.Path == "/Users/u1/Items/"+seriesAlive:
+				_ = json.NewEncoder(w).Encode(map[string]any{"Id": seriesAlive, "Type": "Series"})
+			case r.URL.Path == "/Shows/"+seriesLive+"/Episodes":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Items": []any{
+						map[string]any{"Id": "ep-1", "Type": "Episode", "SeriesId": seriesLive, "ParentIndexNumber": 1, "IndexNumber": 1},
+						map[string]any{"Id": "ep-2", "Type": "Episode", "SeriesId": seriesLive, "ParentIndexNumber": 1, "IndexNumber": 2},
+					},
+					"TotalRecordCount": 2,
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer up.Close()
+
+		withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+			token := createRegularUser(t, handler)
+			userID := app.Auth.ValidateToken(token).UserID
+			serverID := app.Upstream.Clients()[0].ID
+			seriesVID := testSeedSeriesGroupDeadFirst(t, app, serverID, seriesAlive, seriesLive, "780012")
+			epVID := app.IDStore.GetOrCreateVirtualID("ep-1", serverID)
+			_ = app.WatchStore.RecordProgress(&WatchProgress{
+				ProxyUserID: userID, VirtualItemID: epVID, ServerID: serverID, OriginalItemID: "ep-1",
+				ItemType: "Episode", SeriesVirtualID: seriesVID, SeriesOriginalID: seriesAlive,
+				ParentIndexNumber: 1, IndexNumber: 1, Played: true, LastPlayed: 1700000000000,
+			})
+
+			rr := staleTestDoReq(t, handler, http.MethodGet, "/Shows/NextUp?SeriesId="+seriesVID, nil, token, "d")
+			if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "ep-2") && !strings.Contains(rr.Body.String(), "Episode") {
+				t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+			}
+			if !testResolvedHasOriginalID(app.IDStore.ResolveVirtualID(seriesVID), serverID, seriesAlive) {
+				t.Fatalf("valid series missing only Season was deleted: %+v", app.IDStore.ResolveVirtualID(seriesVID))
+			}
+		})
+	})
+}
+
+// Finding #5: Revoked server grant cannot mutate shared mappings or other users' watch rows.
+func TestStaleSameServerRevokedGrantCannotMutate(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+	}))
+	defer up.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+		tok1 := createRegularUser(t, handler)
+		user1 := app.Auth.ValidateToken(tok1)
+		serverID := app.Upstream.Clients()[0].ID
+
+		vID := seedDeadNumericPrimaryGroup(t, app, serverID, "70001", "70000000-1111-2222-3333-444444444444", "ms-live", "780020", false)
+		_ = app.WatchStore.RecordProgress(&WatchProgress{
+			ProxyUserID: "other-user", VirtualItemID: vID, ServerID: serverID, OriginalItemID: "70001",
+			ItemType: "Movie", PositionTicks: 500,
+		})
+
+		// Revoke user1's access to serverID.
+		emptyServers := []string{}
+		if err := app.UserStore.Update(user1.UserID, nil, nil, nil, &emptyServers); err != nil {
+			t.Fatal(err)
+		}
+		revokedReqCtx := &RequestContext{ProxyUser: user1}
+		app.replaceStaleSameServerInstances(revokedReqCtx, vID, serverID, []string{"70001"}, "70000000-1111-2222-3333-444444444444")
+
+		if !testResolvedHasOriginalID(app.IDStore.ResolveVirtualID(vID), serverID, "70001") {
+			t.Fatalf("revoked user mutated shared mapping: %+v", app.IDStore.ResolveVirtualID(vID))
+		}
+		if wp := app.WatchStore.GetProgress("other-user", vID); wp == nil || wp.OriginalItemID != "70001" {
+			t.Fatalf("revoked user mutated other user's watch row: %+v", wp)
+		}
+	})
+}
+
+// Finding #6: Episode playback + parent series replacement + Progress & lease expiry keep live SeriesOriginalID.
+func TestStaleSameServerCachedSeriesMetadataAndExpiry(t *testing.T) {
+	const (
+		deadSeries = "71001"
+		liveSeries = "71000000-1111-2222-3333-444444444444"
+		epOrig     = "ep-orig-6"
+		epMS       = "ms-ep-6"
+	)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+		case r.URL.Path == "/Users/u1/Items/"+epOrig:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id": epOrig, "Type": "Episode", "Name": "Ep 1",
+				"SeriesId": deadSeries, "SeriesName": "S", "ParentIndexNumber": 1, "IndexNumber": 1,
+				"RunTimeTicks": int64(1000),
+				"MediaSources": []any{map[string]any{"Id": epMS, "RunTimeTicks": int64(1000), "Container": "mp4", "Protocol": "File"}},
+			})
+		case r.URL.Path == "/Items/"+epOrig+"/PlaybackInfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"PlaySessionId": "ps-ep6",
+				"MediaSources":  []any{map[string]any{"Id": epMS, "RunTimeTicks": int64(1000), "Container": "mp4", "Protocol": "File"}},
+			})
+		case strings.HasPrefix(r.URL.Path, "/Sessions/Playing"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+		token := createRegularUser(t, handler)
+		user := app.Auth.ValidateToken(token)
+		serverID := app.Upstream.Clients()[0].ID
+
+		seriesVID := testSeedSeriesGroupDeadFirst(t, app, serverID, deadSeries, liveSeries, "780030")
+		epVID := app.IDStore.GetOrCreateVirtualID(epOrig, serverID)
+		vMS, err := app.IDStore.GetMergeMediaSourceID(serverID, epOrig, epMS)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		pb := staleTestDoReq(t, handler, http.MethodPost, "/Items/"+epVID+"/PlaybackInfo?MediaSourceId="+vMS, map[string]any{}, token, "dev-6")
+		if pb.Code != http.StatusOK {
+			t.Fatalf("PlaybackInfo status=%d body=%s", pb.Code, pb.Body.String())
+		}
+		var pbData map[string]any
+		_ = json.Unmarshal(pb.Body.Bytes(), &pbData)
+		psID, _ := pbData["PlaySessionId"].(string)
+
+		// Start playback so cached entry holds deadSeries.
+		rrStart := staleTestDoReq(t, handler, http.MethodPost, "/Sessions/Playing", map[string]any{
+			"ItemId": epVID, "MediaSourceId": vMS, "PlaySessionId": psID, "PositionTicks": 100,
+		}, token, "dev-6")
+		if rrStart.Code != http.StatusNoContent {
+			t.Fatalf("Playing start status=%d body=%s", rrStart.Code, rrStart.Body.String())
+		}
+
+		// Replace parent series deadSeries -> liveSeries.
+		reqCtx := &RequestContext{ProxyUser: user}
+		app.replaceStaleSameServerInstances(reqCtx, seriesVID, serverID, []string{deadSeries}, liveSeries)
+
+		// Progress must keep liveSeries (never restore deadSeries).
+		rrProg := staleTestDoReq(t, handler, http.MethodPost, "/Sessions/Playing/Progress", map[string]any{
+			"ItemId": epVID, "MediaSourceId": vMS, "PlaySessionId": psID, "PositionTicks": 950,
+		}, token, "dev-6")
+		if rrProg.Code != http.StatusNoContent {
+			t.Fatalf("Progress status=%d body=%s", rrProg.Code, rrProg.Body.String())
+		}
+		if wp := app.WatchStore.GetProgress(user.UserID, epVID); wp == nil || wp.SeriesOriginalID != liveSeries {
+			t.Fatalf("after Progress expected SeriesOriginalID=%s, got %+v", liveSeries, wp)
+		}
+
+		// Expire lease and settle -> must auto-complete AND keep liveSeries.
+		app.PlaybackLimiter.mu.Lock()
+		if st := app.PlaybackLimiter.streams[streamKey{UserID: user.UserID, ServerID: serverID}]; st != nil {
+			st.LastHeartbeat = time.Now().Add(-4 * time.Minute)
+		}
+		app.PlaybackLimiter.mu.Unlock()
+		app.settleExpiredPlaybackLeases()
+
+		wp := app.WatchStore.GetProgress(user.UserID, epVID)
+		if wp == nil || !wp.Played || wp.SeriesOriginalID != liveSeries {
+			t.Fatalf("after lease expiry expected Played=true SeriesOriginalID=%s, got %+v", liveSeries, wp)
+		}
+	})
+}
+
+// Finding #7: Historical exact merge groups owning different sources of same (server, item)
+// do not delete each other's handles.
+func TestStaleSameServerHistoricalExactGroupHandlePreserved(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+	}))
+	defer up.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+		tok := createRegularUser(t, handler)
+		user := app.Auth.ValidateToken(tok)
+		serverID := app.Upstream.Clients()[0].ID
+
+		// Group 1 owns (serverID, "old-shared", "src-g1") and (serverID, "live-g1", "src-live").
+		g1VID := seedDeadNumericPrimaryGroup(t, app, serverID, "old-shared", "live-g1", "src-live", "780040", true)
+		hG1Only, err := app.IDStore.GetMergeMediaSourceID(serverID, "old-shared", "src-g1-only")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hShared, err := app.IDStore.GetMergeMediaSourceID(serverID, "old-shared", "src-g2")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Group 2 (exact policy) owns (serverID, "old-shared", "src-g2").
+		g2VID := "exact-group-2"
+		g2 := &mergeStoredGroup{
+			VirtualID: g2VID,
+			MediaType: "Movie",
+			Policy:    mergePolicyExact,
+			Members: []mergeStoredMember{
+				{
+					Ref:      mergeVersionRef{ServerID: serverID, ItemID: "old-shared", MediaSourceID: "src-g2", SourceIndex: 0},
+					Identity: mergeIdentity{Type: "Movie", Name: "Other Exact Movie"},
+				},
+			},
+		}
+		app.IDStore.mu.Lock()
+		if err := app.IDStore.db.withWriteTx(func() error { return app.IDStore.writeMergeGroupSQL(g2, nil) }); err != nil {
+			app.IDStore.mu.Unlock()
+			t.Fatal(err)
+		}
+		app.IDStore.publishMergeGroupLocked(g2, nil)
+		app.IDStore.mu.Unlock()
+
+		app.replaceStaleSameServerInstances(&RequestContext{ProxyUser: user}, g1VID, serverID, []string{"old-shared"}, "live-g1")
+
+		if app.IDStore.ResolveVirtualID(hG1Only) != nil {
+			t.Fatalf("expected unowned handle %s deleted", hG1Only)
+		}
+		if app.IDStore.ResolveVirtualID(hShared) == nil {
+			t.Fatalf("expected handle %s still owned by exact group 2 to be preserved", hShared)
+		}
+	})
+}
+
+// Finding #8: Cross-server priority [A-old, B, A-live] -> [A-live, B] in all group types.
+func TestStaleSameServerCrossServerPriorityPreserved(t *testing.T) {
+	newAuthSrv := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+		}))
+	}
+	upA := newAuthSrv()
+	defer upA.Close()
+	upB := newAuthSrv()
+	defer upB.Close()
+
+	withTempAppConfig(t, dualUpstreamConfig(upA.URL, upB.URL), func(app *App, handler http.Handler) {
+		tok := createRegularUser(t, handler)
+		user := app.Auth.ValidateToken(tok)
+		clients := app.Upstream.Clients()
+		srvA := clients[0].ID
+		srvB := clients[1].ID
+		reqCtx := &RequestContext{ProxyUser: user}
+
+		checkOrder := func(t *testing.T, name, vID, liveID, bID string) {
+			t.Helper()
+			app.IDStore.mu.RLock()
+			var insts []AdditionalInstance
+			if g := app.IDStore.storedMergeGroupLocked(vID); g != nil {
+				insts = mergeGroupInstances(g)
+			} else if e := app.IDStore.virtualToOriginal[vID]; e != nil {
+				insts = append([]AdditionalInstance{{ServerID: e.ServerID, OriginalID: e.OriginalID}}, e.OtherInstances...)
+			}
+			app.IDStore.mu.RUnlock()
+			want := []AdditionalInstance{{ServerID: srvA, OriginalID: liveID}, {ServerID: srvB, OriginalID: bID}}
+			if len(insts) != 2 || insts[0] != want[0] || insts[1] != want[1] {
+				t.Fatalf("%s order=%+v, want %+v", name, insts, want)
+			}
+		}
+
+		// Work and Exact groups
+		for _, policy := range []string{mergePolicyWork, mergePolicyExact} {
+			vID := "prio-" + policy
+			oldID, bID, liveID := "A-old-"+policy, "B-1-"+policy, "A-live-"+policy
+			g := &mergeStoredGroup{
+				VirtualID: vID,
+				MediaType: "Movie",
+				Policy:    policy,
+				Members: []mergeStoredMember{
+					{Ref: mergeVersionRef{ServerID: srvA, ItemID: oldID, MediaSourceID: "m1-" + policy}, Identity: mergeIdentity{Type: "Movie"}},
+					{Ref: mergeVersionRef{ServerID: srvB, ItemID: bID, MediaSourceID: "m2-" + policy}, Identity: mergeIdentity{Type: "Movie"}},
+					{Ref: mergeVersionRef{ServerID: srvA, ItemID: liveID, MediaSourceID: "m3-" + policy}, Identity: mergeIdentity{Type: "Movie"}},
+				},
+			}
+			app.IDStore.mu.Lock()
+			if err := app.IDStore.db.withWriteTx(func() error { return app.IDStore.writeMergeGroupSQL(g, nil) }); err != nil {
+				app.IDStore.mu.Unlock()
+				t.Fatal(err)
+			}
+			app.IDStore.publishMergeGroupLocked(g, nil)
+			app.IDStore.mu.Unlock()
+			app.replaceStaleSameServerInstances(reqCtx, vID, srvA, []string{oldID}, liveID)
+			checkOrder(t, policy, vID, liveID, bID)
+		}
+
+		// Legacy group
+		legacyVID := "prio-legacy"
+		lg := &mergeStoredGroup{
+			VirtualID: legacyVID,
+			MediaType: "Movie",
+			Policy:    mergePolicyLegacy,
+			LegacyItems: []AdditionalInstance{
+				{ServerID: srvA, OriginalID: "A-old-leg"},
+				{ServerID: srvB, OriginalID: "B-1-leg"},
+				{ServerID: srvA, OriginalID: "A-live-leg"},
+			},
+		}
+		app.IDStore.mu.Lock()
+		if err := app.IDStore.db.withWriteTx(func() error { return app.IDStore.writeMergeGroupSQL(lg, nil) }); err != nil {
+			app.IDStore.mu.Unlock()
+			t.Fatal(err)
+		}
+		app.IDStore.publishMergeGroupLocked(lg, nil)
+		app.IDStore.mu.Unlock()
+		app.replaceStaleSameServerInstances(reqCtx, legacyVID, srvA, []string{"A-old-leg"}, "A-live-leg")
+		checkOrder(t, "legacy", legacyVID, "A-live-leg", "B-1-leg")
+
+		// Mixed Legacy+Members group
+		mixedVID := "prio-mixed"
+		mg := &mergeStoredGroup{
+			VirtualID: mixedVID,
+			MediaType: "Movie",
+			Policy:    mergePolicyWork,
+			LegacyItems: []AdditionalInstance{
+				{ServerID: srvA, OriginalID: "A-old-mix"},
+				{ServerID: srvB, OriginalID: "B-1-mix"},
+			},
+			Members: []mergeStoredMember{
+				{Ref: mergeVersionRef{ServerID: srvA, ItemID: "A-live-mix", MediaSourceID: "m3-mix"}, Identity: mergeIdentity{Type: "Movie"}},
+			},
+		}
+		app.IDStore.mu.Lock()
+		if err := app.IDStore.db.withWriteTx(func() error { return app.IDStore.writeMergeGroupSQL(mg, nil) }); err != nil {
+			app.IDStore.mu.Unlock()
+			t.Fatal(err)
+		}
+		app.IDStore.publishMergeGroupLocked(mg, nil)
+		app.IDStore.mu.Unlock()
+		app.replaceStaleSameServerInstances(reqCtx, mixedVID, srvA, []string{"A-old-mix"}, "A-live-mix")
+		checkOrder(t, "mixed", mixedVID, "A-live-mix", "B-1-mix")
+
+		// Non-merge mapping
+		nmVID := app.IDStore.GetOrCreateVirtualID("A-old-nm", srvA)
+		app.IDStore.AssociateAdditionalInstance(nmVID, "B-1-nm", srvB)
+		app.IDStore.AssociateAdditionalInstance(nmVID, "A-live-nm", srvA)
+		app.replaceStaleSameServerInstances(reqCtx, nmVID, srvA, []string{"A-old-nm"}, "A-live-nm")
+		checkOrder(t, "non-merge", nmVID, "A-live-nm", "B-1-nm")
+	})
+}
+
+// Finding #9: Filtered ParentId query (Filters=IsFavorite) falls back cleanly on stale parent.
+func TestStaleSameServerFilteredParentIDFallback(t *testing.T) {
+	const (
+		deadParent = "80001"
+		liveParent = "80000000-1111-2222-3333-444444444444"
+		favOrig    = "fav-item-1"
+	)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+		case r.URL.Path == "/Items" || r.URL.Path == "/Users/u1/Items":
+			p := r.URL.Query().Get("ParentId")
+			if p == deadParent {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if p == liveParent {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Items": []any{map[string]any{
+						"Id": favOrig, "Name": "Favorite Film", "Type": "Movie", "ParentId": liveParent,
+					}},
+					"TotalRecordCount": 1,
+				})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/Users/u1/Items/"+deadParent:
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+		token := createRegularUser(t, handler)
+		userID := app.Auth.ValidateToken(token).UserID
+		serverID := app.Upstream.Clients()[0].ID
+
+		parentVID := app.IDStore.GetOrCreateVirtualID(deadParent, serverID)
+		app.IDStore.AssociateAdditionalInstance(parentVID, liveParent, serverID)
+		favVID := app.IDStore.GetOrCreateVirtualID(favOrig, serverID)
+		if err := app.WatchStore.SetFavorite(userID, favVID, true); err != nil {
+			t.Fatal(err)
+		}
+
+		rr := staleTestDoReq(t, handler, http.MethodGet, "/Users/"+userID+"/Items?ParentId="+parentVID+"&Filters=IsFavorite", nil, token, "d")
+		if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Favorite Film") {
+			t.Fatalf("filtered ParentId fallback status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		got := app.IDStore.ResolveVirtualID(parentVID)
+		if got == nil || got.OriginalID != liveParent || len(got.OtherInstances) != 0 {
+			t.Fatalf("expected deadParent replaced by %s, got %+v", liveParent, got)
+		}
+	})
+}
+
+// Finding #10: Legacy playback and lease expiry succeed and auto-complete on a secondary same-server version.
+func TestStaleSameServerLegacyPlaybackAndExpirySecondaryVersion(t *testing.T) {
+	const (
+		deadNum  = "90001"
+		liveUUID = "90000000-1111-2222-3333-444444444444"
+		liveMS   = "ms-legacy-sec"
+		tmdb     = "780060"
+	)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+		case r.URL.Path == "/Users/u1/Items/"+deadNum:
+			w.WriteHeader(http.StatusInternalServerError) // Keep deadNum first.
+		case r.URL.Path == "/Users/u1/Items/"+liveUUID:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id": liveUUID, "Type": "Movie", "Name": "Secondary Legacy",
+				"ProductionYear": 2024, "ProviderIds": map[string]any{"Tmdb": tmdb},
+				"RunTimeTicks": int64(1000),
+				"MediaSources": []any{map[string]any{"Id": liveMS, "Container": "mp4", "Protocol": "File", "RunTimeTicks": int64(1000)}},
+			})
+		case r.URL.Path == "/Items/"+liveUUID+"/PlaybackInfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"PlaySessionId": "ps-leg-sec",
+				"MediaSources":  []any{map[string]any{"Id": liveMS, "Container": "mp4", "Protocol": "File", "RunTimeTicks": int64(1000)}},
+			})
+		case strings.HasPrefix(r.URL.Path, "/Users/u1/PlayingItems/"+liveUUID):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+		token := createRegularUser(t, handler)
+		userID := app.Auth.ValidateToken(token).UserID
+		serverID := app.Upstream.Clients()[0].ID
+
+		vID := seedDeadNumericPrimaryGroup(t, app, serverID, deadNum, liveUUID, liveMS, tmdb, false)
+		vMS, err := app.IDStore.GetMergeMediaSourceID(serverID, liveUUID, liveMS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pb := staleTestDoReq(t, handler, http.MethodPost, "/Items/"+vID+"/PlaybackInfo?MediaSourceId="+vMS, map[string]any{}, token, "dev-leg")
+		if pb.Code != http.StatusOK {
+			t.Fatalf("PlaybackInfo status=%d body=%s", pb.Code, pb.Body.String())
+		}
+		var pbData map[string]any
+		_ = json.Unmarshal(pb.Body.Bytes(), &pbData)
+		psID, _ := pbData["PlaySessionId"].(string)
+
+		q := "MediaSourceId=" + vMS + "&PlaySessionId=" + psID
+		if rr := staleTestDoReq(t, handler, http.MethodPost, "/Users/"+userID+"/PlayingItems/"+vID+"?"+q+"&PositionTicks=100", nil, token, "dev-leg"); rr.Code != http.StatusNoContent {
+			t.Fatalf("legacy start status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		if rr := staleTestDoReq(t, handler, http.MethodPost, "/Users/"+userID+"/PlayingItems/"+vID+"/Progress?"+q+"&PositionTicks=950", nil, token, "dev-leg"); rr.Code != http.StatusNoContent {
+			t.Fatalf("legacy progress status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		if wp := app.WatchStore.GetProgress(userID, vID); wp == nil || wp.PositionTicks != 950 || wp.OriginalItemID != liveUUID {
+			t.Fatalf("expected progress 950 on secondary %s, got %+v", liveUUID, wp)
+		}
+
+		// Lease expiry must auto-complete on secondary version.
+		app.PlaybackLimiter.mu.Lock()
+		if st := app.PlaybackLimiter.streams[streamKey{UserID: userID, ServerID: serverID}]; st != nil {
+			st.LastHeartbeat = time.Now().Add(-4 * time.Minute)
+		}
+		app.PlaybackLimiter.mu.Unlock()
+		app.settleExpiredPlaybackLeases()
+
+		if wp := app.WatchStore.GetProgress(userID, vID); wp == nil || !wp.Played || wp.OriginalItemID != liveUUID {
+			t.Fatalf("expected auto-completed secondary %s, got %+v", liveUUID, wp)
+		}
+
+		// Stopped on a fresh secondary session should also succeed.
+		rr2 := staleTestDoReq(t, handler, http.MethodPost, "/Items/"+vID+"/PlaybackInfo?MediaSourceId="+vMS, map[string]any{}, token, "dev-leg")
+		if rr2.Code != http.StatusOK {
+			t.Fatalf("second PlaybackInfo status=%d", rr2.Code)
+		}
+		_ = json.Unmarshal(rr2.Body.Bytes(), &pbData)
+		psID2, _ := pbData["PlaySessionId"].(string)
+		q2 := "MediaSourceId=" + vMS + "&PlaySessionId=" + psID2
+		if rr := staleTestDoReq(t, handler, http.MethodPost, "/Users/"+userID+"/PlayingItems/"+vID+"?"+q2+"&PositionTicks=100", nil, token, "dev-leg"); rr.Code != http.StatusNoContent {
+			t.Fatalf("second legacy start status=%d", rr.Code)
+		}
+		if rr := staleTestDoReq(t, handler, http.MethodDelete, "/Users/"+userID+"/PlayingItems/"+vID+"?"+q2+"&PositionTicks=400", nil, token, "dev-leg"); rr.Code != http.StatusNoContent {
+			t.Fatalf("legacy stop status=%d", rr.Code)
+		}
+	})
+}
+
+// Finding #13: Replacement log output must NOT contain raw upstream stale or live UUIDs.
+func TestStaleSameServerLogSanitization(t *testing.T) {
+	const (
+		deadUUID = "dead0000-1111-2222-3333-444444444444"
+		liveUUID = "live0000-5555-6666-7777-888888888888"
+	)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+	}))
+	defer up.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+		tok := createRegularUser(t, handler)
+		user := app.Auth.ValidateToken(tok)
+		serverID := app.Upstream.Clients()[0].ID
+
+		vID := seedDeadNumericPrimaryGroup(t, app, serverID, deadUUID, liveUUID, "ms-log-1", "780070", false)
+		app.replaceStaleSameServerInstances(&RequestContext{ProxyUser: user}, vID, serverID, []string{deadUUID}, liveUUID)
+
+		found := false
+		for _, entry := range app.Logger.Entries(100) {
+			if strings.Contains(entry.Message, "Replaced 1 stale same-server ID(s)") {
+				found = true
+				if strings.Contains(entry.Message, deadUUID) || strings.Contains(entry.Message, liveUUID) {
+					t.Fatalf("log leaked raw upstream ID: %s", entry.Message)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("expected sanitized replacement log entry")
+		}
+	})
+}

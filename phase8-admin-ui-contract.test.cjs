@@ -296,7 +296,7 @@ test('user rows start with the administrator and do not display plaintext creden
   const markup = render(Users, {}, { users: [user, bob], upstream: [node], settings });
   assert.ok(markup.indexOf('管理员（我）') < markup.indexOf('alice'));
   assert.match(markup, /续播保留/);
-  assert.match(markup, /title="管理员继续播放由上游服务端维护">—/);
+  assert.match(markup, /title="管理员继续播放由上游服务端维护" aria-label="管理员继续播放由上游服务端维护">—/);
   assert.match(markup, /不限/);
   assert.match(markup, /30 天/);
   assert.match(markup, /无权限/);

@@ -593,6 +593,11 @@ func (a *App) filterParentScopedRawItems(
 }
 
 func (a *App) fetchContainerFallbackItems(ctx context.Context, reqCtx *RequestContext, parent *routeResolution, baseQuery url.Values, rawQuery url.Values, wanted map[string]bool) ([]map[string]any, bool, error) {
+	items, fullSources, _, err := a.fetchContainerFallbackItemsWithStatus(ctx, reqCtx, parent, baseQuery, rawQuery, wanted)
+	return items, fullSources, err
+}
+
+func (a *App) fetchContainerFallbackItemsWithStatus(ctx context.Context, reqCtx *RequestContext, parent *routeResolution, baseQuery url.Values, rawQuery url.Values, wanted map[string]bool) ([]map[string]any, bool, bool, error) {
 	scanQuery := cloneValues(baseQuery)
 	deleteQueryKeysInsensitive(scanQuery, "StartIndex", "Limit", "Ids", "ItemIds")
 	removePathScopedItemsUserQuery(scanQuery)
@@ -606,24 +611,30 @@ func (a *App) fetchContainerFallbackItems(ctx context.Context, reqCtx *RequestCo
 	seenRawIDs := make(map[string]struct{})
 	matched := make([]map[string]any, 0, len(wanted))
 	matchedIDs := make(map[string]struct{}, len(wanted))
+	exact200 := true
+	gotPage := false
 
 	for {
 		if ctx.Err() != nil {
-			return nil, fullSources, ctx.Err()
+			return nil, fullSources, false, ctx.Err()
 		}
 		pageQuery := cloneValues(scanQuery)
 		pageQuery.Set("StartIndex", strconv.Itoa(startIndex))
 		pageQuery.Set("Limit", strconv.Itoa(pageLimit))
-		payload, err := parent.Client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Users/"+parent.Client.clientUserID()+"/Items", pageQuery, nil)
+		payload, status, err := parent.Client.requestJSONWithStatus(ctx, reqCtx, a.Identity, http.MethodGet, "/Users/"+parent.Client.clientUserID()+"/Items", pageQuery, nil)
 		if err != nil {
-			return nil, fullSources, err
+			return nil, fullSources, false, err
+		}
+		gotPage = true
+		if status != http.StatusOK || !validShowsCollection(payload) {
+			exact200 = false
 		}
 		a.watchLifecycleMu.RLock()
 		scope := a.mediaAccessScopeLocked(reqCtx)
 		_, allowed := scope.allowed[parent.ServerID]
 		a.watchLifecycleMu.RUnlock()
 		if !allowed {
-			return nil, fullSources, errMediaAccessDenied
+			return nil, fullSources, false, errMediaAccessDenied
 		}
 
 		pageItems := asItems(payload)
@@ -664,7 +675,7 @@ func (a *App) fetchContainerFallbackItems(ctx context.Context, reqCtx *RequestCo
 			break
 		}
 	}
-	return matched, fullSources, nil
+	return matched, fullSources, exact200 && gotPage, nil
 }
 
 func (a *App) fallbackContainerLocalUserFilter(w http.ResponseWriter, r *http.Request, reqCtx *RequestContext, filter userStateFilter, baseQuery url.Values, parent *routeResolution, budget *batchItemBudget, wanted map[string]bool) {
@@ -692,7 +703,7 @@ func (a *App) fallbackContainerLocalUserFilter(w http.ResponseWriter, r *http.Re
 	a.writePagedUserItems(w, r, kept)
 }
 
-func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, reqCtx *RequestContext, filter userStateFilter, baseQuery url.Values, parent *routeResolution) {
+func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, reqCtx *RequestContext, filter userStateFilter, baseQuery url.Values, parent *routeResolution, parentVirtualID string) {
 	rows, err := a.localVisibleUserStateRows(reqCtx, filter)
 	if err != nil || len(rows) == 0 {
 		a.writePagedUserItems(w, r, nil)
@@ -713,85 +724,207 @@ func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, 
 	ensureExactLookupFilterFields(query, r.URL.Query())
 
 	if parent != nil {
-		a.watchLifecycleMu.RLock()
-		scope := a.mediaAccessScopeLocked(reqCtx)
-		var originalIDs []string
-		wantedOrig := make(map[string]bool)
-		for _, row := range rows {
-			resolved := a.IDStore.ResolveVirtualID(row.VirtualItemID)
-			for _, inst := range authorizedMediaInstances(scope, resolved) {
-				if inst.ServerID != parent.ServerID || inst.OriginalID == "" {
-					continue
-				}
-				if !wantedOrig[inst.OriginalID] {
-					wantedOrig[inst.OriginalID] = true
-					originalIDs = append(originalIDs, inst.OriginalID)
-				}
-			}
-		}
-		a.watchLifecycleMu.RUnlock()
-		if len(originalIDs) == 0 || parent.Client == nil || !parent.Client.IsOnline() {
-			a.writePagedUserItems(w, r, nil)
-			return
-		}
-
+		parentInstances := a.collectAllowedInstances(reqCtx, parent)
 		recursive := strings.EqualFold(strings.TrimSpace(firstQueryValue(r.URL.Query(), "Recursive", "recursive")), "true")
-		ancestorCache := make(map[string]bool)
-		allItems := make([]map[string]any, 0, len(originalIDs))
-		seenIDs := make(map[string]struct{}, len(originalIDs))
 		hidden := a.hiddenLibrariesFor(reqCtx)
-		budget := &batchItemBudget{}
-		for _, chunk := range chunkBatchIDs(originalIDs, maxBatchIDCount, maxBatchIDsQueryBytes) {
-			chunkQuery := cloneValues(query)
-			chunkQuery.Set("Ids", strings.Join(chunk, ","))
-			payload, batchFullSources, reqErr := a.requestBatchItemsManaged(r.Context(), reqCtx, parent.Client, chunkQuery, budget)
-			if reqErr != nil {
-				if errors.Is(reqErr, errBatchItemBudgetExhausted) && len(allItems) > 0 {
-					if !a.requireServerAccess(w, r, parent) {
-						return
-					}
-					break
-				}
-				writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream items request failed"})
-				return
+		usedBudget := 0
+		staleParentByServer := map[string][]string{}
+		var winningParent *routeResolution
+		var winningAllItems []map[string]any
+		winningExact200 := false
+		winningUsedDetailFallback := false
+		winningContainerExact200 := false
+		attempted := false
+		hadError := false
+
+		for idx, inst := range parentInstances {
+			if !a.isServerAllowed(reqCtx, inst.ServerID) || inst.Client == nil || !inst.Client.IsOnline() {
+				continue
 			}
-			if !a.requireServerAccess(w, r, parent) {
-				return
-			}
-			rawItems := asItems(payload)
-			rawItems, needFallback, canceled := a.filterParentScopedRawItems(r.Context(), reqCtx, parent, rawItems, recursive, ancestorCache)
-			if canceled {
-				if !a.requireServerAccess(w, r, parent) {
-					return
-				}
-				return
-			}
-			if needFallback {
-				if !a.requireServerAccess(w, r, parent) {
-					return
-				}
-				a.fallbackContainerLocalUserFilter(w, r, reqCtx, filter, query, parent, budget, wantedOrig)
-				return
-			}
-			if len(hidden) > 0 {
-				filteredResults := []upstreamItemsResult{{ServerID: parent.ServerID, Items: rawItems}}
-				dropHiddenLibraryViews(filteredResults, hidden)
-				rawItems = filteredResults[0].Items
-			}
-			rawItems = filterItemsByExactQueryPredicates(rawItems, r.URL.Query())
-			items := a.rewriteMergeResponseItems(r, rawItems, parent.ServerID, mergeFullSources || batchFullSources, budget)
-			for _, item := range items {
-				id := itemID(item)
-				if id != "" {
-					if _, dup := seenIDs[id]; dup {
+			a.watchLifecycleMu.RLock()
+			scope := a.mediaAccessScopeLocked(reqCtx)
+			var originalIDs []string
+			wantedOrig := make(map[string]bool)
+			for _, row := range rows {
+				resolved := a.IDStore.ResolveVirtualID(row.VirtualItemID)
+				for _, itemInst := range authorizedMediaInstances(scope, resolved) {
+					if itemInst.ServerID != inst.ServerID || itemInst.OriginalID == "" {
 						continue
 					}
-					seenIDs[id] = struct{}{}
+					if !wantedOrig[itemInst.OriginalID] {
+						wantedOrig[itemInst.OriginalID] = true
+						originalIDs = append(originalIDs, itemInst.OriginalID)
+					}
 				}
-				allItems = append(allItems, item)
+			}
+			a.watchLifecycleMu.RUnlock()
+			if len(originalIDs) == 0 {
+				continue
+			}
+
+			attempted = true
+			instQuery := cloneValues(query)
+			instQuery.Set("ParentId", inst.OriginalID)
+			attemptParent := &routeResolution{OriginalID: inst.OriginalID, ServerID: inst.ServerID, Client: inst.Client}
+			ancestorCache := make(map[string]bool)
+			allItems := make([]map[string]any, 0, len(originalIDs))
+			seenIDs := make(map[string]struct{}, len(originalIDs))
+			attemptBudget := &batchItemBudget{requests: usedBudget}
+			attemptOK := true
+			attemptAllExact200 := true
+			attemptUsedDetailFallback := false
+			attemptContainerFallback := false
+			attemptContainerExact200 := false
+			attemptRawCount := 0
+
+			for _, chunk := range chunkBatchIDs(originalIDs, maxBatchIDCount, maxBatchIDsQueryBytes) {
+				chunkQuery := cloneValues(instQuery)
+				chunkQuery.Set("Ids", strings.Join(chunk, ","))
+				payload, batchFullSources, chunkExact200, chunkDetail, reqErr := a.requestBatchItemsManagedWithStatus(r.Context(), reqCtx, inst.Client, chunkQuery, attemptBudget)
+				if reqErr != nil {
+					if errors.Is(reqErr, errBatchItemBudgetExhausted) && len(allItems) > 0 {
+						if !a.requireServerAccess(w, r, attemptParent) {
+							return
+						}
+						break
+					}
+					if isStaleUpstreamItemStatus(reqErr) && len(allItems) == 0 {
+						staleParentByServer[inst.ServerID] = appendUniqueString(staleParentByServer[inst.ServerID], inst.OriginalID)
+						attemptOK = false
+						hadError = true
+						break
+					}
+					if r.Context().Err() != nil {
+						return
+					}
+					hadError = true
+					attemptOK = false
+					usedBudget = max(usedBudget, attemptBudget.used())
+					writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream items request failed"})
+					return
+				}
+				if !chunkExact200 {
+					attemptAllExact200 = false
+				}
+				if chunkDetail {
+					attemptUsedDetailFallback = true
+				}
+				if !a.requireServerAccess(w, r, attemptParent) {
+					return
+				}
+				rawItems := asItems(payload)
+				attemptRawCount += len(rawItems)
+				rawItems, needFallback, canceled := a.filterParentScopedRawItems(r.Context(), reqCtx, attemptParent, rawItems, recursive, ancestorCache)
+				if canceled {
+					if !a.requireServerAccess(w, r, attemptParent) {
+						return
+					}
+					return
+				}
+				if needFallback {
+					if !a.requireServerAccess(w, r, attemptParent) {
+						return
+					}
+					fbItems, fbFullSources, fbExact200, scanErr := a.fetchContainerFallbackItemsWithStatus(r.Context(), reqCtx, attemptParent, instQuery, r.URL.Query(), wantedOrig)
+					if scanErr != nil {
+						if errors.Is(scanErr, errMediaAccessDenied) {
+							a.requireServerAccess(w, r, attemptParent)
+							return
+						}
+						if isStaleUpstreamItemStatus(scanErr) && len(allItems) == 0 {
+							staleParentByServer[inst.ServerID] = appendUniqueString(staleParentByServer[inst.ServerID], inst.OriginalID)
+							attemptOK = false
+							hadError = true
+							break
+						}
+						if r.Context().Err() != nil {
+							return
+						}
+						writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream items request failed"})
+						return
+					}
+					if !a.requireServerAccess(w, r, attemptParent) {
+						return
+					}
+					attemptContainerFallback = true
+					attemptContainerExact200 = fbExact200
+					rawItems = fbItems
+					batchFullSources = fbFullSources
+					allItems = allItems[:0]
+					seenIDs = make(map[string]struct{}, len(rawItems))
+				}
+				if len(hidden) > 0 {
+					filteredResults := []upstreamItemsResult{{ServerID: attemptParent.ServerID, Items: rawItems}}
+					dropHiddenLibraryViews(filteredResults, hidden)
+					rawItems = filteredResults[0].Items
+				}
+				rawItems = filterItemsByExactQueryPredicates(rawItems, r.URL.Query())
+				items := a.rewriteMergeResponseItems(r, rawItems, attemptParent.ServerID, mergeFullSources || batchFullSources, attemptBudget)
+				for _, item := range items {
+					id := itemID(item)
+					if id != "" {
+						if _, dup := seenIDs[id]; dup {
+							continue
+						}
+						seenIDs[id] = struct{}{}
+					}
+					allItems = append(allItems, item)
+				}
+				if attemptContainerFallback {
+					break
+				}
+			}
+			usedBudget = max(usedBudget, attemptBudget.used())
+			if !attemptOK {
+				continue
+			}
+			hasMoreSameServer := false
+			for _, rem := range parentInstances[idx+1:] {
+				if rem.ServerID == inst.ServerID {
+					hasMoreSameServer = true
+					break
+				}
+			}
+			if attemptUsedDetailFallback && !attemptContainerFallback && attemptRawCount > 0 && len(allItems) == 0 && hasMoreSameServer {
+				continue
+			}
+			winningParent = attemptParent
+			winningAllItems = allItems
+			winningExact200 = attemptAllExact200
+			winningUsedDetailFallback = attemptUsedDetailFallback
+			winningContainerExact200 = attemptContainerExact200
+			break
+		}
+
+		if winningParent == nil {
+			if !attempted || !hadError {
+				a.writePagedUserItems(w, r, nil)
+				return
+			}
+			if r.Context().Err() == nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream items request failed"})
+			}
+			return
+		}
+		if parentVirtualID != "" {
+			if staleIDs := staleParentByServer[winningParent.ServerID]; len(staleIDs) > 0 {
+				canReplace := winningContainerExact200
+				if !canReplace && winningExact200 && !winningUsedDetailFallback {
+					allConfirmed := true
+					for _, staleID := range staleIDs {
+						if !a.confirmStaleUpstreamItemID(r.Context(), reqCtx, winningParent.Client, staleID) {
+							allConfirmed = false
+							break
+						}
+					}
+					canReplace = allConfirmed
+				}
+				if canReplace {
+					a.replaceStaleSameServerInstances(reqCtx, parentVirtualID, winningParent.ServerID, staleIDs, winningParent.OriginalID)
+				}
 			}
 		}
-		kept, recency := a.filterItemsByLocalUserState(r, allItems, filter)
+		kept, recency := a.filterItemsByLocalUserState(r, winningAllItems, filter)
 		localItemSort(kept, r.URL.Query(), recency)
 		a.writePagedUserItems(w, r, kept)
 		return

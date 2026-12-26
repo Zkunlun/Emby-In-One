@@ -56,7 +56,7 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 		clearRootMediaParent(query)
 		reqCtx := requestContextFrom(r.Context())
 		if filter.hasPositiveLocalPredicate() {
-			a.serveExactLocalUserFilter(w, r, reqCtx, filter, query, nil)
+			a.serveExactLocalUserFilter(w, r, reqCtx, filter, query, nil, "")
 			return
 		}
 		// A regular user's IsUnplayed-only filter cannot be forwarded to the shared
@@ -217,9 +217,8 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		isBatch := hasBatchItemIDs(query)
 		reqCtx := requestContextFrom(r.Context())
 		if localFilter && !isBatch && filter.hasPositiveLocalPredicate() {
-			query.Set("ParentId", resolved.OriginalID)
 			removePathScopedItemsUserQuery(query)
-			a.serveExactLocalUserFilter(w, r, reqCtx, filter, query, resolved)
+			a.serveExactLocalUserFilter(w, r, reqCtx, filter, query, resolved, parentID)
 			return
 		}
 		if isBatch && !localFilter {
@@ -241,6 +240,7 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		var budget *batchItemBudget
 		var translated url.Values
 		var winning seriesInstance
+		winningExact200 := false
 		for _, inst := range instances {
 			if !a.isServerAllowed(reqCtx, inst.ServerID) {
 				continue
@@ -250,6 +250,7 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			instFullSources := fullSources
 			var instBudget *batchItemBudget
 			var instTranslated url.Values
+			instExact200 := false
 			if isBatch {
 				var ok bool
 				if localFilter {
@@ -271,7 +272,11 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 					payload, instFullSources, err = a.requestBatchItems(r.Context(), reqCtx, inst.Client, instTranslated, instBudget)
 				}
 			} else {
-				payload, err = inst.Client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Users/"+inst.Client.clientUserID()+"/Items", instQuery, nil)
+				var status int
+				payload, status, err = inst.Client.requestJSONWithStatus(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Users/"+inst.Client.clientUserID()+"/Items", instQuery, nil)
+				if err == nil && status == http.StatusOK && validShowsCollection(payload) {
+					instExact200 = true
+				}
 			}
 			if err != nil {
 				if isStaleUpstreamItemStatus(err) {
@@ -281,6 +286,7 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			winning = inst
+			winningExact200 = instExact200
 			fullSources = instFullSources
 			budget = instBudget
 			translated = instTranslated
@@ -293,8 +299,10 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream items request failed"})
 			return
 		}
-		if staleIDs := staleIDsByServer[winning.ServerID]; len(staleIDs) > 0 {
-			a.replaceStaleSameServerInstances(parentID, winning.ServerID, staleIDs, winning.OriginalID)
+		if !isBatch && winningExact200 {
+			if staleIDs := staleIDsByServer[winning.ServerID]; len(staleIDs) > 0 {
+				a.replaceStaleSameServerInstances(reqCtx, parentID, winning.ServerID, staleIDs, winning.OriginalID)
+			}
 		}
 		resolved = &routeResolution{OriginalID: winning.OriginalID, ServerID: winning.ServerID, Client: winning.Client}
 		if !a.requireServerAccess(w, r, resolved) {
@@ -372,7 +380,7 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	}
 	filter, localFilter := a.prepareLocalUserFilter(w, r, query)
 	if localFilter && filter.hasPositiveLocalPredicate() {
-		a.serveExactLocalUserFilter(w, r, requestContextFrom(r.Context()), filter, query, nil)
+		a.serveExactLocalUserFilter(w, r, requestContextFrom(r.Context()), filter, query, nil, "")
 		return
 	}
 	nativeSort := hasNativeItemSort(r.URL.Query())
@@ -445,6 +453,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 		var err error
 		var fullSources bool
 		var winning seriesInstance
+		winningExact200 := false
 		for _, inst := range instances {
 			if !a.isServerAllowed(reqCtx, inst.ServerID) {
 				continue
@@ -453,7 +462,8 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 			instQuery.Set("ParentId", inst.OriginalID)
 			instQuery.Set("UserId", inst.Client.clientUserID())
 			instFullSources := requestMergeFields(instQuery)
-			payload, err = inst.Client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Users/"+inst.Client.clientUserID()+"/Items/Latest", instQuery, nil)
+			var status int
+			payload, status, err = inst.Client.requestJSONWithStatus(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Users/"+inst.Client.clientUserID()+"/Items/Latest", instQuery, nil)
 			if err != nil {
 				if isStaleUpstreamItemStatus(err) {
 					staleIDsByServer[inst.ServerID] = appendUniqueString(staleIDsByServer[inst.ServerID], inst.OriginalID)
@@ -462,6 +472,7 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			winning = inst
+			winningExact200 = status == http.StatusOK && validLatestItemsPayload(payload)
 			fullSources = instFullSources
 			break
 		}
@@ -471,8 +482,10 @@ func (a *App) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream latest items request failed"})
 			return
 		}
-		if staleIDs := staleIDsByServer[winning.ServerID]; len(staleIDs) > 0 {
-			a.replaceStaleSameServerInstances(parentID, winning.ServerID, staleIDs, winning.OriginalID)
+		if winningExact200 {
+			if staleIDs := staleIDsByServer[winning.ServerID]; len(staleIDs) > 0 {
+				a.replaceStaleSameServerInstances(reqCtx, parentID, winning.ServerID, staleIDs, winning.OriginalID)
+			}
 		}
 		resolved = &routeResolution{OriginalID: winning.OriginalID, ServerID: winning.ServerID, Client: winning.Client}
 		if !a.requireServerAccess(w, r, resolved) {
@@ -567,13 +580,15 @@ func (a *App) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 	var payload any
 	var err error
 	var winning seriesInstance
+	winningExact200 := false
 	for _, inst := range instances {
 		if !a.isServerAllowed(reqCtx, inst.ServerID) {
 			continue
 		}
 		query := cloneValues(baseQuery)
 		query.Set("UserId", inst.Client.clientUserID())
-		payload, err = inst.Client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Items/"+inst.OriginalID+"/Similar", query, nil)
+		var status int
+		payload, status, err = inst.Client.requestJSONWithStatus(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Items/"+inst.OriginalID+"/Similar", query, nil)
 		if err != nil {
 			if isStaleUpstreamItemStatus(err) {
 				staleIDsByServer[inst.ServerID] = appendUniqueString(staleIDsByServer[inst.ServerID], inst.OriginalID)
@@ -582,6 +597,7 @@ func (a *App) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		winning = inst
+		winningExact200 = status == http.StatusOK && validShowsCollection(payload)
 		break
 	}
 	if winning.Client == nil || err != nil {
@@ -589,8 +605,10 @@ func (a *App) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream similar items request failed"})
 		return
 	}
-	if staleIDs := staleIDsByServer[winning.ServerID]; len(staleIDs) > 0 {
-		a.replaceStaleSameServerInstances(itemID, winning.ServerID, staleIDs, winning.OriginalID)
+	if winningExact200 {
+		if staleIDs := staleIDsByServer[winning.ServerID]; len(staleIDs) > 0 {
+			a.replaceStaleSameServerInstances(reqCtx, itemID, winning.ServerID, staleIDs, winning.OriginalID)
+		}
 	}
 	resolved = &routeResolution{OriginalID: winning.OriginalID, ServerID: winning.ServerID, Client: winning.Client}
 	if !a.requireServerAccess(w, r, resolved) {
@@ -634,13 +652,15 @@ func (a *App) handleItemThemeMedia(w http.ResponseWriter, r *http.Request) {
 	var payload any
 	var err error
 	var winning seriesInstance
+	winningExact200 := false
 	for _, inst := range instances {
 		if !a.isServerAllowed(reqCtx, inst.ServerID) {
 			continue
 		}
 		query := cloneValues(baseQuery)
 		query.Set("UserId", inst.Client.clientUserID())
-		payload, err = inst.Client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Items/"+inst.OriginalID+"/ThemeMedia", query, nil)
+		var status int
+		payload, status, err = inst.Client.requestJSONWithStatus(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Items/"+inst.OriginalID+"/ThemeMedia", query, nil)
 		if err != nil {
 			if isStaleUpstreamItemStatus(err) {
 				staleIDsByServer[inst.ServerID] = appendUniqueString(staleIDsByServer[inst.ServerID], inst.OriginalID)
@@ -649,6 +669,7 @@ func (a *App) handleItemThemeMedia(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		winning = inst
+		winningExact200 = status == http.StatusOK && validThemeMediaPayload(payload)
 		break
 	}
 	if winning.Client == nil || err != nil {
@@ -657,8 +678,10 @@ func (a *App) handleItemThemeMedia(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Upstream theme media request failed"})
 		return
 	}
-	if staleIDs := staleIDsByServer[winning.ServerID]; len(staleIDs) > 0 {
-		a.replaceStaleSameServerInstances(itemID, winning.ServerID, staleIDs, winning.OriginalID)
+	if winningExact200 {
+		if staleIDs := staleIDsByServer[winning.ServerID]; len(staleIDs) > 0 {
+			a.replaceStaleSameServerInstances(reqCtx, itemID, winning.ServerID, staleIDs, winning.OriginalID)
+		}
 	}
 	resolved = &routeResolution{OriginalID: winning.OriginalID, ServerID: winning.ServerID, Client: winning.Client}
 	if !a.requireServerAccess(w, r, resolved) {

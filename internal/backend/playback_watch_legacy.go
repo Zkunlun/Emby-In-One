@@ -69,9 +69,16 @@ func (a *App) resolveLegacyWatchTarget(r *http.Request) (*routeResolution, url.V
 	return &routeResolution{OriginalID: originalItemID, ServerID: serverID, Client: client}, query, true
 }
 
-func (a *App) legacyWatchEvent(r *http.Request, serverID string, query url.Values, kind playbackWatchEventKind) (string, string, playbackWatchEvent, bool) {
-	virtualItemID, originalItemID := a.watchItemIdentity(r.PathValue("itemId"), serverID)
+func (a *App) legacyWatchEvent(r *http.Request, serverID, originalItemID string, query url.Values, kind playbackWatchEventKind) (string, string, playbackWatchEvent, bool) {
+	virtualItemID, primaryOriginalID := a.watchItemIdentity(r.PathValue("itemId"), serverID)
 	empty := playbackWatchEvent{}
+	if originalItemID != "" {
+		if !a.watchItemHasOriginalID(virtualItemID, serverID, originalItemID) {
+			return "", "", empty, false
+		}
+	} else {
+		originalItemID = primaryOriginalID
+	}
 	mediaID, err := explicitMediaSourceID(query, nil)
 	playSessionID, ok := legacyPlaySessionID(query)
 	if originalItemID == "" || err != nil || !ok {
@@ -94,16 +101,16 @@ func (a *App) legacyWatchEvent(r *http.Request, serverID string, query url.Value
 	return virtualItemID, playSessionID, event, true
 }
 
-func (a *App) admitLegacyWatchRequest(r *http.Request, serverID string, query url.Values, kind playbackWatchEventKind) *http.Request {
-	itemID, sessionID, event, ok := a.legacyWatchEvent(r, serverID, query, kind)
+func (a *App) admitLegacyWatchRequest(r *http.Request, serverID, originalItemID string, query url.Values, kind playbackWatchEventKind) *http.Request {
+	itemID, sessionID, event, ok := a.legacyWatchEvent(r, serverID, originalItemID, query, kind)
 	if !ok {
 		return a.admitPlaybackWatchRequest(r, "", "", playbackWatchEvent{Kind: kind})
 	}
 	return a.admitPlaybackWatchRequest(r, itemID, sessionID, event)
 }
 
-func (a *App) recordLegacyWatchEvent(r *http.Request, serverID string, query url.Values, kind playbackWatchEventKind) {
-	itemID, sessionID, event, ok := a.legacyWatchEvent(r, serverID, query, kind)
+func (a *App) recordLegacyWatchEvent(r *http.Request, serverID, originalItemID string, query url.Values, kind playbackWatchEventKind) {
+	itemID, sessionID, event, ok := a.legacyWatchEvent(r, serverID, originalItemID, query, kind)
 	if ok {
 		a.recordPlaybackWatchEvent(r, itemID, sessionID, event)
 	}

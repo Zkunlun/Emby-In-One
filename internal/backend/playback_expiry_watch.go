@@ -37,8 +37,8 @@ func (a *App) settleExpiredPlaybackLease(lease expiredPlaybackLease) {
 		!configuredSourceIDs(a.ConfigStore.Snapshot())[lease.Key.ServerID] {
 		return
 	}
-	itemID, originalID := a.watchItemIdentity(lease.Entry.ItemID, lease.Key.ServerID)
-	if itemID == "" || originalID == "" {
+	itemID, _ := a.watchItemIdentity(lease.Entry.ItemID, lease.Key.ServerID)
+	if itemID == "" {
 		return
 	}
 
@@ -56,12 +56,14 @@ func (a *App) settleExpiredPlaybackLease(lease expiredPlaybackLease) {
 		return
 	}
 	session := state.Session
+	actualOriginalID := session.Source.OriginalItemID
 	if !session.identified() || session.ProxyUserID != lease.Key.UserID ||
 		session.PlaybackDeviceID != lease.Entry.DeviceID ||
 		session.PlaySessionID != lease.Entry.PlaySessionID ||
 		session.Source.ServerID != lease.Key.ServerID ||
-		session.Source.OriginalItemID != originalID ||
-		!a.IDStore.MergeMemberAllowed(itemID, lease.Key.ServerID, originalID, session.Source.MediaSourceID) {
+		actualOriginalID == "" ||
+		!a.watchItemHasOriginalID(itemID, lease.Key.ServerID, actualOriginalID) ||
+		!a.IDStore.MergeMemberAllowed(itemID, lease.Key.ServerID, actualOriginalID, session.Source.MediaSourceID) {
 		return
 	}
 	// Locate precisely the last committed media-source version. A different
@@ -79,7 +81,7 @@ func (a *App) settleExpiredPlaybackLease(lease expiredPlaybackLease) {
 		entry.Live || entry.Metadata.ProxyUserID != lease.Key.UserID ||
 		entry.Metadata.VirtualItemID != itemID ||
 		entry.Metadata.ServerID != lease.Key.ServerID ||
-		entry.Metadata.OriginalItemID != originalID {
+		entry.Metadata.OriginalItemID != actualOriginalID {
 		// No reliable completion evidence. Preserve existing progress, but
 		// close the expired generation so late replies cannot write into it.
 		cache.closeExpiredWatchSession(state, key)
@@ -94,6 +96,7 @@ func (a *App) settleExpiredPlaybackLease(lease expiredPlaybackLease) {
 	}
 	metadata := entry.Metadata
 	if event.completionCandidate() && autoPlayedItemType(metadata.ItemType) {
+		a.normalizeWatchSeriesMetadataLocked(&metadata)
 		if err := a.WatchStore.SeedMergeState(lease.Key.UserID, itemID); err != nil {
 			if a.Logger != nil {
 				a.Logger.Warnf("watch lease expiry seed error: %s", redactURLInError(err))

@@ -91,7 +91,7 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 				if userPath {
 					endpoint = "/Users/" + instance.Client.clientUserID() + endpoint
 				}
-				payload, err := instance.Client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, endpoint, query, nil)
+				payload, status, err := instance.Client.requestJSONWithStatus(ctx, reqCtx, a.Identity, http.MethodGet, endpoint, query, nil)
 				if err != nil {
 					if isStaleUpstreamItemStatus(err) {
 						staleMu.Lock()
@@ -104,7 +104,8 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 				if !valid {
 					return upstreamItemsResult{Err: errMediaMappingMissing}
 				}
-				if returned, _ := data["Id"].(string); returned != "" && returned != instance.OriginalID {
+				rawReturnedID, _ := data["Id"].(string)
+				if rawReturnedID != "" && rawReturnedID != instance.OriginalID {
 					// Some upstreams resolve a library view's GUID to a distinct
 					// CollectionFolder ID. Never alias the two IDs: only accept
 					// the exact view issued to this upstream user by /Views.
@@ -115,14 +116,22 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 					}
 					if actual, _ := data["Id"].(string); actual != instance.OriginalID {
 						if a.Logger != nil {
-							a.Logger.Warnf("Item detail ID mismatch: item=%s upstream=%s expected=%s returned=%s type=%v", id, instance.ServerID, instance.OriginalID, returned, data["Type"])
+							a.Logger.Warnf("Item detail ID mismatch: item=%s upstream=%s expected=%s returned=%s type=%v", id, instance.ServerID, instance.OriginalID, rawReturnedID, data["Type"])
 						}
 						return upstreamItemsResult{Err: errMediaMappingMissing}
 					}
 				}
+				exact200Valid := status == http.StatusOK && rawReturnedID == instance.OriginalID
 				data["Id"] = instance.OriginalID
 				if selected == nil {
 					a.hydrateSingleItemSources(ctx, reqCtx, id, instance, data)
+				}
+				if exact200Valid {
+					staleMu.Lock()
+					if liveIDByServer[instance.ServerID] == "" {
+						liveIDByServer[instance.ServerID] = instance.OriginalID
+					}
+					staleMu.Unlock()
 				}
 				return upstreamItemsResult{ServerID: instance.ServerID, Items: []map[string]any{data}, FullSources: full, RequestScope: reqCtx}
 			}}
@@ -150,11 +159,6 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 				a.logMergeHTTPError(err)
 				continue
 			}
-			staleMu.Lock()
-			if liveIDByServer[result.ServerID] == "" {
-				liveIDByServer[result.ServerID] = original
-			}
-			staleMu.Unlock()
 			results = append(results, result)
 		}
 		if selected != nil {
@@ -188,7 +192,7 @@ func (a *App) handleMergeItemDetail(w http.ResponseWriter, r *http.Request, user
 	}
 	staleMu.Unlock()
 	for _, pair := range replacePairs {
-		a.replaceStaleSameServerInstances(id, pair.serverID, pair.staleIDs, pair.liveID)
+		a.replaceStaleSameServerInstances(reqCtx, id, pair.serverID, pair.staleIDs, pair.liveID)
 	}
 	order := make(map[string]int, len(cfg.Upstream))
 	for rank, server := range cfg.Upstream {
@@ -301,7 +305,7 @@ func (a *App) prepareMergePlaybackItem(r *http.Request, id string, resolved *rou
 		if !a.isServerAllowed(reqCtx, inst.ServerID) {
 			continue
 		}
-		payload, err := inst.Client.RequestJSON(r.Context(), reqCtx, a.Identity, http.MethodGet,
+		payload, status, err := inst.Client.requestJSONWithStatus(r.Context(), reqCtx, a.Identity, http.MethodGet,
 			"/Users/"+inst.Client.clientUserID()+"/Items/"+inst.OriginalID, query, nil)
 		if err != nil {
 			if isStaleUpstreamItemStatus(err) {
@@ -313,11 +317,15 @@ func (a *App) prepareMergePlaybackItem(r *http.Request, id string, resolved *rou
 		if !ok {
 			continue
 		}
+		rawReturnedID, _ := data["Id"].(string)
+		exact200Valid := status == http.StatusOK && rawReturnedID == inst.OriginalID
 		if err := a.observeMergeDetail(reqCtx, id, inst.ServerID, inst.OriginalID, data, true); err != nil {
 			continue
 		}
-		if staleIDs := staleIDsByServer[inst.ServerID]; len(staleIDs) > 0 {
-			a.replaceStaleSameServerInstances(id, inst.ServerID, staleIDs, inst.OriginalID)
+		if exact200Valid {
+			if staleIDs := staleIDsByServer[inst.ServerID]; len(staleIDs) > 0 {
+				a.replaceStaleSameServerInstances(reqCtx, id, inst.ServerID, staleIDs, inst.OriginalID)
+			}
 		}
 		updated, err := a.resolveAuthorizedRouteID(reqCtx, id)
 		if err == nil && updated != nil {

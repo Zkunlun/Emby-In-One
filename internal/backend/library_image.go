@@ -217,15 +217,17 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 		seasonMapping = a.IDStore.ResolveVirtualID(seasonID)
 	}
 	type showTaskOutcome struct {
-		serverID   string
-		originalID string
-		stale      bool
-		succeeded  bool
+		serverID      string
+		originalID    string
+		client        *UpstreamClient
+		stale         bool
+		succeeded     bool
+		exact200      bool
+		winningSeason string
 	}
 	var outcomeMu sync.Mutex
 	outcomes := make([]showTaskOutcome, 0, len(instances))
-	staleSeasonByServer := map[string][]string{}
-	liveSeasonByServer := map[string]string{}
+	staleSeasonCandidatesByServer := map[string][]string{}
 	tasks := make([]upstreamTask, 0, len(instances))
 	for _, inst := range instances {
 		if !a.isServerAllowed(reqCtx, inst.ServerID) {
@@ -243,7 +245,7 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 			query.Del("seasonid")
 		}
 		taskIdx := len(tasks)
-		outcomes = append(outcomes, showTaskOutcome{serverID: inst.ServerID, originalID: inst.OriginalID})
+		outcomes = append(outcomes, showTaskOutcome{serverID: inst.ServerID, originalID: inst.OriginalID, client: inst.Client})
 		current := inst
 		queryCopy := query
 		seasonsCopy := seasonCandidates
@@ -252,13 +254,14 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 			fn: func(ctx context.Context) upstreamItemsResult {
 				var payload any
 				var err error
+				winningStatus := 0
 				var staleSeasons []string
 				winningSeason := ""
 				if len(seasonsCopy) > 0 {
 					for _, candidateSeason := range seasonsCopy {
 						attemptQuery := cloneValues(queryCopy)
 						attemptQuery.Set("SeasonId", candidateSeason)
-						payload, err = current.Client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet,
+						payload, winningStatus, err = current.Client.requestJSONWithStatus(ctx, reqCtx, a.Identity, http.MethodGet,
 							"/Shows/"+current.OriginalID+"/"+endpoint, attemptQuery, nil)
 						if err == nil {
 							winningSeason = candidateSeason
@@ -271,8 +274,15 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 						break
 					}
 				} else {
-					payload, err = current.Client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet,
+					payload, winningStatus, err = current.Client.requestJSONWithStatus(ctx, reqCtx, a.Identity, http.MethodGet,
 						"/Shows/"+current.OriginalID+"/"+endpoint, queryCopy, nil)
+				}
+				if len(staleSeasons) > 0 {
+					outcomeMu.Lock()
+					for _, staleS := range staleSeasons {
+						staleSeasonCandidatesByServer[current.ServerID] = appendUniqueString(staleSeasonCandidatesByServer[current.ServerID], staleS)
+					}
+					outcomeMu.Unlock()
 				}
 				if err != nil {
 					if isStaleUpstreamItemStatus(err) {
@@ -296,14 +306,8 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 				}
 				outcomeMu.Lock()
 				outcomes[taskIdx].succeeded = true
-				if winningSeason != "" && len(staleSeasons) > 0 {
-					for _, staleS := range staleSeasons {
-						staleSeasonByServer[current.ServerID] = appendUniqueString(staleSeasonByServer[current.ServerID], staleS)
-					}
-					if liveSeasonByServer[current.ServerID] == "" {
-						liveSeasonByServer[current.ServerID] = winningSeason
-					}
-				}
+				outcomes[taskIdx].exact200 = winningStatus == http.StatusOK
+				outcomes[taskIdx].winningSeason = winningSeason
 				outcomeMu.Unlock()
 				items := asItems(payload)
 				for _, item := range items {
@@ -325,48 +329,117 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 		graceAfterItems: true,
 	}, tasks)
 	outcomeMu.Lock()
+	clientByServer := make(map[string]*UpstreamClient)
 	succeededServers := make(map[string]bool)
+	succeededAllSeriesByServer := make(map[string]map[string]bool)
+	succeededAllSeasonsByServer := make(map[string]map[string]bool)
 	liveSeriesByServer := make(map[string]string)
-	staleSeriesByServer := make(map[string][]string)
+	liveSeasonByServer := make(map[string]string)
 	for _, out := range outcomes {
+		if out.client != nil && clientByServer[out.serverID] == nil {
+			clientByServer[out.serverID] = out.client
+		}
 		if out.succeeded {
 			succeededServers[out.serverID] = true
-			if liveSeriesByServer[out.serverID] == "" {
-				liveSeriesByServer[out.serverID] = out.originalID
+			if succeededAllSeriesByServer[out.serverID] == nil {
+				succeededAllSeriesByServer[out.serverID] = make(map[string]bool)
 			}
-		} else if out.stale {
-			staleSeriesByServer[out.serverID] = appendUniqueString(staleSeriesByServer[out.serverID], out.originalID)
+			succeededAllSeriesByServer[out.serverID][out.originalID] = true
+			if out.winningSeason != "" {
+				if succeededAllSeasonsByServer[out.serverID] == nil {
+					succeededAllSeasonsByServer[out.serverID] = make(map[string]bool)
+				}
+				succeededAllSeasonsByServer[out.serverID][out.winningSeason] = true
+			}
+			if out.exact200 {
+				if liveSeriesByServer[out.serverID] == "" {
+					liveSeriesByServer[out.serverID] = out.originalID
+				}
+				if out.winningSeason != "" && liveSeasonByServer[out.serverID] == "" {
+					liveSeasonByServer[out.serverID] = out.winningSeason
+				}
+			}
 		}
 	}
-	ignoredStaleTasks := 0
+	staleSeriesByServer := make(map[string][]string)
 	for _, out := range outcomes {
-		if !out.succeeded && out.stale && succeededServers[out.serverID] {
-			ignoredStaleTasks++
+		if !out.succeeded && out.stale && !succeededAllSeriesByServer[out.serverID][out.originalID] {
+			staleSeriesByServer[out.serverID] = appendUniqueString(staleSeriesByServer[out.serverID], out.originalID)
 		}
 	}
 	seasonReplacements := make([]struct {
 		serverID string
 		staleIDs []string
 		liveID   string
-	}, 0, len(staleSeasonByServer))
-	for serverID, staleIDs := range staleSeasonByServer {
-		if liveID := liveSeasonByServer[serverID]; liveID != "" && len(staleIDs) > 0 {
+	}, 0, len(staleSeasonCandidatesByServer))
+	for serverID, candidates := range staleSeasonCandidatesByServer {
+		liveID := liveSeasonByServer[serverID]
+		if liveID == "" {
+			continue
+		}
+		var filtered []string
+		for _, sid := range candidates {
+			if sid != liveID && !succeededAllSeasonsByServer[serverID][sid] {
+				filtered = appendUniqueString(filtered, sid)
+			}
+		}
+		if len(filtered) > 0 {
 			seasonReplacements = append(seasonReplacements, struct {
 				serverID string
 				staleIDs []string
 				liveID   string
-			}{serverID: serverID, staleIDs: append([]string(nil), staleIDs...), liveID: liveID})
+			}{serverID: serverID, staleIDs: filtered, liveID: liveID})
 		}
 	}
+	outcomesSnapshot := append([]showTaskOutcome(nil), outcomes...)
 	outcomeMu.Unlock()
 	seriesID := r.PathValue("seriesId")
+	confirmedStaleSeries := make(map[string]map[string]bool)
 	for serverID, staleIDs := range staleSeriesByServer {
-		if liveID := liveSeriesByServer[serverID]; liveID != "" {
-			a.replaceStaleSameServerInstances(seriesID, serverID, staleIDs, liveID)
+		liveID := liveSeriesByServer[serverID]
+		if liveID == "" {
+			continue
+		}
+		if seasonID == "" {
+			a.replaceStaleSameServerInstances(reqCtx, seriesID, serverID, staleIDs, liveID)
+			continue
+		}
+		client := clientByServer[serverID]
+		var confirmed []string
+		for _, staleID := range staleIDs {
+			if a.confirmStaleUpstreamItemID(r.Context(), reqCtx, client, staleID) {
+				confirmed = append(confirmed, staleID)
+				if confirmedStaleSeries[serverID] == nil {
+					confirmedStaleSeries[serverID] = make(map[string]bool)
+				}
+				confirmedStaleSeries[serverID][staleID] = true
+			}
+		}
+		if len(confirmed) > 0 {
+			a.replaceStaleSameServerInstances(reqCtx, seriesID, serverID, confirmed, liveID)
 		}
 	}
 	for _, pair := range seasonReplacements {
-		a.replaceStaleSameServerInstances(seasonID, pair.serverID, pair.staleIDs, pair.liveID)
+		client := clientByServer[pair.serverID]
+		var confirmed []string
+		for _, staleID := range pair.staleIDs {
+			if a.confirmStaleUpstreamItemID(r.Context(), reqCtx, client, staleID) {
+				confirmed = append(confirmed, staleID)
+			}
+		}
+		if len(confirmed) > 0 {
+			a.replaceStaleSameServerInstances(reqCtx, seasonID, pair.serverID, confirmed, pair.liveID)
+		}
+	}
+	ignoredStaleTasks := 0
+	for _, out := range outcomesSnapshot {
+		if !out.succeeded && out.stale {
+			if (seasonID == "" && succeededServers[out.serverID]) ||
+				succeededAllSeriesByServer[out.serverID][out.originalID] ||
+				confirmedStaleSeries[out.serverID][out.originalID] {
+				ignoredStaleTasks++
+			}
+		}
 	}
 	hasItems := false
 	for _, result := range results {

@@ -904,7 +904,7 @@ func (a *App) handleUserPlayingItem(w http.ResponseWriter, r *http.Request, meth
 		kind = playbackWatchStopped
 	}
 	// Ordering is captured before version qualification or lifecycle network I/O.
-	r = a.admitLegacyWatchRequest(r, resolved.ServerID, query, kind)
+	r = a.admitLegacyWatchRequest(r, resolved.ServerID, resolved.OriginalID, query, kind)
 	if kind == playbackWatchStopped {
 		// Also finish the captured lease on a version/preparation rejection. The
 		// revision fence makes a repeated successful finalization harmless.
@@ -913,7 +913,7 @@ func (a *App) handleUserPlayingItem(w http.ResponseWriter, r *http.Request, meth
 	}
 	if _, available := a.sessionUpstreamClient(resolved.ServerID); !available {
 		if kind == playbackWatchStopped {
-			a.recordLegacyWatchEvent(r, resolved.ServerID, query, kind)
+			a.recordLegacyWatchEvent(r, resolved.ServerID, resolved.OriginalID, query, kind)
 			w.WriteHeader(http.StatusNoContent)
 		} else {
 			writeSessionUpstreamUnavailable(w)
@@ -938,7 +938,7 @@ func (a *App) handleUserPlayingItem(w http.ResponseWriter, r *http.Request, meth
 	path := "/Users/" + resolved.Client.clientUserID() + "/PlayingItems/" + resolved.OriginalID
 	err := a.forwardNoContent(r, resolved.Client, method, path, query, nil)
 	if err == nil || kind == playbackWatchStopped {
-		a.recordLegacyWatchEvent(r, resolved.ServerID, query, kind)
+		a.recordLegacyWatchEvent(r, resolved.ServerID, resolved.OriginalID, query, kind)
 	}
 	if err == nil && kind == playbackWatchStopped {
 		if ticks := legacyKeepalivePositionTicks(query); ticks > 0 {

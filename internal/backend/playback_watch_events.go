@@ -142,11 +142,7 @@ func (a *App) recordPlaybackWatchEvent(r *http.Request, virtualItemID, playSessi
 	scope := a.mediaAccessScopeLocked(reqCtx)
 	var err error
 	if scope.allows(event.Source.ServerID) && a.watchItemHasOriginalID(virtualItemID, event.Source.ServerID, event.Source.OriginalItemID) && a.IDStore.MergeMemberAllowed(virtualItemID, event.Source.ServerID, event.Source.OriginalItemID, event.Source.MediaSourceID) {
-		if metadata.SeriesVirtualID != "" {
-			if canon := a.IDStore.CanonicalMergeID(metadata.SeriesVirtualID); canon != "" {
-				metadata.SeriesVirtualID = canon
-			}
-		}
+		a.normalizeWatchSeriesMetadataLocked(&metadata)
 		err = a.watchPlayback.commitAdmitted(admission, metadata, event, session, func() error {
 			if err := a.WatchStore.SeedMergeState(metadata.ProxyUserID, virtualItemID); err != nil {
 				return err
@@ -154,11 +150,7 @@ func (a *App) recordPlaybackWatchEvent(r *http.Request, virtualItemID, playSessi
 			return a.WatchStore.RecordPlaybackProgress(&metadata, admission.eventForStorage(event))
 		})
 	} else if inherited, ok := a.inheritedWatchTargetLocked(reqCtx, admission, metadata, event); ok {
-		if inherited.SeriesVirtualID != "" {
-			if canon := a.IDStore.CanonicalMergeID(inherited.SeriesVirtualID); canon != "" {
-				inherited.SeriesVirtualID = canon
-			}
-		}
+		a.normalizeWatchSeriesMetadataLocked(&inherited)
 		err = a.watchPlayback.commitInherited(admission, inherited.SeriesVirtualID, event, session, func() error {
 			return a.WatchStore.recordPlaybackProgress(&inherited, admission.eventForStorage(event), true)
 		})

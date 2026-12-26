@@ -1,8 +1,10 @@
 package backend
 
 import (
+	"context"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // isStaleUpstreamItemStatus reports strictly HTTP 400 or 404 from an upstream
@@ -10,6 +12,62 @@ import (
 // never authorize removing a mapped same-server ID.
 func isStaleUpstreamItemStatus(err error) bool {
 	return upstreamStatusIs(err, http.StatusBadRequest) || upstreamStatusIs(err, http.StatusNotFound)
+}
+
+func validLatestItemsPayload(payload any) bool {
+	if items, ok := payload.([]any); ok {
+		for _, item := range items {
+			if _, ok := item.(map[string]any); !ok {
+				return false
+			}
+		}
+		return true
+	}
+	return validShowsCollection(payload)
+}
+
+func validThemeMediaPayload(payload any) bool {
+	m, ok := payload.(map[string]any)
+	if !ok {
+		return false
+	}
+	for _, key := range []string{"ThemeVideosResult", "ThemeSongsResult", "SoundtrackSongsResult"} {
+		if section, present := m[key]; present && validShowsCollection(section) {
+			return true
+		}
+	}
+	return false
+}
+
+// confirmStaleUpstreamItemID checks directly against the upstream item detail
+// endpoint (with a bounded 3s timeout) whether staleID returns HTTP 400/404.
+// Ambiguous sub-resource failures (missing Season, next-season 404) must never
+// authorize deleting a mapped ID without direct item confirmation.
+func (a *App) confirmStaleUpstreamItemID(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, staleID string) bool {
+	if a == nil || client == nil || staleID == "" || !a.isServerAllowed(reqCtx, client.ID) {
+		return false
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_, _, err := client.requestJSONWithStatus(checkCtx, reqCtx, a.Identity, http.MethodGet,
+		"/Users/"+client.clientUserID()+"/Items/"+staleID, nil, nil)
+	return err != nil && isStaleUpstreamItemStatus(err)
+}
+
+// normalizeWatchSeriesMetadataLocked canonicalizes SeriesVirtualID and drops or
+// refreshes a stale SeriesOriginalID under watchLifecycleMu.RLock(). It never
+// acquires watchLifecycleMu or watchPlayback.mu.
+func (a *App) normalizeWatchSeriesMetadataLocked(metadata *WatchProgress) {
+	if a == nil || a.IDStore == nil || metadata == nil || metadata.SeriesVirtualID == "" {
+		return
+	}
+	if canon := a.IDStore.CanonicalMergeID(metadata.SeriesVirtualID); canon != "" {
+		metadata.SeriesVirtualID = canon
+	}
+	if metadata.SeriesOriginalID != "" && metadata.ServerID != "" &&
+		!a.watchItemHasOriginalID(metadata.SeriesVirtualID, metadata.ServerID, metadata.SeriesOriginalID) {
+		metadata.SeriesOriginalID = a.watchItemOriginalID(metadata.SeriesVirtualID, metadata.ServerID)
+	}
 }
 
 func promoteLiveSameServerMembers(members []mergeStoredMember, serverID, liveOriginalID string) []mergeStoredMember {
@@ -74,17 +132,18 @@ func promoteLiveSameServerInstances(items []AdditionalInstance, serverID, liveOr
 // for serverID in virtualID once liveOriginalID for the same (virtualID, serverID)
 // has been confirmed with HTTP 200. It must only be called after network I/O
 // finishes (never holding locks across I/O).
-func (a *App) replaceStaleSameServerInstances(virtualID, serverID string, staleOriginalIDs []string, liveOriginalID string) {
+func (a *App) replaceStaleSameServerInstances(reqCtx *RequestContext, virtualID, serverID string, staleOriginalIDs []string, liveOriginalID string) {
 	if a == nil || a.IDStore == nil || virtualID == "" || serverID == "" || liveOriginalID == "" || len(staleOriginalIDs) == 0 {
 		return
 	}
 
-	// Strict global lock order: watchLifecycleMu -> IDStore.mu -> WatchStore.mu -> db.withWriteTx.
+	// Strict global lock order: watchLifecycleMu -> watchPlayback.mu -> IDStore.mu -> WatchStore.mu -> db.withWriteTx.
 	a.watchLifecycleMu.Lock()
-	if a.lifecyclePending {
+	if a.lifecyclePending || !a.mediaAccessScopeLocked(reqCtx).allows(serverID) {
 		a.watchLifecycleMu.Unlock()
 		return
 	}
+	a.watchPlayback.mu.Lock()
 	a.IDStore.mu.Lock()
 	if a.WatchStore != nil {
 		a.WatchStore.mu.Lock()
@@ -94,6 +153,7 @@ func (a *App) replaceStaleSameServerInstances(virtualID, serverID string, staleO
 			a.WatchStore.mu.Unlock()
 		}
 		a.IDStore.mu.Unlock()
+		a.watchPlayback.mu.Unlock()
 		a.watchLifecycleMu.Unlock()
 	}()
 
@@ -148,14 +208,62 @@ func (a *App) replaceStaleSameServerInstances(virtualID, serverID string, staleO
 		watchIDs = append(watchIDs, existingGroup.Aliases...)
 	}
 
-	// Find item-qualified media-source routing handles belonging to stale IDs.
+	// Find item-qualified media-source routing handles belonging to stale IDs,
+	// skipping any handle still owned by another merge group or non-handle mapping.
+	hasSurvivingHandleOwner := func(item, source string) bool {
+		target := AdditionalInstance{ServerID: serverID, OriginalID: item}
+		for gid, g := range s.mergeState.Groups {
+			if g == nil || gid == virtualID {
+				continue
+			}
+			for _, m := range g.Members {
+				if m.Ref.ServerID == serverID && m.Ref.ItemID == item && (m.Ref.MediaSourceID == source || m.Ref.MediaSourceID == "") {
+					return true
+				}
+			}
+			if containsInstance(g.LegacyItems, target) {
+				return true
+			}
+			for _, v := range g.LegacyVersions {
+				if v.ServerID == serverID && v.ItemID == item && containsString(v.SourceIDs, source) {
+					return true
+				}
+			}
+		}
+		for otherVID, otherEntry := range s.virtualToOriginal {
+			if otherEntry == nil || otherVID == virtualID {
+				continue
+			}
+			otherCanon := s.canonicalMergeIDLocked(otherVID)
+			if otherCanon == virtualID {
+				continue
+			}
+			if _, isGroup := s.mergeState.Groups[otherCanon]; isGroup {
+				continue
+			}
+			if _, _, isHandle := decodeMergeSourceRoute(otherEntry.OriginalID); isHandle {
+				continue
+			}
+			if otherEntry.ServerID == serverID && otherEntry.OriginalID == item {
+				return true
+			}
+			if containsInstance(otherEntry.OtherInstances, target) {
+				return true
+			}
+		}
+		return false
+	}
+
 	var staleHandleIDs []string
 	staleHandleOrigs := make(map[string]string)
 	for handleID, entry := range s.virtualToOriginal {
 		if entry == nil || entry.ServerID != serverID {
 			continue
 		}
-		if item, _, ok := decodeMergeSourceRoute(entry.OriginalID); ok && staleSet[item] {
+		if item, source, ok := decodeMergeSourceRoute(entry.OriginalID); ok && staleSet[item] {
+			if hasSurvivingHandleOwner(item, source) {
+				continue
+			}
 			staleHandleIDs = append(staleHandleIDs, handleID)
 			staleHandleOrigs[handleID] = entry.OriginalID
 		}
@@ -165,23 +273,44 @@ func (a *App) replaceStaleSameServerInstances(virtualID, serverID string, staleO
 	var updatedInstances []AdditionalInstance
 	if existingGroup != nil {
 		group := cloneMergeGroup(existingGroup)
+		promotedMembers := promoteLiveSameServerMembers(group.Members, serverID, liveOriginalID)
 		var keptMembers []mergeStoredMember
-		for _, member := range group.Members {
+		for _, member := range promotedMembers {
 			if member.Ref.ServerID == serverID && staleSet[member.Ref.ItemID] {
 				continue
 			}
 			keptMembers = append(keptMembers, member)
 		}
-		group.Members = promoteLiveSameServerMembers(keptMembers, serverID, liveOriginalID)
+		group.Members = keptMembers
 
+		legacyFirstIdx := -1
+		for i, item := range group.LegacyItems {
+			if item.ServerID == serverID {
+				legacyFirstIdx = i
+				break
+			}
+		}
+		promotedLegacy := promoteLiveSameServerInstances(group.LegacyItems, serverID, liveOriginalID)
 		var keptLegacy []AdditionalInstance
-		for _, item := range group.LegacyItems {
+		hasServerInLegacy := false
+		for _, item := range promotedLegacy {
 			if item.ServerID == serverID && staleSet[item.OriginalID] {
 				continue
 			}
+			if item.ServerID == serverID {
+				hasServerInLegacy = true
+			}
 			keptLegacy = append(keptLegacy, item)
 		}
-		group.LegacyItems = promoteLiveSameServerInstances(keptLegacy, serverID, liveOriginalID)
+		if legacyFirstIdx >= 0 && len(keptLegacy) > 0 && !hasServerInLegacy &&
+			group.Policy != mergePolicyExact && group.Policy != mergePolicyUnresolved {
+			idx := min(legacyFirstIdx, len(keptLegacy))
+			replacement := AdditionalInstance{ServerID: serverID, OriginalID: liveOriginalID}
+			keptLegacy = append(keptLegacy, AdditionalInstance{})
+			copy(keptLegacy[idx+1:], keptLegacy[idx:])
+			keptLegacy[idx] = replacement
+		}
+		group.LegacyItems = keptLegacy
 
 		var keptLegacyVersions []mergeLegacyVersions
 		for _, v := range group.LegacyVersions {
@@ -204,14 +333,14 @@ func (a *App) replaceStaleSameServerInstances(virtualID, serverID string, staleO
 		}
 		updatedGroup = group
 	} else {
-		kept := make([]AdditionalInstance, 0, len(currentInstances))
-		for _, inst := range currentInstances {
+		promoted := promoteLiveSameServerInstances(currentInstances, serverID, liveOriginalID)
+		kept := make([]AdditionalInstance, 0, len(promoted))
+		for _, inst := range promoted {
 			if inst.ServerID == serverID && staleSet[inst.OriginalID] {
 				continue
 			}
 			kept = append(kept, inst)
 		}
-		kept = promoteLiveSameServerInstances(kept, serverID, liveOriginalID)
 		if len(kept) == 0 || !containsInstance(kept, AdditionalInstance{ServerID: serverID, OriginalID: liveOriginalID}) {
 			return
 		}
@@ -306,8 +435,19 @@ func (a *App) replaceStaleSameServerInstances(virtualID, serverID string, staleO
 		}
 	}
 	s.rebuildIndexesLocked()
+	for _, entry := range a.watchPlayback.entries {
+		if entry == nil || entry.Metadata.ServerID != serverID || entry.Metadata.SeriesVirtualID == "" {
+			continue
+		}
+		if (containsString(watchIDs, entry.Metadata.SeriesVirtualID) ||
+			s.canonicalMergeIDLocked(entry.Metadata.SeriesVirtualID) == virtualID) &&
+			staleSet[entry.Metadata.SeriesOriginalID] {
+			entry.Metadata.SeriesVirtualID = virtualID
+			entry.Metadata.SeriesOriginalID = liveOriginalID
+		}
+	}
 	if a.Logger != nil {
-		a.Logger.Infof("Replaced stale same-server ID(s) %v with %s for virtualId=%s server=%s", staleIDs, liveOriginalID, virtualID, serverID)
+		a.Logger.Infof("Replaced %d stale same-server ID(s) for virtualId=%s server=%s", len(staleIDs), virtualID, serverID)
 	}
 }
 

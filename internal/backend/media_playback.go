@@ -256,6 +256,7 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	type playbackUpstreamResult struct {
 		payload any
+		status  int
 		err     error
 		done    bool
 	}
@@ -288,7 +289,7 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				} else {
 					inst := instances[idx]
 					request := requests[idx]
-					res.payload, res.err = inst.Client.RequestJSON(
+					res.payload, res.status, res.err = inst.Client.requestJSONWithStatus(
 						fetchCtx, reqCtx, a.Identity, r.Method,
 						"/Items/"+inst.OriginalID+"/PlaybackInfo", request.params, request.body)
 				}
@@ -357,7 +358,7 @@ collectPlayback:
 		if len(filtered) == 0 {
 			continue
 		}
-		if liveIDByServer[inst.ServerID] == "" {
+		if results[i].status == http.StatusOK && liveIDByServer[inst.ServerID] == "" {
 			liveIDByServer[inst.ServerID] = inst.OriginalID
 		}
 		data["MediaSources"] = toAnySlice(filtered)
@@ -526,7 +527,7 @@ collectPlayback:
 	}
 	for serverID, staleIDs := range staleIDsByServer {
 		if liveID := liveIDByServer[serverID]; liveID != "" {
-			a.replaceStaleSameServerInstances(r.PathValue("itemId"), serverID, staleIDs, liveID)
+			a.replaceStaleSameServerInstances(reqCtx, r.PathValue("itemId"), serverID, staleIDs, liveID)
 		}
 	}
 	if base == nil || len(allMediaSources) == 0 {
