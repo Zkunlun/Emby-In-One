@@ -2664,6 +2664,7 @@ func TestStaleSameServerPhase3L1PlaybackAndDetailLogSanitization(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
 		case r.URL.Path == "/Items/"+liveUUID+"/PlaybackInfo" || r.URL.Path == "/Items/"+deadUUID+"/PlaybackInfo":
 			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("boom " + deadUUID + " " + liveUUID))
 		case r.URL.Path == "/Items/"+liveUUID || r.URL.Path == "/Users/u1/Items/"+liveUUID:
 			_ = json.NewEncoder(w).Encode(map[string]any{"Id": wrongUUID, "Type": "Movie", "Name": "Mismatch"})
 		case r.URL.Path == "/Items/"+deadUUID || r.URL.Path == "/Users/u1/Items/"+deadUUID:
@@ -2695,8 +2696,23 @@ func TestStaleSameServerPhase3L1PlaybackAndDetailLogSanitization(t *testing.T) {
 			}
 			if strings.Contains(entry.Message, "PlaybackInfo: server=") && strings.Contains(entry.Message, "failed:") {
 				sawPB = true
-				if strings.Contains(entry.Message, "originalId=") {
-					t.Fatalf("PlaybackInfo failure log still contains originalId=: %s", entry.Message)
+				if strings.Contains(entry.Message, "originalId=") ||
+					strings.Contains(entry.Message, deadUUID) ||
+					strings.Contains(entry.Message, liveUUID) ||
+					strings.Contains(entry.Message, wrongUUID) ||
+					strings.Contains(entry.Message, "/Items/") ||
+					strings.Contains(entry.Message, "boom") {
+					t.Fatalf("PlaybackInfo failure log leaked sensitive/raw upstream details: %s", entry.Message)
+				}
+				if !strings.Contains(entry.Message, "HTTP 500") {
+					t.Fatalf("PlaybackInfo failure log expected HTTP 500 summary, got: %s", entry.Message)
+				}
+			}
+			if strings.Contains(entry.Message, "Replaced ") || strings.Contains(entry.Message, "Failed to replace stale same-server ID(s)") {
+				if strings.Contains(entry.Message, deadUUID) ||
+					strings.Contains(entry.Message, liveUUID) ||
+					strings.Contains(entry.Message, wrongUUID) {
+					t.Fatalf("replacement log leaked raw upstream UUID: %s", entry.Message)
 				}
 			}
 			if strings.Contains(entry.Message, "Item detail ID mismatch:") {
@@ -2718,6 +2734,300 @@ func TestStaleSameServerPhase3L1PlaybackAndDetailLogSanitization(t *testing.T) {
 		}
 		if !sawMismatch {
 			t.Fatal("expected Item detail ID mismatch log entry")
+		}
+	})
+}
+
+// Round 2 High: Malformed or non-200 container fallback must not inherit earlier batch exact-200 evidence.
+func TestStaleSameServerRound2HighContainerFallbackNoInherit(t *testing.T) {
+	const (
+		parentA = "86001"
+		parentB = "86000000-1111-2222-3333-444444444444"
+		favOrig = "fav-r2-high"
+	)
+
+	cases := []struct {
+		name           string
+		fallbackStatus int
+		fallbackBody   string
+	}{
+		{
+			name:           "HTTP200_MalformedItemObject",
+			fallbackStatus: http.StatusOK,
+			fallbackBody:   `{"Items":[{}]}`,
+		},
+		{
+			name:           "HTTP202_ValidJSON",
+			fallbackStatus: http.StatusAccepted,
+			fallbackBody:   `{"Items":[{"Id":"` + favOrig + `","Name":"Fav R2","Type":"Movie","ParentId":"other-parent"}],"TotalRecordCount":1}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var sawFallback atomic.Bool
+			var sawAncestors atomic.Bool
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+					_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+				case r.URL.Path == "/Items/"+favOrig+"/Ancestors":
+					sawAncestors.Store(true)
+					w.WriteHeader(http.StatusInternalServerError)
+				case r.URL.Path == "/Items" || r.URL.Path == "/Users/u1/Items":
+					p := r.URL.Query().Get("ParentId")
+					ids := r.URL.Query().Get("Ids")
+					if p == parentA {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					if p == parentB && ids != "" {
+						// Batch succeeds 200 with valid ID, but unrelated ParentId triggers /Ancestors -> container fallback.
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"Items":            []any{map[string]any{"Id": favOrig, "Name": "Fav R2", "Type": "Movie", "ParentId": "other-parent"}},
+							"TotalRecordCount": 1,
+						})
+						return
+					}
+					if p == parentB && ids == "" {
+						sawFallback.Store(true)
+						w.WriteHeader(tc.fallbackStatus)
+						_, _ = w.Write([]byte(tc.fallbackBody))
+						return
+					}
+					w.WriteHeader(http.StatusNotFound)
+				case r.URL.Path == "/Users/u1/Items/"+parentA:
+					w.WriteHeader(http.StatusNotFound)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer up.Close()
+
+			withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+				token := createRegularUser(t, handler)
+				userID := app.Auth.ValidateToken(token).UserID
+				serverID := app.Upstream.Clients()[0].ID
+				parentVID := app.IDStore.GetOrCreateVirtualID(parentA, serverID)
+				app.IDStore.AssociateAdditionalInstance(parentVID, parentB, serverID)
+				favVID := app.IDStore.GetOrCreateVirtualID(favOrig, serverID)
+				if err := app.WatchStore.SetFavorite(userID, favVID, true); err != nil {
+					t.Fatal(err)
+				}
+
+				rr := staleTestDoReq(t, handler, http.MethodGet, "/Users/"+userID+"/Items?ParentId="+parentVID+"&Filters=IsFavorite&Recursive=true", nil, token, "d-r2-h")
+				if rr.Code != http.StatusOK {
+					t.Fatalf("unexpected status=%d body=%s", rr.Code, rr.Body.String())
+				}
+				if !sawAncestors.Load() || !sawFallback.Load() {
+					t.Fatalf("expected ancestors (%v) and container fallback (%v) to run", sawAncestors.Load(), sawFallback.Load())
+				}
+				got := app.IDStore.ResolveVirtualID(parentVID)
+				if got == nil || got.OriginalID != parentA || len(got.OtherInstances) == 0 {
+					t.Fatalf("parentA must not be deleted when container fallback is not exact-200, got %+v", got)
+				}
+			})
+		})
+	}
+}
+
+// Round 2 Medium 1: Stream fallback without remembered PlaybackInfo session preserves translated PlaySessionId and secondary OriginalItemID.
+func TestStaleSameServerRound2Medium1StreamFallbackPreservesSession(t *testing.T) {
+	const (
+		deadNum  = "87001"
+		liveUUID = "87000000-1111-2222-3333-444444444444"
+		liveMS   = "ms-r2-m1"
+		rawPS    = "ps-r2-m1"
+		tmdb     = "787011"
+	)
+	var mu sync.Mutex
+	var gotStreamPS, gotProgressItemID, gotProgressPS string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+		case r.URL.Path == "/Users/u1/Items/"+liveUUID:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id": liveUUID, "Type": "Movie", "Name": "M1 Secondary",
+				"ProductionYear": 2024, "ProviderIds": map[string]any{"Tmdb": tmdb},
+				"RunTimeTicks": int64(1000),
+				"MediaSources": []any{map[string]any{"Id": liveMS, "Container": "mp4", "Protocol": "File", "RunTimeTicks": int64(1000)}},
+			})
+		case r.URL.Path == "/Videos/"+liveUUID+"/stream.mp4":
+			mu.Lock()
+			gotStreamPS = r.URL.Query().Get("PlaySessionId")
+			mu.Unlock()
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write([]byte("ok"))
+		case r.URL.Path == "/Sessions/Playing/Progress":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			gotProgressItemID, _ = body["ItemId"].(string)
+			gotProgressPS, _ = body["PlaySessionId"].(string)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+		token := createRegularUser(t, handler)
+		serverID := app.Upstream.Clients()[0].ID
+		vID := seedDeadNumericPrimaryGroup(t, app, serverID, deadNum, liveUUID, liveMS, tmdb, false)
+		vMS, err := app.IDStore.GetMergeMediaSourceID(serverID, liveUUID, liveMS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vPS := app.IDStore.GetOrCreateVirtualID(rawPS, serverID)
+
+		// Stream directly without calling PlaybackInfo first (no remembered candidate session).
+		streamRR := staleTestDoReq(t, handler, http.MethodGet, "/Videos/"+vID+"/stream.mp4?MediaSourceId="+vMS+"&PlaySessionId="+vPS, nil, token, "dev-r2-m1")
+		if streamRR.Code != http.StatusOK {
+			t.Fatalf("stream status=%d body=%s", streamRR.Code, streamRR.Body.String())
+		}
+		progRR := staleTestDoReq(t, handler, http.MethodPost, "/Sessions/Playing/Progress", map[string]any{
+			"ItemId":        vID,
+			"PlaySessionId": vPS,
+			"PositionTicks": 500,
+		}, token, "dev-r2-m1")
+		if progRR.Code != http.StatusNoContent {
+			t.Fatalf("Progress status=%d body=%s", progRR.Code, progRR.Body.String())
+		}
+		mu.Lock()
+		streamPS, progItem, progPS := gotStreamPS, gotProgressItemID, gotProgressPS
+		mu.Unlock()
+		if streamPS != rawPS {
+			t.Fatalf("upstream stream PlaySessionId=%q, want %q", streamPS, rawPS)
+		}
+		if progItem != liveUUID {
+			t.Fatalf("upstream Progress ItemId=%q, want secondary %q", progItem, liveUUID)
+		}
+		if progPS != rawPS {
+			t.Fatalf("upstream Progress PlaySessionId=%q, want %q", progPS, rawPS)
+		}
+	})
+}
+
+// Round 2 Medium 2: Auxiliary subtitle and attachment requests for version B must not overwrite active playing version A.
+func TestStaleSameServerRound2Medium2AuxiliaryStreamPreservesActiveRoute(t *testing.T) {
+	const (
+		origA = "88001"
+		msA   = "ms-old-num"
+		origB = "88000000-1111-2222-3333-444444444444"
+		msB   = "ms-r2-m2-b"
+		psA   = "ps-r2-m2-a"
+		tmdb  = "787022"
+	)
+	var mu sync.Mutex
+	var gotSubPath, gotAttachPath, gotProgressItemID string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Users/AuthenticateByName":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"AccessToken": "tok", "User": map[string]any{"Id": "u1"}})
+		case r.URL.Path == "/Users/u1/Items/"+origA:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id": origA, "Type": "Movie", "Name": "Version A",
+				"ProductionYear": 2024, "ProviderIds": map[string]any{"Tmdb": tmdb},
+				"RunTimeTicks": int64(1000),
+				"MediaSources": []any{map[string]any{"Id": msA, "Container": "mp4", "Protocol": "File", "RunTimeTicks": int64(1000)}},
+			})
+		case r.URL.Path == "/Users/u1/Items/"+origB:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id": origB, "Type": "Movie", "Name": "Version B",
+				"ProductionYear": 2024, "ProviderIds": map[string]any{"Tmdb": tmdb},
+				"RunTimeTicks": int64(1000),
+				"MediaSources": []any{map[string]any{"Id": msB, "Container": "mp4", "Protocol": "File", "RunTimeTicks": int64(1000)}},
+			})
+		case r.URL.Path == "/Items/"+origA+"/PlaybackInfo":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"PlaySessionId": psA,
+				"MediaSources":  []any{map[string]any{"Id": msA, "Container": "mp4", "Protocol": "File", "RunTimeTicks": int64(1000)}},
+			})
+		case r.URL.Path == "/Videos/"+origB+"/"+msB+"/Subtitles/0/Stream.srt":
+			mu.Lock()
+			gotSubPath = r.URL.Path
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("1\n00:00:00,000 --> 00:00:01,000\nhi\n"))
+		case r.URL.Path == "/Videos/"+origB+"/"+msB+"/Attachments/0":
+			mu.Lock()
+			gotAttachPath = r.URL.Path
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte("font"))
+		case r.URL.Path == "/Sessions/Playing/Progress":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			gotProgressItemID, _ = body["ItemId"].(string)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	withTempAppConfig(t, singleUpstreamConfig(up.URL), func(app *App, handler http.Handler) {
+		token := createRegularUser(t, handler)
+		serverID := app.Upstream.Clients()[0].ID
+		vID := seedDeadNumericPrimaryGroup(t, app, serverID, origA, origB, msB, tmdb, true)
+		vMSA, err := app.IDStore.GetMergeMediaSourceID(serverID, origA, msA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vMSB, err := app.IDStore.GetMergeMediaSourceID(serverID, origB, msB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pb := staleTestDoReq(t, handler, http.MethodPost, "/Items/"+vID+"/PlaybackInfo?MediaSourceId="+vMSA, map[string]any{}, token, "dev-r2-m2")
+		if pb.Code != http.StatusOK {
+			t.Fatalf("PlaybackInfo A status=%d body=%s", pb.Code, pb.Body.String())
+		}
+		var pbData map[string]any
+		_ = json.Unmarshal(pb.Body.Bytes(), &pbData)
+		vPSA, _ := pbData["PlaySessionId"].(string)
+		if vPSA == "" {
+			t.Fatal("missing PlaySessionId for version A")
+		}
+
+		subRR := staleTestDoReq(t, handler, http.MethodGet, "/Videos/"+vID+"/"+vMSB+"/Subtitles/0/Stream.srt", nil, token, "dev-r2-m2")
+		if subRR.Code != http.StatusOK {
+			t.Fatalf("subtitle B status=%d body=%s", subRR.Code, subRR.Body.String())
+		}
+		attRR := staleTestDoReq(t, handler, http.MethodGet, "/Videos/"+vID+"/"+vMSB+"/Attachments/0", nil, token, "dev-r2-m2")
+		if attRR.Code != http.StatusOK {
+			t.Fatalf("attachment B status=%d body=%s", attRR.Code, attRR.Body.String())
+		}
+		progRR := staleTestDoReq(t, handler, http.MethodPost, "/Sessions/Playing/Progress", map[string]any{
+			"ItemId":        vID,
+			"PlaySessionId": vPSA,
+			"PositionTicks": 500,
+		}, token, "dev-r2-m2")
+		if progRR.Code != http.StatusNoContent {
+			t.Fatalf("Progress status=%d body=%s", progRR.Code, progRR.Body.String())
+		}
+		mu.Lock()
+		subPath, attachPath, progItem := gotSubPath, gotAttachPath, gotProgressItemID
+		mu.Unlock()
+		if subPath != "/Videos/"+origB+"/"+msB+"/Subtitles/0/Stream.srt" {
+			t.Fatalf("unexpected subtitle upstream path: %q", subPath)
+		}
+		if attachPath != "/Videos/"+origB+"/"+msB+"/Attachments/0" {
+			t.Fatalf("unexpected attachment upstream path: %q", attachPath)
+		}
+		if progItem != origA {
+			t.Fatalf("upstream Progress ItemId=%q, want active version A %q", progItem, origA)
 		}
 	})
 }

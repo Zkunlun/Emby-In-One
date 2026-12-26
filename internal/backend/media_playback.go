@@ -339,7 +339,7 @@ collectPlayback:
 				staleIDsByServer[inst.ServerID] = appendUniqueString(staleIDsByServer[inst.ServerID], inst.OriginalID)
 			}
 			if a.Logger != nil {
-				a.Logger.Warnf("PlaybackInfo: server=[%s] failed: %s", inst.Client.Name, redactURLInError(err))
+				a.Logger.Warnf("PlaybackInfo: server=[%s] failed: %s", inst.Client.Name, sanitizeUpstreamErrorForLog(err))
 			}
 			continue
 		}

@@ -2,11 +2,24 @@ package backend
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 )
+
+func sanitizeUpstreamErrorForLog(err error) string {
+	if err == nil {
+		return ""
+	}
+	var httpErr *upstreamHTTPStatusError
+	if errors.As(err, &httpErr) {
+		return fmt.Sprintf("HTTP %d", httpErr.StatusCode)
+	}
+	return redactURLInError(err)
+}
 
 // isStaleUpstreamItemStatus reports strictly HTTP 400 or 404 from an upstream
 // item endpoint. Transient errors (5xx, timeout, cancel, 401, 403, 429) must

@@ -733,6 +733,7 @@ func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, 
 		var winningAllItems []map[string]any
 		winningExact200 := false
 		winningUsedDetailFallback := false
+		winningContainerFallback := false
 		winningContainerExact200 := false
 		attempted := false
 		hadError := false
@@ -890,6 +891,7 @@ func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, 
 			winningAllItems = allItems
 			winningExact200 = attemptAllExact200
 			winningUsedDetailFallback = attemptUsedDetailFallback
+			winningContainerFallback = attemptContainerFallback
 			winningContainerExact200 = attemptContainerExact200
 			break
 		}
@@ -906,7 +908,13 @@ func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, 
 		}
 		if parentVirtualID != "" {
 			if staleIDs := staleParentByServer[winningParent.ServerID]; len(staleIDs) > 0 {
-				if winningContainerExact200 || (winningExact200 && !winningUsedDetailFallback) {
+				var winningEvidenceOK bool
+				if winningContainerFallback {
+					winningEvidenceOK = winningContainerExact200
+				} else {
+					winningEvidenceOK = winningExact200 && !winningUsedDetailFallback
+				}
+				if winningEvidenceOK {
 					allConfirmed := true
 					for _, staleID := range staleIDs {
 						if !a.confirmStaleUpstreamItemID(r.Context(), reqCtx, winningParent.Client, staleID) {

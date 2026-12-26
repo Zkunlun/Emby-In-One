@@ -91,7 +91,7 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 		}
 	}
 	requestedSourceID, _ := explicitMediaSourceID(query, nil)
-	client, originalID, ok := a.resolveStreamTarget(w, r, resolved, virtualItemID, query)
+	client, originalID, ok := a.resolveStreamTargetWithAuxiliary(w, r, resolved, virtualItemID, query, isAuxiliaryStreamRest(rest))
 	if !ok {
 		return
 	}
@@ -357,9 +357,18 @@ func copyStreamBody(w http.ResponseWriter, src io.Reader) {
 	}
 }
 
+func isAuxiliaryStreamRest(rest string) bool {
+	lower := "/" + strings.ToLower(strings.TrimLeft(rest, "/"))
+	return strings.Contains(lower, "/subtitles/") || strings.Contains(lower, "/attachments/")
+}
+
 // resolveStreamTarget binds an explicit version to its authorized source/item.
 // Unknown or revoked versions never fall back to another copy of the film.
 func (a *App) resolveStreamTarget(w http.ResponseWriter, r *http.Request, resolved *routeResolution, virtualItemID string, query url.Values) (*UpstreamClient, string, bool) {
+	return a.resolveStreamTargetWithAuxiliary(w, r, resolved, virtualItemID, query, isAuxiliaryStreamRest(r.PathValue("rest")))
+}
+
+func (a *App) resolveStreamTargetWithAuxiliary(w http.ResponseWriter, r *http.Request, resolved *routeResolution, virtualItemID string, query url.Values, auxiliary bool) (*UpstreamClient, string, bool) {
 	sourceID, err := explicitMediaSourceID(query, nil)
 	if err != nil {
 		writeMediaSelectionError(w, err)
@@ -399,8 +408,18 @@ func (a *App) resolveStreamTarget(w http.ResponseWriter, r *http.Request, resolv
 	setSelectedMediaSource(query, nil, selection)
 	if targetPlaySessionID != "" {
 		query.Set("PlaySessionId", targetPlaySessionID)
-	} else if !a.translateStreamSession(w, r, query, selection.ServerID) {
-		return nil, "", false
+	} else {
+		rawClientSession := query.Get("PlaySessionId")
+		if !a.translateStreamSession(w, r, query, selection.ServerID) {
+			return nil, "", false
+		}
+		if translated := query.Get("PlaySessionId"); translated != "" {
+			targetPlaySessionID = translated
+			clientPlaySessionID = rawClientSession
+		}
+	}
+	if auxiliary {
+		return selection.Client, selection.ItemOriginalID, true
 	}
 	if previousServerID != selection.ServerID {
 		if !a.switchPlaybackLeaseWithOriginal(w, r, selection.ServerID, previousServerID, virtualItemID, selection.ItemOriginalID,
@@ -437,8 +456,8 @@ func (a *App) switchPlaybackLease(w http.ResponseWriter, r *http.Request, target
 func (a *App) switchPlaybackLeaseWithOriginal(w http.ResponseWriter, r *http.Request, targetID, previousID, virtualItemID, targetOriginalID, targetPlaySessionID, previousPlaySessionID, clientPlaySessionID string) bool {
 	reqCtx := requestContextFrom(r.Context())
 	a.watchLifecycleMu.RLock()
-	defer a.watchLifecycleMu.RUnlock()
 	if !a.mediaAccessScopeLocked(reqCtx).allows(targetID) {
+		a.watchLifecycleMu.RUnlock()
 		writeMediaSelectionError(w, errMediaAccessDenied)
 		return false
 	}
@@ -447,10 +466,12 @@ func (a *App) switchPlaybackLeaseWithOriginal(w http.ResponseWriter, r *http.Req
 	if applies {
 		deviceID := playbackDeviceID(reqCtx)
 		if deviceID == "" {
+			a.watchLifecycleMu.RUnlock()
 			writePlaybackDeviceIDRequired(w)
 			return false
 		}
 		if !a.PlaybackLimiter.Reserve(limiterUserID, targetID, deviceID, virtualItemID, targetPlaySessionID).Allowed {
+			a.watchLifecycleMu.RUnlock()
 			writePlaybackDeviceLimit(w)
 			return false
 		}
@@ -462,6 +483,7 @@ func (a *App) switchPlaybackLeaseWithOriginal(w http.ResponseWriter, r *http.Req
 	a.playbackRoutes.RegisterOwner(routeOwner, reqCtx.ProxyUser.UserID)
 	a.playbackRoutes.ActivateWithOriginal(routeOwner, virtualItemID, targetID, targetOriginalID, targetPlaySessionID, clientPlaySessionID)
 	a.IDStore.SetActiveStream(virtualItemID, targetID)
+	a.watchLifecycleMu.RUnlock()
 	return true
 }
 
