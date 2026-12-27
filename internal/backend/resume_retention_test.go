@@ -152,16 +152,38 @@ func TestResumeRetentionAdminAPI(t *testing.T) {
 		}
 
 		// Verify GET lists resumeRetentionDays.
-		rr := doJSON(http.MethodGet, "/admin/api/users", adminToken, "")
-		if rr.Code != http.StatusOK {
-			t.Fatalf("GET users: status=%d body=%s", rr.Code, rr.Body.String())
+		getUsers := func() []map[string]any {
+			t.Helper()
+			getRR := doJSON(http.MethodGet, "/admin/api/users", adminToken, "")
+			if getRR.Code != http.StatusOK {
+				t.Fatalf("GET users: status=%d body=%s", getRR.Code, getRR.Body.String())
+			}
+			var items []map[string]any
+			if err := json.Unmarshal(getRR.Body.Bytes(), &items); err != nil {
+				t.Fatalf("decode GET users: %v", err)
+			}
+			return items
 		}
-		var listed []map[string]any
-		if err := json.Unmarshal(rr.Body.Bytes(), &listed); err != nil {
-			t.Fatalf("decode GET users: %v", err)
+		getUserRetention := func(id string) int {
+			t.Helper()
+			for _, item := range getUsers() {
+				if item["id"] == id {
+					raw, ok := item["resumeRetentionDays"]
+					if !ok {
+						t.Fatalf("GET user %s missing resumeRetentionDays field: %#v", id, item)
+					}
+					val, ok := raw.(float64)
+					if !ok {
+						t.Fatalf("GET user %s resumeRetentionDays has type %T (%#v), want number", id, raw, raw)
+					}
+					return int(val)
+				}
+			}
+			t.Fatalf("GET users did not contain user %s", id)
+			return 0
 		}
 		found := map[string]int{}
-		for _, item := range listed {
+		for _, item := range getUsers() {
 			found[item["id"].(string)] = int(item["resumeRetentionDays"].(float64))
 		}
 		for days, id := range userIDs {
@@ -185,7 +207,7 @@ func TestResumeRetentionAdminAPI(t *testing.T) {
 
 		// Invalid bounds on PUT.
 		for _, bad := range []int{-1, 3651} {
-			rr = doJSON(http.MethodPut, "/admin/api/users/"+userID, adminToken,
+			rr := doJSON(http.MethodPut, "/admin/api/users/"+userID, adminToken,
 				fmt.Sprintf(`{"resumeRetentionDays":%d}`, bad))
 			if rr.Code != http.StatusBadRequest {
 				t.Fatalf("PUT invalid %d: status=%d body=%s, want 400", bad, rr.Code, rr.Body.String())
@@ -199,7 +221,7 @@ func TestResumeRetentionAdminAPI(t *testing.T) {
 		}
 
 		// Tighten 0 -> 30: should trigger cleanup, NOT bump auth_revision, NOT revoke token.
-		rr = doJSON(http.MethodPut, "/admin/api/users/"+userID, adminToken, `{"resumeRetentionDays":30}`)
+		rr := doJSON(http.MethodPut, "/admin/api/users/"+userID, adminToken, `{"resumeRetentionDays":30}`)
 		if rr.Code != http.StatusOK {
 			t.Fatalf("PUT 0->30: status=%d body=%s", rr.Code, rr.Body.String())
 		}
@@ -211,6 +233,9 @@ func TestResumeRetentionAdminAPI(t *testing.T) {
 		after := app.UserStore.Get(userID)
 		if after.ResumeRetentionDays != 30 {
 			t.Fatalf("after.ResumeRetentionDays=%d, want 30", after.ResumeRetentionDays)
+		}
+		if got := getUserRetention(userID); got != 30 {
+			t.Fatalf("GET after PUT 0->30: resumeRetentionDays=%d, want 30", got)
 		}
 		if after.AuthRevision != before.AuthRevision {
 			t.Fatalf("AuthRevision changed from %d to %d when only resumeRetentionDays updated", before.AuthRevision, after.AuthRevision)
@@ -230,6 +255,9 @@ func TestResumeRetentionAdminAPI(t *testing.T) {
 		default:
 			t.Fatal("expected resumeCleanupCh signal on 30 -> 7")
 		}
+		if got := getUserRetention(userID); got != 7 {
+			t.Fatalf("GET after PUT 30->7: resumeRetentionDays=%d, want 7", got)
+		}
 
 		// Relax 7 -> 60 should NOT trigger cleanup.
 		rr = doJSON(http.MethodPut, "/admin/api/users/"+userID, adminToken, `{"resumeRetentionDays":60}`)
@@ -241,8 +269,40 @@ func TestResumeRetentionAdminAPI(t *testing.T) {
 			t.Fatal("did not expect resumeCleanupCh signal on 7 -> 60")
 		default:
 		}
+		if got := getUserRetention(userID); got != 60 {
+			t.Fatalf("GET after PUT 7->60: resumeRetentionDays=%d, want 60", got)
+		}
 		if app.UserStore.Get(userID).AuthRevision != before.AuthRevision {
 			t.Fatalf("AuthRevision changed after relax update")
+		}
+
+		// UI-shaped PUT body carrying full editable fields sets resumeRetentionDays to 30 and reads back 30.
+		rr = doJSON(http.MethodPut, "/admin/api/users/"+userID, adminToken,
+			`{"username":"u_0","enabled":true,"allowedServers":[],"hiddenLibraries":{},"resumeRetentionDays":30}`)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("UI-shaped PUT 60->30: status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		select {
+		case <-app.resumeCleanupCh:
+		default:
+			t.Fatal("expected resumeCleanupCh signal on UI-shaped PUT 60 -> 30")
+		}
+		if got := getUserRetention(userID); got != 30 {
+			t.Fatalf("GET after UI-shaped PUT: resumeRetentionDays=%d, want 30", got)
+		}
+
+		// Subsequent PUT omitting resumeRetentionDays preserves 30 on readback and does not trigger cleanup.
+		rr = doJSON(http.MethodPut, "/admin/api/users/"+userID, adminToken, `{"enabled":false}`)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("PUT omitting resumeRetentionDays: status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		select {
+		case <-app.resumeCleanupCh:
+			t.Fatal("did not expect resumeCleanupCh signal when resumeRetentionDays is omitted")
+		default:
+		}
+		if got := getUserRetention(userID); got != 30 {
+			t.Fatalf("GET after PUT omitting resumeRetentionDays: resumeRetentionDays=%d, want 30", got)
 		}
 	})
 }

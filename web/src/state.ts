@@ -43,6 +43,13 @@ export function createOperationLock() {
   };
 }
 
+type SanitizedUser = { [K in keyof User & string]: User[K] };
+export function sanitizeUser({
+  id, username, enabled, allowedServers, hiddenLibraries, createdAt, resumeRetentionDays
+}: User): SanitizedUser {
+  return { id, username, enabled, allowedServers, hiddenLibraries, createdAt, resumeRetentionDays };
+}
+
 export function useResources(session: Api) {
   const [data, setData] = useState<Partial<Resources>>({});
   const [errors, setErrors] = useState<Partial<Record<Resource, string>>>({});
@@ -59,8 +66,7 @@ export function useResources(session: Api) {
         let value = await session.api<Resources[typeof key]>(key);
         if (key === 'users' && Array.isArray(value)) {
           // Only keep the fields needed by the UI, even when an older server returns passwords.
-          value = (value as User[]).map(({ id, username, enabled, allowedServers, hiddenLibraries, createdAt }) =>
-            ({ id, username, enabled, allowedServers, hiddenLibraries, createdAt }));
+          value = (value as User[]).map(sanitizeUser);
         }
         if (!latest() || signal.aborted) return;
         set(key, value);

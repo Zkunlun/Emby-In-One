@@ -28,7 +28,7 @@ fixtureModule._compile(text, modulePath);
 const {
   createSession, tokenKey, capacityUsage, upstreamForm, upstreamPayload, withPlayback, proxyDisabled, redirectProxyHelp,
   userForm, userPayload, followRedirectsLabel, parseHash, hiddenPatch, loadLibraryGroups, capacityError,
-  createLatestReads, createOperationLock, parseLogFrames, reconnectDelay, streamPath,
+  createLatestReads, createOperationLock, parseLogFrames, reconnectDelay, streamPath, sanitizeUser,
   PanelContext, Upstreams, Network, Overview, Users, Settings, Credentials, uaForm
 } = fixtureModule.exports;
 
@@ -290,6 +290,46 @@ test('overview renders active playback and prioritizes offline nodes', () => {
   assert.match(markup, /Film.*alice.*Living room/);
   assert.match(markup, /SQLite/);
   assert.match(markup, /fixture/);
+});
+test('sanitizeUser preserves resumeRetentionDays across UI state, rendering, and edit round-trips while stripping extra fields', () => {
+  const expectedKeys = ['allowedServers', 'createdAt', 'enabled', 'hiddenLibraries', 'id', 'resumeRetentionDays', 'username'];
+  const rawConfigured = {
+    id: 'u-30', username: 'carol', password: 'secret-fixture', enabled: true,
+    allowedServers: ['a'], hiddenLibraries: { a: ['lib1'] }, createdAt: 1700000000000,
+    resumeRetentionDays: 30, serverNames: ['Alpha']
+  };
+  const rawUnlimited = {
+    id: 'u-0', username: 'dave', password: 'secret-fixture', enabled: true,
+    allowedServers: [], hiddenLibraries: {}, createdAt: 1700000000001,
+    resumeRetentionDays: 0, serverNames: ['Alpha']
+  };
+  const rawUndefined = {
+    id: 'u-undef', username: 'eve', password: 'secret-fixture', enabled: true,
+    allowedServers: [], serverNames: ['Alpha']
+  };
+
+  const [sanitizedConfigured, sanitizedUnlimited, sanitizedUndefined] = [rawConfigured, rawUnlimited, rawUndefined].map(sanitizeUser);
+  assert.equal(sanitizedConfigured.resumeRetentionDays, 30);
+  assert.equal(sanitizedUnlimited.resumeRetentionDays, 0);
+  assert.equal(sanitizedUndefined.resumeRetentionDays, undefined);
+  for (const item of [sanitizedConfigured, sanitizedUnlimited, sanitizedUndefined]) {
+    assert.deepEqual(Object.keys(item).sort(), expectedKeys);
+    assert.equal('password' in item, false);
+    assert.equal('serverNames' in item, false);
+  }
+
+  const markup = render(Users, {}, { users: [sanitizedConfigured, sanitizedUnlimited], upstream: [node], settings });
+  assert.match(markup, /30 天/);
+  assert.match(markup, /不限/);
+  assert.doesNotMatch(markup, /secret-fixture/);
+
+  const reopened = userForm(sanitizedConfigured);
+  assert.equal(reopened.resumeRetentionEnabled, true);
+  assert.equal(reopened.resumeRetentionDays, '30');
+
+  const unrelatedUpdate = userPayload({ ...reopened, enabled: false }, true, 'keep');
+  assert.equal(unrelatedUpdate.enabled, false);
+  assert.equal(unrelatedUpdate.resumeRetentionDays, 30);
 });
 test('user rows start with the administrator and do not display plaintext credentials', () => {
   const bob = { id: 'u2', username: 'bob', enabled: true, allowedServers: [], resumeRetentionDays: 30 };
