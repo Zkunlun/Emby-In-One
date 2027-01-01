@@ -322,7 +322,7 @@ func compareMergeCandidatesWithSavedParent(a, b mergeCandidate, savedParent bool
 			return reject(mergeNumberMismatch)
 		}
 		if kind == "Episode" {
-			if !a.Episode.valid() || !b.Episode.valid() || a.Episode.Ticks == 0 || b.Episode.Ticks == 0 {
+			if !a.Episode.valid() || !b.Episode.valid() {
 				return reject(mergeNumberMissing)
 			}
 			if a.Episode.Ticks != b.Episode.Ticks {
@@ -392,7 +392,7 @@ func (candidate mergeCandidate) lookupKeys() []string {
 		if candidate.Parent == nil || !candidate.Season.valid() {
 			return nil
 		}
-		if kind == "Episode" && (!candidate.Episode.valid() || candidate.Episode.Ticks == 0) {
+		if kind == "Episode" && !candidate.Episode.valid() {
 			return nil
 		}
 		identityKeys = candidate.Parent.Identity.lookupKeys()
@@ -428,7 +428,7 @@ func (candidate mergeCandidate) savedParentLookupKey(parent string) string {
 		(kind != "Season" && kind != "Episode") {
 		return ""
 	}
-	if kind == "Episode" && (!candidate.Episode.valid() || candidate.Episode.Ticks == 0) {
+	if kind == "Episode" && !candidate.Episode.valid() {
 		return ""
 	}
 	data, _ := json.Marshal([]any{"saved_parent", parent, kind, candidate.Season.Ticks, candidate.Episode.Ticks})

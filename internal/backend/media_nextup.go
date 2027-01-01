@@ -296,12 +296,14 @@ func (a *App) fetchNextEpisodeWithStatus(r *http.Request, reqCtx *RequestContext
 	// Find the first episode after the user's last played one
 	foundCurrent := false
 	var sameSeasonFallback map[string]any
-	fallbackIndex := 0
+	var fallbackIndex int64
 	for _, ep := range items {
-		parentIdx, _ := numericInt(ep["ParentIndexNumber"])
-		idx, _ := numericInt(ep["IndexNumber"])
+		parentVal := playbackTicksFromBody(ep, "ParentIndexNumber")
+		epVal := playbackTicksFromBody(ep, "IndexNumber")
+		hasParent := parentVal.valid()
+		hasIdx := epVal.valid()
 
-		if parentIdx == lastPlayed.ParentIndexNumber && idx == lastPlayed.IndexNumber {
+		if hasParent && hasIdx && parentVal.Ticks == int64(lastPlayed.ParentIndexNumber) && epVal.Ticks == int64(lastPlayed.IndexNumber) {
 			foundCurrent = true
 			// If the current episode is not fully played yet (still in progress),
 			// it IS the next-up item (user hasn't finished it)
@@ -316,15 +318,15 @@ func (a *App) fetchNextEpisodeWithStatus(r *http.Request, reqCtx *RequestContext
 		// The remembered episode is not in this page — an upstream that renumbered the
 		// season, or a page that stops before reaching it. Remember the first same-season
 		// episode numbered after it instead of walking straight past the season.
-		if parentIdx == lastPlayed.ParentIndexNumber && idx > lastPlayed.IndexNumber {
-			if sameSeasonFallback == nil || idx < fallbackIndex {
+		if hasParent && hasIdx && parentVal.Ticks == int64(lastPlayed.ParentIndexNumber) && epVal.Ticks > int64(lastPlayed.IndexNumber) {
+			if sameSeasonFallback == nil || epVal.Ticks < fallbackIndex {
 				sameSeasonFallback = ep
-				fallbackIndex = idx
+				fallbackIndex = epVal.Ticks
 			}
 			continue
 		}
 		// Handle case where episodes are in a later season
-		if parentIdx > lastPlayed.ParentIndexNumber {
+		if hasParent && parentVal.Ticks > int64(lastPlayed.ParentIndexNumber) {
 			return ep, true, false, exact200
 		}
 	}

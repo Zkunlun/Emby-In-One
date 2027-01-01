@@ -179,6 +179,46 @@ func TestTask6MergeRevisionSavedParentLookup(t *testing.T) {
 			}
 		})
 	}
+	zeroItem := task6Child("Episode", "a", 1, 0, 100)
+	leftZero := newMergeCandidate("A", zeroItem, left.Parent, true)
+	zeroHint := leftZero.savedParentLookupKey("saved-series")
+	if zeroHint == "" {
+		t.Fatal("explicit S1E0 disappeared from saved parent lookup")
+	}
+	for _, tt := range []struct {
+		name   string
+		season int
+		index  any
+		state  playbackTickState
+		want   mergeReason
+	}{
+		{"same_zero_episode", 1, 0, playbackTicksValid, mergeAllowed},
+		{"zero_vs_one_episode", 1, 1, playbackTicksValid, mergeNumberMismatch},
+		{"zero_episode_different_season", 0, 0, playbackTicksValid, mergeNumberMismatch},
+		{"zero_vs_missing_episode", 1, nil, playbackTicksMissing, mergeNumberMissing},
+		{"zero_vs_null_episode", 1, nil, playbackTicksNull, mergeNumberMissing},
+		{"zero_vs_negative_episode", 1, -1, playbackTicksInvalid, mergeNumberMissing},
+		{"zero_vs_fractional_episode", 1, 0.5, playbackTicksInvalid, mergeNumberMissing},
+		{"zero_vs_string_episode", 1, "0", playbackTicksInvalid, mergeNumberMissing},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ep := task6Child("Episode", "b", tt.season, tt.index, 100)
+			if tt.state == playbackTicksMissing {
+				delete(ep, "IndexNumber")
+			}
+			candidate := newMergeCandidate("B", ep, task6Parent("B", "b"), true)
+			if candidate.Episode.State != tt.state {
+				t.Fatalf("episode number state = %v, want %v", candidate.Episode.State, tt.state)
+			}
+			wantAllowed := tt.want == mergeAllowed
+			if got := candidate.savedParentLookupKey("saved-series"); (got == zeroHint) != wantAllowed || (tt.want == mergeNumberMissing && got != "") {
+				t.Fatalf("saved parent lookup key %q for episode index %v", got, tt.index)
+			}
+			if got := compareMergeCandidatesWithSavedParent(leftZero, candidate, true); got.Reason != tt.want || got.Allowed != wantAllowed {
+				t.Fatalf("saved parent comparison = %+v, want %v", got, tt.want)
+			}
+		})
+	}
 	if left.savedParentLookupKey("") != "" || left.savedParentLookupKey("other-series") == hint {
 		t.Fatal("missing/different saved owner crossed identity boundary")
 	}

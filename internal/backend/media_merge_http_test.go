@@ -604,6 +604,117 @@ func TestTask6HTTPParentAndEpisodeConsistency(t *testing.T) {
 	})
 }
 
+func TestTask6HTTPZeroEpisodeMergesAndAbsorbsPreexistingSplitGroups(t *testing.T) {
+	const runtimeTicks = 1000
+	const positionTicks = 200
+	makeItems := func(label, zeroName string) []map[string]any {
+		seriesID, seasonID := "series-"+label, "season-"+label
+		series := map[string]any{
+			"Id": seriesID, "Type": "Series", "Name": "Example Series",
+			"ProviderIds": map[string]any{"Tmdb": "346330"},
+		}
+		season := map[string]any{"Id": seasonID, "Type": "Season", "Name": "Season 1", "SeriesId": seriesID, "IndexNumber": 1}
+		episode := func(index int, name string) map[string]any {
+			prefix := fmt.Sprintf("ep%d", index)
+			return map[string]any{
+				"Id": prefix + "-" + label, "Type": "Episode", "Name": name,
+				"SeriesId": seriesID, "SeasonId": seasonID, "ParentId": seasonID,
+				"ParentIndexNumber": 1, "IndexNumber": index, "RunTimeTicks": runtimeTicks,
+				"MediaSources": []any{task6HTTPSource(prefix+"-ms-"+label, runtimeTicks)},
+			}
+		}
+		return []map[string]any{series, season, episode(0, zeroName), episode(1, "Episode 1")}
+	}
+	itemsA, itemsB := makeItems("a", "0"), makeItems("b", "第 0 集")
+	withTask6HTTPFixture(t, itemsA, itemsB, func(f *task6HTTPFixture) {
+		series := f.list(t, "Series")
+		if len(series) != 1 {
+			t.Fatalf("expected one merged series, got %+v", series)
+		}
+		seriesID := series[0]["Id"].(string)
+		showPath := "/Shows/" + seriesID
+
+		task6SeedSeparateItems(t, f, itemsA[2], itemsB[2])
+		oldA := task6HTTPGroup(t, f, "server-a", "ep0-a", "ep0-ms-a")
+		oldB := task6HTTPGroup(t, f, "server-b", "ep0-b", "ep0-ms-b")
+		if oldA == oldB {
+			t.Fatal("expected two preexisting S1E0 groups")
+		}
+		if err := f.app.WatchStore.RecordProgress(&WatchProgress{
+			ProxyUserID: f.user, VirtualItemID: oldB, ServerID: "server-b", OriginalItemID: "ep0-b", ItemType: "Episode",
+			SeriesVirtualID: seriesID, SeriesOriginalID: "series-b", ParentIndexNumber: 1, IndexNumber: 0,
+			PositionTicks: positionTicks, RuntimeTicks: runtimeTicks,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		seasons := asItems(task6HTTPJSON(t, f.request(t, http.MethodGet, showPath+"/Seasons", nil, "")))
+		if len(seasons) != 1 {
+			t.Fatalf("expected one merged season, got %+v", seasons)
+		}
+		seasonID := seasons[0]["Id"].(string)
+
+		episodesPath := showPath + "/Episodes?SeasonId=" + seasonID + "&Fields=MediaSources"
+		payload := task6HTTPJSON(t, f.request(t, http.MethodGet, episodesPath, nil, ""))
+		episodes := asItems(payload)
+		if len(episodes) != 2 || payload["TotalRecordCount"] != float64(2) {
+			t.Fatalf("expected two episodes, got %+v", payload)
+		}
+		if episodes[0]["IndexNumber"] != float64(0) || episodes[1]["IndexNumber"] != float64(1) {
+			t.Fatalf("expected S1E0 before S1E1, got %+v", episodes)
+		}
+		zero, one := episodes[0], episodes[1]
+		zeroID, _ := zero["Id"].(string)
+		oneID, _ := one["Id"].(string)
+		if zeroID == "" || oneID == "" || zeroID == oneID {
+			t.Fatalf("expected distinct S1E0 and S1E1 IDs, got %+v", episodes)
+		}
+		if zeroID == oldB {
+			t.Fatalf("expected server-b group %q to be absorbed", oldB)
+		}
+		for _, oldID := range []string{oldA, oldB} {
+			if got := f.app.IDStore.CanonicalMergeID(oldID); got != zeroID {
+				t.Fatalf("historical S1E0 group %q resolved to %q, want %q", oldID, got, zeroID)
+			}
+		}
+
+		assertSources := func(endpoint string, item map[string]any, prefix string) {
+			t.Helper()
+			want := map[mergeMemberKey]bool{
+				{"server-a", prefix + "-a", prefix + "-ms-a"}: true,
+				{"server-b", prefix + "-b", prefix + "-ms-b"}: true,
+			}
+			sources := asItems(item["MediaSources"])
+			if len(sources) != len(want) {
+				t.Fatalf("%s: expected both %s sources, got %+v", endpoint, prefix, sources)
+			}
+			for _, source := range sources {
+				id, _ := source["Id"].(string)
+				mapped := f.app.IDStore.ResolveVirtualID(id)
+				if mapped == nil {
+					t.Fatalf("%s: unresolved media source %+v", endpoint, source)
+				}
+				key := mergeMemberKey{mapped.ServerID, mapped.MediaItemID, mapped.OriginalID}
+				if !want[key] {
+					t.Fatalf("%s: unexpected or duplicate %s media source %+v", endpoint, prefix, key)
+				}
+				delete(want, key)
+			}
+		}
+		assertSources("Episodes", zero, "ep0")
+		assertSources("Episodes", one, "ep1")
+
+		detail := task6HTTPJSON(t, f.request(t, http.MethodGet, "/Users/"+f.user+"/Items/"+zeroID, nil, ""))
+		assertSources("item detail", detail, "ep0")
+		state, _ := detail["UserData"].(map[string]any)
+		if state["PlaybackPositionTicks"] != float64(positionTicks) {
+			t.Fatalf("expected merged S1E0 to preserve %d ticks from alias %q, got %+v", positionTicks, oldB, state)
+		}
+		playback := task6HTTPJSON(t, f.request(t, http.MethodPost, "/Items/"+zeroID+"/PlaybackInfo", map[string]any{}, ""))
+		assertSources("PlaybackInfo", playback, "ep0")
+	})
+}
+
 func TestTask6HTTPPlaceholderAndQualifiedRouteRestart(t *testing.T) {
 	dir := t.TempDir()
 	store, err := NewIDStore(dir, nil)
@@ -754,6 +865,86 @@ func TestTask6HTTPNextUpKeepsCurrentCut(t *testing.T) {
 			t.Fatalf("nextup source %+v", mapped)
 		}
 	})
+}
+
+func TestTask6HTTPNextUpZeroEpisodeIgnoresUnnumberedEpisodes(t *testing.T) {
+	const (
+		seriesID = "series-a"
+		zeroID   = "d-zero"
+		nextID   = "e-next"
+		sourceID = "main"
+	)
+	series := map[string]any{"Id": seriesID, "Type": "Series", "Name": "Example", "ProviderIds": map[string]any{"Tmdb": "99"}}
+	episode := func(id string, season, index int) map[string]any {
+		return map[string]any{
+			"Id": id, "Type": "Episode", "Name": id, "SeriesId": seriesID,
+			"ParentIndexNumber": season, "IndexNumber": index, "RunTimeTicks": 1000,
+			"MediaSources": []any{task6HTTPSource(sourceID, 1000)},
+		}
+	}
+	// The upstream fixture returns episodes in ID order.
+	missingIndex := episode("a-missing-index", 1, 0)
+	delete(missingIndex, "IndexNumber")
+	nullIndex := episode("a-null-index", 1, 0)
+	nullIndex["IndexNumber"] = nil
+	missingBoth := episode("a-missing-both", 0, 0)
+	delete(missingBoth, "ParentIndexNumber")
+	delete(missingBoth, "IndexNumber")
+	missingParent := episode("b-missing-parent", 0, 1)
+	delete(missingParent, "ParentIndexNumber")
+
+	for _, tt := range []struct {
+		name          string
+		season        int
+		played        bool
+		currentAbsent bool
+		preceding     []map[string]any
+		want          string
+	}{
+		{"S1E0_in_progress_missing_index", 1, false, false, []map[string]any{missingIndex}, zeroID},
+		{"S1E0_in_progress_null_index", 1, false, false, []map[string]any{nullIndex}, zeroID},
+		{"S1E0_played", 1, true, false, []map[string]any{nullIndex, missingParent}, nextID},
+		{"S0E0_in_progress", 0, false, false, []map[string]any{missingBoth, missingParent}, zeroID},
+		{"S0E0_played", 0, true, false, []map[string]any{missingBoth, missingParent}, nextID},
+		{"S0E0_in_progress_same_season_fallback", 0, false, true, []map[string]any{missingParent}, nextID},
+		{"S0E0_played_same_season_fallback", 0, true, true, []map[string]any{missingParent}, nextID},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			zero := episode(zeroID, tt.season, 0)
+			next := episode(nextID, tt.season, 1)
+			if tt.currentAbsent {
+				next["IndexNumber"] = 2
+			}
+			items := append([]map[string]any{series, zero, next}, tt.preceding...)
+			withTask6HTTPFixture(t, items, nil, func(f *task6HTTPFixture) {
+				f.list(t, "Episode")
+				parent := task6HTTPGroup(t, f, "server-a", seriesID, "")
+				current := task6HTTPGroup(t, f, "server-a", zeroID, sourceID)
+				want := task6HTTPGroup(t, f, "server-a", tt.want, sourceID)
+				progress := &WatchProgress{
+					ProxyUserID: f.user, VirtualItemID: current, ServerID: "server-a", OriginalItemID: zeroID, ItemType: "Episode",
+					SeriesVirtualID: parent, SeriesOriginalID: seriesID, ParentIndexNumber: tt.season, IndexNumber: 0,
+					Played: tt.played, RuntimeTicks: 1000,
+				}
+				if !tt.played {
+					progress.PositionTicks = 200
+				}
+				if err := f.app.WatchStore.RecordProgress(progress); err != nil {
+					t.Fatal(err)
+				}
+				if tt.currentAbsent {
+					// Keep the saved watch entry while removing E0 from the series listing.
+					moved := deepCloneMap(zero)
+					delete(moved, "SeriesId")
+					f.upstream[0].update(moved)
+				}
+				rows := asItems(task6HTTPJSON(t, f.request(t, http.MethodGet, "/Shows/NextUp?SeriesId="+parent, nil, "")))
+				if len(rows) != 1 || rows[0]["Id"] != want {
+					t.Fatalf("NextUp = %+v, want episode %s (%s)", rows, tt.want, want)
+				}
+			})
+		})
+	}
 }
 
 func TestTask6HTTPAuthorizationAndOfflineVersions(t *testing.T) {

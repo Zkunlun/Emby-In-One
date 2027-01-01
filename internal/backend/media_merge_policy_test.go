@@ -315,7 +315,11 @@ func TestTask6MergeSeriesAndNumbers(t *testing.T) {
 		{"T6-036_bad_number", 1.5, 1, 1.5, 1, 100, mergeNumberMissing},
 		{"T6-036_string_number", "1", 1, "1", 1, 100, mergeNumberMissing},
 		{"T6-036_negative_season", -1, 1, -1, 1, 100, mergeNumberMissing},
-		{"T6-036_zero_episode", 0, 0, 0, 0, 100, mergeNumberMissing},
+		{"T6-036_negative_episode", 1, -1, 1, -1, 100, mergeNumberMissing},
+		{"T6-036_zero_episode", 0, 0, 0, 0, 100, mergeAllowed},
+		{"S1E0_zero_episode", 1, 0, 1, 0, 100, mergeAllowed},
+		{"zero_vs_one_episode", 1, 0, 1, 1, 100, mergeNumberMismatch},
+		{"zero_episode_different_season", 1, 0, 0, 0, 100, mergeNumberMismatch},
 		{"T6-037_specials", 0, 1, 0, 1, 100, mergeAllowed},
 		{"T6-038_number_rules", 2, 3, 2, 3, 100, mergeAllowed},
 		{"different_season", 1, 1, 2, 1, 100, mergeNumberMismatch},
@@ -395,13 +399,48 @@ func TestTask6MergeCandidateLookup(t *testing.T) {
 	if len(compareMergeCandidates(ca, cb).VersionPairs) != 2 {
 		t.Fatal("lost a same-runtime version")
 	}
-	episode := func(server, id string, season, index int) mergeCandidate {
+	episode := func(server, id string, season int, index any) mergeCandidate {
 		return newMergeCandidate(server, task6Child("Episode", id, season, index, 100), task6Parent(server, id), true)
 	}
 	ea, eb := episode("A", "a", 1, 1), episode("B", "b", 1, 1)
 	if !overlap(ea.lookupKeys(), eb.lookupKeys()) || overlap(ea.lookupKeys(), episode("B", "b", 2, 1).lookupKeys()) ||
 		overlap(ea.lookupKeys(), episode("B", "b", 1, 2).lookupKeys()) || overlap(ea.lookupKeys(), ca.lookupKeys()) {
 		t.Fatal("parent/number/type boundaries missing from lookup")
+	}
+	zero := episode("A", "a", 1, 0)
+	zeroKeys := zero.lookupKeys()
+	if !overlap(zeroKeys, episode("B", "b", 1, 0).lookupKeys()) ||
+		overlap(zeroKeys, episode("B", "b", 1, 1).lookupKeys()) ||
+		overlap(zeroKeys, episode("B", "b", 0, 0).lookupKeys()) {
+		t.Fatal("explicit episode zero did not follow season/episode lookup boundaries")
+	}
+	for _, tt := range []struct {
+		name  string
+		index any
+		state playbackTickState
+	}{
+		{"missing", nil, playbackTicksMissing},
+		{"null", nil, playbackTicksNull},
+		{"negative", -1, playbackTicksInvalid},
+		{"fractional", 0.5, playbackTicksInvalid},
+		{"string_zero", "0", playbackTicksInvalid},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ep := task6Child("Episode", "b", 1, tt.index, 100)
+			if tt.state == playbackTicksMissing {
+				delete(ep, "IndexNumber")
+			}
+			candidate := newMergeCandidate("B", ep, task6Parent("B", "b"), true)
+			if candidate.Episode.State != tt.state {
+				t.Fatalf("episode number state = %v, want %v", candidate.Episode.State, tt.state)
+			}
+			if keys := candidate.lookupKeys(); len(keys) != 0 {
+				t.Fatalf("invalid episode number produced lookup keys %v", keys)
+			}
+			if got := compareMergeCandidates(zero, candidate); got.Allowed || got.Reason != mergeNumberMissing {
+				t.Fatalf("comparison with S1E0 = %+v, want %v", got, mergeNumberMissing)
+			}
+		})
 	}
 	unproven := newMergeCandidate("A", task6Child("Episode", "a", 1, 1, 100), nil, true)
 	if len(unproven.lookupKeys()) != 0 {
