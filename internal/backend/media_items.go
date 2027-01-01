@@ -84,7 +84,11 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 	if isBatch && localFilter {
 		ensureExactLookupFilterFields(query, r.URL.Query())
 	}
-	requestMergedCandidateSet(query)
+	if isBatch && !localFilter {
+		requestMergedBatchCandidateSet(query)
+	} else {
+		requestMergedCandidateSet(query)
+	}
 	if nativeSort && !localFilter {
 		prepareNativeItemSort(query)
 	}
@@ -130,7 +134,7 @@ func (a *App) handleItemsCollection(w http.ResponseWriter, r *http.Request) {
 						payload, fullSources, err = a.requestBatchItems(bgCtx, reqCtx, c, serverQuery, budget)
 					}
 				} else {
-					payload, err = c.RequestJSON(bgCtx, reqCtx, a.Identity, http.MethodGet, "/Items", serverQuery, nil)
+					payload, _, _, err = a.requestUpstreamJSONWithLimitFallback(bgCtx, reqCtx, c, http.MethodGet, "/Items", serverQuery, nil)
 				}
 				if err != nil {
 					return upstreamItemsResult{Err: err}
@@ -222,7 +226,7 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if isBatch && !localFilter {
-			requestMergedCandidateSet(query)
+			requestMergedBatchCandidateSet(query)
 			if hasNativeItemSort(r.URL.Query()) {
 				prepareNativeItemSort(query)
 			}
@@ -251,6 +255,7 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			var instBudget *batchItemBudget
 			var instTranslated url.Values
 			instExact200 := false
+			firstPageStale := false
 			if isBatch {
 				var ok bool
 				if localFilter {
@@ -271,15 +276,20 @@ func (a *App) handleUserItems(w http.ResponseWriter, r *http.Request) {
 				} else {
 					payload, instFullSources, err = a.requestBatchItems(r.Context(), reqCtx, inst.Client, instTranslated, instBudget)
 				}
+				firstPageStale = isStaleUpstreamItemStatus(err)
 			} else {
-				var status int
-				payload, status, err = inst.Client.requestJSONWithStatus(r.Context(), reqCtx, a.Identity, http.MethodGet, "/Users/"+inst.Client.clientUserID()+"/Items", instQuery, nil)
-				if err == nil && status == http.StatusOK && validReplacementItemsCollection(payload) {
-					instExact200 = true
+				path := "/Users/" + inst.Client.clientUserID() + "/Items"
+				if localFilter {
+					payload, _, instExact200, firstPageStale, err = a.requestUpstreamCandidateCollection(r.Context(), reqCtx, inst.Client, path, instQuery, localFilterScanLimit, validReplacementItemsCollection)
+				} else {
+					var status int
+					payload, status, err = inst.Client.requestJSONWithStatus(r.Context(), reqCtx, a.Identity, http.MethodGet, path, instQuery, nil)
+					instExact200 = err == nil && status == http.StatusOK && validReplacementItemsCollection(payload)
+					firstPageStale = isStaleUpstreamItemStatus(err)
 				}
 			}
 			if err != nil {
-				if isStaleUpstreamItemStatus(err) {
+				if firstPageStale {
 					staleIDsByServer[inst.ServerID] = appendUniqueString(staleIDsByServer[inst.ServerID], inst.OriginalID)
 					continue
 				}
@@ -744,7 +754,7 @@ func (a *App) fetchItemsAcrossUpstreams(ctx context.Context, reqCtx *RequestCont
 					budget = &batchItemBudget{}
 					payload, fullSources, err = a.requestBatchItems(bgCtx, reqCtx, c, serverQuery, budget)
 				} else {
-					payload, err = c.RequestJSON(bgCtx, reqCtx, a.Identity, http.MethodGet, path, serverQuery, body)
+					payload, _, _, err = a.requestUpstreamJSONWithLimitFallback(bgCtx, reqCtx, c, http.MethodGet, path, serverQuery, body)
 				}
 				// Some Emby-compatible upstreams implement only one of the
 				// /Items and /Users/{id}/Items search surfaces. Only root-level
@@ -929,6 +939,17 @@ func requestMergedCandidateSet(query url.Values) {
 	}
 	query.Set("StartIndex", "0")
 	query.Set("Limit", strconv.Itoa(mergedItemsScanLimit))
+}
+
+// requestMergedBatchCandidateSet starts small batches at the first fallback limit.
+func requestMergedBatchCandidateSet(query url.Values) {
+	deleteQueryKeysInsensitive(query, "StartIndex", "Limit")
+	limit := upstreamQueryLimitFallbacks[0]
+	if len(batchQueryIDSet(query)) > limit {
+		limit = mergedItemsScanLimit
+	}
+	query.Set("StartIndex", "0")
+	query.Set("Limit", strconv.Itoa(limit))
 }
 
 // Search pages only need the candidate prefix that could fill the requested
@@ -1127,34 +1148,50 @@ func (a *App) requestChunkedBatchItems(ctx context.Context, reqCtx *RequestConte
 			}
 		}
 	}
-	chunks := chunkBatchIDs(ids, maxBatchIDCount, maxBatchIDsQueryBytes)
-	if len(chunks) <= 1 {
+	if len(ids) == 0 {
 		return a.requestBatchItemsManaged(ctx, reqCtx, client, query, budget)
 	}
 
-	baseQuery := cloneValues(query)
-	for key := range baseQuery {
-		if isItemIDsKey(key) {
-			baseQuery.Del(key)
-		}
-	}
-	combined := make([]map[string]any, 0, len(ids))
-	seenItems := make(map[string]struct{}, len(ids))
+	var baseQuery url.Values
+	var combined []map[string]any
+	var seenItems map[string]struct{}
 	allFullSources := true
-	for _, chunk := range chunks {
-		chunkQuery := cloneValues(baseQuery)
-		chunkQuery.Set("Ids", strings.Join(chunk, ","))
-		payload, fullSources, err := a.requestBatchItemsManaged(ctx, reqCtx, client, chunkQuery, budget)
+	for remaining, firstChunk := ids, true; len(remaining) > 0; firstChunk = false {
+		chunk, rest := nextBatchIDChunk(remaining, effectiveBatchChunkLimit(client), maxBatchIDsQueryBytes)
+		remaining = rest
+		chunkQuery := query
+		if !firstChunk || len(remaining) > 0 {
+			if baseQuery == nil {
+				baseQuery = cloneValues(query)
+				deleteQueryKeysInsensitive(baseQuery, "Ids", "ItemIds")
+			}
+			chunkQuery = cloneValues(baseQuery)
+			chunkQuery.Set("Ids", strings.Join(chunk, ","))
+		}
+		payload, fullSources, _, usedDetail, err := a.requestBatchItemsManagedWithStatus(ctx, reqCtx, client, chunkQuery, budget)
 		if err != nil {
 			if errors.Is(err, errBatchItemBudgetExhausted) && len(combined) > 0 {
 				break
 			}
 			return nil, false, err
 		}
+		rawItems := asItems(payload)
+		if !usedDetail {
+			if missing := missingChunkIDsAfterLimitDrop(chunk, rawItems, client, a.IDStore); len(missing) > 0 {
+				remaining = prependStrings(missing, remaining)
+			}
+		}
+		if firstChunk {
+			if len(remaining) == 0 {
+				return payload, fullSources, nil
+			}
+			combined = make([]map[string]any, 0, len(ids))
+			seenItems = make(map[string]struct{}, len(ids))
+		}
 		if !fullSources {
 			allFullSources = false
 		}
-		for _, item := range asItems(payload) {
+		for _, item := range rawItems {
 			if id := mergeWireItemID(item); id != "" {
 				if _, dup := seenItems[id]; dup {
 					continue

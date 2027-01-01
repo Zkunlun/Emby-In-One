@@ -64,9 +64,9 @@ func (a *App) overlayLocalSeasonUnplayedCounts(r *http.Request, resolved *routeR
 					continue
 				}
 				inst := instances[index]
-				fetched[index].payload, fetched[index].err = inst.Client.RequestJSON(
-					countCtx, reqCtx, a.Identity, http.MethodGet,
-					"/Shows/"+inst.OriginalID+"/Episodes", requests[index], nil)
+				fetched[index].payload, _, _, _, fetched[index].err = a.requestUpstreamCandidateCollection(
+					countCtx, reqCtx, inst.Client,
+					"/Shows/"+inst.OriginalID+"/Episodes", requests[index], mergedItemsScanLimit, validShowsCollection)
 			}
 		}()
 	}

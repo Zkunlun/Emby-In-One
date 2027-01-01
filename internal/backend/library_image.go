@@ -254,28 +254,28 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 			fn: func(ctx context.Context) upstreamItemsResult {
 				var payload any
 				var err error
-				winningStatus := 0
+				var allExact200, firstPageStale bool
 				var staleSeasons []string
 				winningSeason := ""
 				if len(seasonsCopy) > 0 {
 					for _, candidateSeason := range seasonsCopy {
 						attemptQuery := cloneValues(queryCopy)
 						attemptQuery.Set("SeasonId", candidateSeason)
-						payload, winningStatus, err = current.Client.requestJSONWithStatus(ctx, reqCtx, a.Identity, http.MethodGet,
-							"/Shows/"+current.OriginalID+"/"+endpoint, attemptQuery, nil)
+						payload, _, allExact200, firstPageStale, err = a.requestUpstreamCandidateCollection(ctx, reqCtx, current.Client,
+							"/Shows/"+current.OriginalID+"/"+endpoint, attemptQuery, mergedItemsScanLimit, validShowsCollection)
 						if err == nil {
 							winningSeason = candidateSeason
 							break
 						}
-						if isStaleUpstreamItemStatus(err) {
+						if firstPageStale {
 							staleSeasons = appendUniqueString(staleSeasons, candidateSeason)
 							continue
 						}
 						break
 					}
 				} else {
-					payload, winningStatus, err = current.Client.requestJSONWithStatus(ctx, reqCtx, a.Identity, http.MethodGet,
-						"/Shows/"+current.OriginalID+"/"+endpoint, queryCopy, nil)
+					payload, _, allExact200, firstPageStale, err = a.requestUpstreamCandidateCollection(ctx, reqCtx, current.Client,
+						"/Shows/"+current.OriginalID+"/"+endpoint, queryCopy, mergedItemsScanLimit, validShowsCollection)
 				}
 				if len(staleSeasons) > 0 {
 					outcomeMu.Lock()
@@ -285,7 +285,7 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 					outcomeMu.Unlock()
 				}
 				if err != nil {
-					if isStaleUpstreamItemStatus(err) {
+					if firstPageStale {
 						outcomeMu.Lock()
 						outcomes[taskIdx].stale = true
 						outcomeMu.Unlock()
@@ -306,7 +306,7 @@ func (a *App) handleMergeShows(w http.ResponseWriter, r *http.Request, kind, end
 				}
 				outcomeMu.Lock()
 				outcomes[taskIdx].succeeded = true
-				outcomes[taskIdx].exact200 = winningStatus == http.StatusOK && validReplacementItemsCollection(payload)
+				outcomes[taskIdx].exact200 = allExact200
 				outcomes[taskIdx].winningSeason = winningSeason
 				outcomeMu.Unlock()
 				items := asItems(payload)

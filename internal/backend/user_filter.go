@@ -310,35 +310,69 @@ func (a *App) localVisibleUserStateRows(reqCtx *RequestContext, f userStateFilte
 const maxBatchIDsQueryBytes = 4096
 
 func chunkBatchIDs(ids []string, maxCount, maxEncodedBytes int) [][]string {
-	if len(ids) == 0 {
-		return nil
+	var chunks [][]string
+	for len(ids) > 0 {
+		chunk, rest := nextBatchIDChunk(ids, maxCount, maxEncodedBytes)
+		chunks = append(chunks, append([]string(nil), chunk...))
+		ids = rest
 	}
+	return chunks
+}
+
+func nextBatchIDChunk(ids []string, maxCount, maxEncodedBytes int) (chunk, rest []string) {
 	if maxCount <= 0 {
 		maxCount = maxBatchIDCount
 	}
-	var chunks [][]string
-	var current []string
-	currentBytes := 0
-	for _, id := range ids {
+	count := min(maxCount, len(ids))
+	encodedBytes := 0
+	for i, id := range ids[:count] {
 		encodedLen := len(url.QueryEscape(id))
-		// Account for URL-encoded comma ("%2C", 3 bytes) separating IDs.
-		sepLen := 0
-		if len(current) > 0 {
-			sepLen = 3
+		if i > 0 {
+			encodedLen += 3 // URL-encoded comma (%2C) separating IDs.
+			if maxEncodedBytes > 0 && encodedBytes+encodedLen > maxEncodedBytes {
+				return ids[:i], ids[i:]
+			}
 		}
-		if len(current) > 0 && (len(current) >= maxCount || (maxEncodedBytes > 0 && currentBytes+sepLen+encodedLen > maxEncodedBytes)) {
-			chunks = append(chunks, current)
-			current = nil
-			currentBytes = 0
-			sepLen = 0
+		encodedBytes += encodedLen
+	}
+	return ids[:count], ids[count:]
+}
+
+func effectiveBatchChunkLimit(client *UpstreamClient) int {
+	if capLimit, _ := client.queryLimitCapability(); capLimit > 0 {
+		return min(maxBatchIDCount, capLimit)
+	}
+	return maxBatchIDCount
+}
+
+func missingChunkIDsAfterLimitDrop(chunk []string, rawItems []map[string]any, client *UpstreamClient, idStore *IDStore) []string {
+	capLimit, _ := client.queryLimitCapability()
+	if capLimit <= 0 || len(chunk) <= capLimit || len(rawItems) < capLimit {
+		return nil
+	}
+	returned := make(map[string]bool, len(rawItems))
+	for _, item := range rawItems {
+		if id := mergeWireItemID(item); id != "" {
+			returned[id] = true
 		}
-		current = append(current, id)
-		currentBytes += sepLen + encodedLen
 	}
-	if len(current) > 0 {
-		chunks = append(chunks, current)
+	returned = expandSameServerAliasIDs(returned, client.ID, idStore)
+	var missing []string
+	for _, id := range chunk {
+		if !returned[id] {
+			missing = append(missing, id)
+		}
 	}
-	return chunks
+	if len(missing) == 0 || len(missing) == len(chunk) {
+		return nil
+	}
+	return missing
+}
+
+func prependStrings(head, tail []string) []string {
+	combined := make([]string, 0, len(head)+len(tail))
+	combined = append(combined, head...)
+	return append(combined, tail...)
 }
 
 func ensureExactLookupFilterFields(query, clientQuery url.Values) {
@@ -606,7 +640,10 @@ func (a *App) fetchContainerFallbackItemsWithStatus(ctx context.Context, reqCtx 
 	prepareNativeItemSort(scanQuery)
 	ensureExactLookupFilterFields(scanQuery, rawQuery)
 
-	const pageLimit = localFilterScanLimit
+	pageLimit := localFilterScanLimit
+	if capLimit, _ := parent.Client.queryLimitCapability(); capLimit > 0 && capLimit < pageLimit {
+		pageLimit = capLimit
+	}
 	startIndex := 0
 	seenRawIDs := make(map[string]struct{})
 	matched := make([]map[string]any, 0, len(wanted))
@@ -618,12 +655,13 @@ func (a *App) fetchContainerFallbackItemsWithStatus(ctx context.Context, reqCtx 
 		if ctx.Err() != nil {
 			return nil, fullSources, false, false, ctx.Err()
 		}
-		pageQuery := cloneValues(scanQuery)
-		pageQuery.Set("StartIndex", strconv.Itoa(startIndex))
-		pageQuery.Set("Limit", strconv.Itoa(pageLimit))
-		payload, status, err := parent.Client.requestJSONWithStatus(ctx, reqCtx, a.Identity, http.MethodGet, "/Users/"+parent.Client.clientUserID()+"/Items", pageQuery, nil)
+		pageQuery := withQueryPaging(scanQuery, startIndex, pageLimit)
+		payload, status, effectiveLimit, err := a.requestUpstreamJSONWithLimitFallback(ctx, reqCtx, parent.Client, http.MethodGet, "/Users/"+parent.Client.clientUserID()+"/Items", pageQuery, nil)
 		if err != nil {
 			return nil, fullSources, false, !gotPage && isStaleUpstreamItemStatus(err), err
+		}
+		if effectiveLimit > 0 && effectiveLimit < pageLimit {
+			pageLimit = effectiveLimit
 		}
 		gotPage = true
 		if status != http.StatusOK || !validReplacementItemsCollection(payload) {
@@ -777,7 +815,9 @@ func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, 
 			attemptContainerFallback := false
 			attemptContainerExact200 := false
 
-			for _, chunk := range chunkBatchIDs(originalIDs, maxBatchIDCount, maxBatchIDsQueryBytes) {
+			for remaining := originalIDs; len(remaining) > 0; {
+				chunk, rest := nextBatchIDChunk(remaining, effectiveBatchChunkLimit(inst.Client), maxBatchIDsQueryBytes)
+				remaining = rest
 				chunkQuery := cloneValues(instQuery)
 				chunkQuery.Set("Ids", strings.Join(chunk, ","))
 				payload, batchFullSources, chunkExact200, chunkDetail, reqErr := a.requestBatchItemsManagedWithStatus(r.Context(), reqCtx, inst.Client, chunkQuery, attemptBudget)
@@ -813,6 +853,11 @@ func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, 
 					return
 				}
 				rawItems := asItems(payload)
+				if !chunkDetail {
+					if missing := missingChunkIDsAfterLimitDrop(chunk, rawItems, inst.Client, a.IDStore); len(missing) > 0 {
+						remaining = prependStrings(missing, remaining)
+					}
+				}
 				rawItems, needFallback, canceled := a.filterParentScopedRawItems(r.Context(), reqCtx, attemptParent, rawItems, recursive, ancestorCache)
 				if canceled {
 					if !a.requireServerAccess(w, r, attemptParent) {
@@ -1030,17 +1075,18 @@ func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, 
 				serverBudget = &batchItemBudget{}
 				budgetsByServer[serverID] = serverBudget
 			}
-			chunks := chunkBatchIDs(g.originalIDs, maxBatchIDCount, maxBatchIDsQueryBytes)
 			tasks = append(tasks, upstreamTask{
 				index: idx,
 				fn: func(bgCtx context.Context) upstreamItemsResult {
 					serverItems := make([]map[string]any, 0, len(g.originalIDs))
 					seenWire := make(map[string]struct{}, len(g.originalIDs))
-					allFullSources := len(chunks) > 0
-					for _, chunk := range chunks {
+					allFullSources := len(g.originalIDs) > 0
+					for remaining := g.originalIDs; len(remaining) > 0; {
+						chunk, rest := nextBatchIDChunk(remaining, effectiveBatchChunkLimit(c), maxBatchIDsQueryBytes)
+						remaining = rest
 						chunkQuery := cloneValues(query)
 						chunkQuery.Set("Ids", strings.Join(chunk, ","))
-						payload, chunkFullSources, reqErr := a.requestBatchItemsManaged(bgCtx, reqCtx, c, chunkQuery, serverBudget)
+						payload, chunkFullSources, _, chunkDetail, reqErr := a.requestBatchItemsManagedWithStatus(bgCtx, reqCtx, c, chunkQuery, serverBudget)
 						if reqErr != nil {
 							if errors.Is(reqErr, errBatchItemBudgetExhausted) && len(serverItems) > 0 {
 								break
@@ -1048,7 +1094,13 @@ func (a *App) serveExactLocalUserFilter(w http.ResponseWriter, r *http.Request, 
 							return upstreamItemsResult{Err: reqErr}
 						}
 						allFullSources = allFullSources && (mergeFullSources || chunkFullSources)
-						for _, item := range asItems(payload) {
+						rawItems := asItems(payload)
+						if !chunkDetail {
+							if missing := missingChunkIDsAfterLimitDrop(chunk, rawItems, c, a.IDStore); len(missing) > 0 {
+								remaining = prependStrings(missing, remaining)
+							}
+						}
+						for _, item := range rawItems {
 							wireID := mergeWireItemID(item)
 							if wireID != "" {
 								if _, dup := seenWire[wireID]; dup {

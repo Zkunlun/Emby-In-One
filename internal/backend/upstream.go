@@ -293,9 +293,17 @@ type UpstreamClient struct {
 	batchIDsDetailOnly   bool
 	batchIDsDetailOnlyAt time.Time
 	batchIDsGen          uint64
+	// maxQueryLimit caches a lower upstream Limit cap discovered when an
+	// EIO-expanded candidate Limit (e.g. 5000 or 2000) returned HTTP 400 while a
+	// smaller Limit (e.g. 500 or 100) succeeded. Protected by mu. 0 means no
+	// lower cap is cached.
+	maxQueryLimit    int
+	maxQueryLimitAt  time.Time
+	maxQueryLimitGen uint64
 }
 
 const batchIDsDetailOnlyTTL = 10 * time.Minute
+const maxQueryLimitTTL = 10 * time.Minute
 
 type UpstreamPool struct {
 	mu              sync.RWMutex
@@ -1017,6 +1025,7 @@ func (p *UpstreamPool) ReconnectByID(id string) *UpstreamClient {
 	}
 	client.resetAuthBackoff()
 	client.resetBatchIDsCapability()
+	client.resetQueryLimitCapability()
 	identity := p.identityService()
 	if !p.canAttemptPassthroughLogin(client) {
 		if p.logger != nil {
@@ -1035,6 +1044,7 @@ func (p *UpstreamPool) Reconnect(index int) *UpstreamClient {
 	}
 	client.resetAuthBackoff()
 	client.resetBatchIDsCapability()
+	client.resetQueryLimitCapability()
 	identity := p.identityService()
 	if !p.canAttemptPassthroughLogin(client) {
 		if p.logger != nil {
@@ -1166,6 +1176,48 @@ func (c *UpstreamClient) resetBatchIDsCapability() {
 	c.batchIDsDetailOnly = false
 	c.batchIDsDetailOnlyAt = time.Time{}
 	c.batchIDsGen++
+	c.mu.Unlock()
+}
+
+func (c *UpstreamClient) queryLimitCapability() (int, uint64) {
+	if c == nil {
+		return 0, 0
+	}
+	now := c.loginRetryNow()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.maxQueryLimit > 0 && !c.maxQueryLimitAt.IsZero() && now.Sub(c.maxQueryLimitAt) < maxQueryLimitTTL {
+		return c.maxQueryLimit, c.maxQueryLimitGen
+	}
+	return 0, c.maxQueryLimitGen
+}
+
+func (c *UpstreamClient) setQueryLimitCapIfGen(limit int, gen uint64) {
+	if c == nil || limit <= 0 {
+		return
+	}
+	now := c.loginRetryNow()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.maxQueryLimitGen != gen {
+		return
+	}
+	if c.maxQueryLimit == 0 || c.maxQueryLimitAt.IsZero() || now.Sub(c.maxQueryLimitAt) >= maxQueryLimitTTL || limit < c.maxQueryLimit {
+		c.maxQueryLimit = limit
+		c.maxQueryLimitAt = now
+	} else if limit == c.maxQueryLimit {
+		c.maxQueryLimitAt = now
+	}
+}
+
+func (c *UpstreamClient) resetQueryLimitCapability() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.maxQueryLimit = 0
+	c.maxQueryLimitAt = time.Time{}
+	c.maxQueryLimitGen++
 	c.mu.Unlock()
 }
 

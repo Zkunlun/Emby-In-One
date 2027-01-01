@@ -130,6 +130,9 @@ func expandSameServerAliasIDs(wanted map[string]bool, serverID string, idStore *
 	}
 	for id := range wanted {
 		if _, resolved, ok := idStore.ResolveOriginalIDForServer(id, serverID); ok && resolved != nil {
+			if resolved.ServerID == serverID {
+				add(resolved.OriginalID)
+			}
 			for _, other := range resolved.OtherInstances {
 				if other.ServerID == serverID {
 					add(other.OriginalID)
@@ -242,7 +245,17 @@ func (a *App) requestBatchItemsModeStatus(ctx context.Context, reqCtx *RequestCo
 		}
 	}
 
+	cachedCap, limitCapGen := client.queryLimitCapability()
+	sentLimit, hasSentLimit := parseQueryLimit(userQuery)
+	effectiveLimit := sentLimit
+	if cachedCap > 0 && hasSentLimit && cachedCap < sentLimit {
+		effectiveLimit = cachedCap
+		rootQuery = withQueryLimit(rootQuery, cachedCap)
+		userQuery = withQueryLimit(userQuery, cachedCap)
+	}
+
 	payload, status, err := fetch(ctx, "/Items", rootQuery)
+	step1BadRequest := upstreamStatusIs(err, http.StatusBadRequest)
 	step1Ignored := false
 	step1FallbackStatus := false
 	if err == nil {
@@ -267,6 +280,7 @@ func (a *App) requestBatchItemsModeStatus(ctx context.Context, reqCtx *RequestCo
 	}
 
 	payload, status, err = fetch(ctx, userPath, userQuery)
+	step2BadRequest := upstreamStatusIs(err, http.StatusBadRequest)
 	step2Ignored := false
 	step2FallbackStatus := false
 	if err == nil {
@@ -279,6 +293,52 @@ func (a *App) requestBatchItemsModeStatus(ctx context.Context, reqCtx *RequestCo
 	}
 	if !step2Ignored && !step2FallbackStatus {
 		return payload, false, false, false, err
+	}
+
+	// An oversized Limit can make both list endpoints reject valid Ids.
+	// Probe smaller limits only after two HTTP 400s so pseudo-200 and 405
+	// responses continue through the existing detail fallback.
+	if step1BadRequest && step2BadRequest && hasSentLimit && effectiveLimit > upstreamQueryLimitFallbacks[0] {
+		endpoints := [...]struct {
+			path  string
+			query url.Values
+		}{{"/Items", rootQuery}, {userPath, userQuery}}
+		for _, fallbackLimit := range upstreamQueryLimitFallbacks {
+			if fallbackLimit >= effectiveLimit {
+				continue
+			}
+			anyBadRequest := false
+			for _, endpoint := range endpoints {
+				if err := ctx.Err(); err != nil {
+					return nil, false, false, false, err
+				}
+				if !a.isServerAllowed(reqCtx, client.ID) {
+					return nil, false, false, false, errMediaAccessDenied
+				}
+				retryPayload, retryStatus, retryErr := fetch(ctx, endpoint.path, withQueryLimit(endpoint.query, fallbackLimit))
+				if upstreamStatusIs(retryErr, http.StatusBadRequest) {
+					anyBadRequest = true
+					continue
+				}
+				if upstreamStatusIs(retryErr, http.StatusMethodNotAllowed) {
+					continue
+				}
+				if retryErr != nil {
+					return nil, false, false, false, retryErr
+				}
+				if !a.isServerAllowed(reqCtx, client.ID) {
+					return nil, false, false, false, errMediaAccessDenied
+				}
+				checkedPayload, ignored := inspectBatchIDsPayload(retryPayload, wantedIDs)
+				if !ignored {
+					client.setQueryLimitCapIfGen(fallbackLimit, limitCapGen)
+					return checkedPayload, false, retryStatus == http.StatusOK && validReplacementItemsCollection(checkedPayload), false, nil
+				}
+			}
+			if !anyBadRequest {
+				break
+			}
+		}
 	}
 
 	ids, detailQuery, ok := batchDetailQuery(userQuery, relaxed)
