@@ -1,5 +1,34 @@
 # Emby-In-One 更新日志
 
+## V1.6.1
+
+发布日期：以 GitHub Release 页面为准（V1.6.1）
+
+> 新增按上游自适应的查询 `Limit` 降级与有界候选分页机制，修复部分上游拒绝大 `Limit`（如 `Limit > 500` 返回 HTTP 400）导致多源剧集缺少版本或筛选返回 `502` 的问题；同时允许显式第 `0` 集（`IndexNumber == 0`，含 `S1E0`、`S2E0`、`S0E0` 等）按普通剧集规则参与聚合，并修复 `NextUp` 中未编号剧集与第 `0` 集的零值碰撞问题。
+
+### 按上游自适应查询 `Limit` 降级与有界候选分页
+
+- **能力缓存与代数隔离**：
+  - `UpstreamClient` 新增带 `10` 分钟 TTL、单调收紧与重连代次隔离（`Reconnect` / `ReconnectByID` 自动重置）的运行时 `maxQueryLimit` 能力缓存，避免重连前的在途请求回写旧上限。
+  - 标准上游仍按原请求接收 `Limit=5000` 或 `2000`；仅在收到明确 HTTP `400` 时依次探测 `500`、`100` 并在成功后缓存生效上限。
+- **剧集、季、容器筛选与未播放计数分页**：
+  - 新增 `upstream_limit_fallback.go`，为剧集/季列表、全局用户列表、父容器筛选与季未播放计数提供自适应降级与最多 `10` 页的有界候选分页；续页严格使用实际生效 `Limit`，并兼容 `EnableTotalRecordCount=false`（`TotalRecordCount: 0`）。
+  - 仅在首页错误时保留同服旧 ID 失效判定；保留缺失或零值 `TotalRecordCount`，避免不完整分页覆盖季未播放计数。
+  - 探测请求前后均复核实时授权，撤权后立即中断且不污染能力缓存或泄漏载荷。
+- **批量查询探测与冷启动动态分块**：
+  - 普通小批量 `Ids=` 查询（`<= 500`）直接以 `Limit=500` 发起，仅在双端点均返回 HTTP `400` 且有效 `Limit > 500` 时才进一步探测更小上限；探测共享原请求预算并校验返回 `Ids` 归属。
+  - `requestChunkedBatchItems` 与父容器/根范围精确筛选改为按实时能力动态分块，并在冷启动发现更低上限发生截断时自动补拉遗漏 ID（包含同服主解析 ID 别名展开）。
+
+### 显式第 `0` 集聚合与 `NextUp` 零值碰撞修复
+
+- **显式 `IndexNumber == 0` 按普通规则聚合**：
+  - `media_merge_policy.go` 在候选比较、普通查找键与已保存父剧集查找键中接受显式有效 `IndexNumber == 0`（如 `S1E0`、`S2E0`、`S0E0`），仍须同剧、同季且无 Provider ID 冲突方可合并，并可自动归并历史拆分组、保留旧 ID 别名与观影进度。
+  - 缺失、`null`、负数、非整数与字符串等非法集号仍严格拒绝，不会误聚。
+- **`NextUp` 严格区分缺失值与显式第 `0` 集**：
+  - `media_nextup.go` 改用 `playbackTicksFromBody` 与 `int64` `fallbackIndex` 解析 `ParentIndexNumber` / `IndexNumber`，防止缺失或 `null` 集号/季号被当成 `0` 而在在看或已看 `S1E0`/`S0E0` 时误匹配未编号剧集。
+
+---
+
 ## V1.6.0
 
 发布日期：以 GitHub Release 页面为准（V1.6.0）
